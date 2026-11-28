@@ -10,10 +10,10 @@ docs/adr/001-smp-scheduling-and-lock-hierarchy.md:121:deferred
 docs/adr/003-content-addressed-storage-and-identity.md:240:deferred
 docs/adr/005-ipc-primitives-control-and-bulk.md:116:eventually
 docs/adr/006-policy-service.md:216:eventually
-docs/adr/007-capability-revocation-and-telemetry.md:202:eventually
 docs/adr/007-capability-revocation-and-telemetry.md:206:eventually
-docs/adr/007-capability-revocation-and-telemetry.md:251:eventually
-docs/adr/007-capability-revocation-and-telemetry.md:401:eventually
+docs/adr/007-capability-revocation-and-telemetry.md:210:eventually
+docs/adr/007-capability-revocation-and-telemetry.md:255:eventually
+docs/adr/007-capability-revocation-and-telemetry.md:405:eventually
 docs/adr/008-boot-time-sized-object-tables.md:460:deferred
 docs/adr/008-boot-time-sized-object-tables.md:496:eventually
 docs/adr/010-persistent-object-store-on-disk-format.md:148:eventually
