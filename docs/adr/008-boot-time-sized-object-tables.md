@@ -20,7 +20,7 @@ This was the right design when the kernel ran three processes in total. It is th
 
 **Problem 1 — the bound is too small for general-purpose workloads.**
 
-The value of 32 is a scaffolding artifact from the kernel's earliest days. Today the project runs 7 boot modules plus idle, and the v1 roadmap adds at least another dozen core-service processes (policy service, audit watcher, init, DHCP client, DNS resolver, TCP stack, virtio-blk driver, persistent ObjectStore, CambiObject CLI, Yggdrasil peer service, and the tier-dependent AI services described in [ADR-009](009-purpose-tiers-scope.md)). Beyond core services, general-purpose use involves spawned user programs — shells, editors, build systems, browser helper processes, PE-compatibility sandboxes. Any realistic Tier 3 session hits 32 before the user has opened their second application.
+The value of 32 is a scaffolding artifact from the kernel's earliest days. Today the project runs 7 boot modules plus idle, and the v1 roadmap adds at least another dozen core-service processes (policy service, audit watcher, init, the network stack (one process for DHCPv4, UDP and TCP per [ADR-039](039-network-stack-architecture.md); DNS is a later record), virtio-blk driver, persistent ObjectStore, CambiObject CLI, Yggdrasil peer service, and the tier-dependent AI services described in [ADR-009](009-purpose-tiers-scope.md)). Beyond core services, general-purpose use involves spawned user programs — shells, editors, build systems, browser helper processes, PE-compatibility sandboxes. Any realistic Tier 3 session hits 32 before the user has opened their second application.
 
 [ADR-009](009-purpose-tiers-scope.md) commits the project to being a first-class general-purpose operating system across three deployment tiers. A cap of 32 is incompatible with that commitment at every tier.
 
@@ -591,3 +591,6 @@ The ADR planned for Phase 3.2c to refactor `SYS_REVOKE_CAPABILITY` from two args
 
 **Phase 3.2c — `ProcessId` widened to u64 (2026-04-12).**
 The ADR's Open Problem 9 described `ProcessId` becoming a `(slot_index, generation)` pair but did not specify the width. The original plan considered u32 encoding `(u16 slot, u16 generation)`, but this creates a hard ceiling at 65536 for both slot index and generation — Tier 3's `max_slots` is exactly 65536, leaving zero headroom. `ProcessId` was implemented as u64 with `(u32 slot, u32 generation)`, giving ~4 billion of each. Syscall args are already u64, so no ABI change. Cost: 4 extra bytes per ProcessId storage, negligible.
+
+**ADR-039 amends the core-process list (2026-11-28).**
+§ Problem's v1 roadmap list named "DHCP client, DNS resolver, TCP stack" as three core-service processes. [ADR-039](039-network-stack-architecture.md) makes DHCPv4, UDP and TCP one process, `user/net-stack`, which also absorbs `udp-stack` and its NTP wall-clock sync, and leaves DNS to a later record. The body's list now reads that way. The slot arithmetic here is unaffected: the list estimated an order of magnitude, and the count falls by one. Recorded because the review of ADR-039 (PR #10, 2026-11-03) read the two documents as in conflict.
