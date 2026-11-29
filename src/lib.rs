@@ -1730,26 +1730,6 @@ mod aarch64_logic_tests {
         assert!(17 > per_page_limit);
         assert!(16 <= per_page_limit);
     }
-
-    // PerCpu struct layout validation (mirrors percpu.rs layout table)
-    #[test]
-    fn test_percpu_documented_offsets() {
-        // The documented layout in percpu.rs:
-        // offset 0: self_ptr (8 bytes, *const PerCpu)
-        // offset 8: cpu_id (4 bytes, u32)
-        // offset 12: padding (4 bytes)
-        // offset 16: mpidr_aff (8 bytes, u64)
-        // offset 24: current_task_id (4 bytes, u32)
-        // offset 28: interrupt_depth (4 bytes, u32)
-        // total: 32 bytes
-        //
-        // Verify that the layout assumptions match u64 alignment rules.
-        assert_eq!(core::mem::size_of::<u64>(), 8);
-        assert_eq!(core::mem::size_of::<u32>(), 4);
-        assert_eq!(core::mem::size_of::<*const u8>(), 8); // 64-bit pointer
-        // Total with alignment padding: 8 + 4 + (4 pad) + 8 + 4 + 4 = 32
-        assert_eq!(8 + 4 + 4 + 8 + 4 + 4, 32);
-    }
 }
 
 #[cfg(test)]

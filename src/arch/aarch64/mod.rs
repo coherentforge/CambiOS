@@ -199,20 +199,22 @@ pub mod gdt {
         // No-op on AArch64
     }
 
-    /// Set the kernel stack pointer for exception return.
+    /// Record the incoming task's kernel-stack top for this CPU.
     ///
-    /// On AArch64, this writes SP_EL1 so the exception entry from EL0
-    /// lands on the correct kernel stack.
+    /// On AArch64 nothing loads `SP_EL1` from this value: an `eret` to EL0
+    /// leaves `SP_EL1` at the top of the frame it restored, and the next
+    /// entry from EL0 builds its frame from there. The value is what the
+    /// EL0-return frame check compares that frame against.
     ///
     /// # Safety
     /// Must be called from EL1 with interrupts masked (DAIF.I set).
     pub unsafe fn set_kernel_stack(stack_top: u64) {
-        // Store the kernel stack top in PerCpu (offset 24 from TPIDR_EL1).
-        // The timer ISR stub sets SP_EL1 from PerCpu in its restore path,
-        // right before ERET, so the next exception entry uses this stack.
+        // Store the kernel stack top in PerCpu (offset 24 from TPIDR_EL1),
+        // from the same switch hint `fpsimd::fp_switch_in` applies. Every
+        // `eret` to EL0 checks that the frame it resumes sits 288 bytes
+        // below this value (`frame_witness_mismatch_halt`).
         //
-        // We do NOT modify SP_EL1 here because the ISR is running on
-        // SP_EL1 — writing it mid-ISR would corrupt the active stack.
+        // SP_EL1 itself is not written: the ISR is running on it.
         //
         // SAFETY: TPIDR_EL1 is initialized. Called with interrupts masked.
         unsafe {
@@ -471,8 +473,8 @@ core::arch::global_asm!(
     "exception_vector_table:",
 
     // --- Group 0: Current EL with SP_EL0 (kernel, SPSel was 0) ---
-    // Exception entry forces SPSel=1, so SP = SP_EL1 on entry.
-    // set_kernel_stack() keeps SP_EL1 = kernel stack via SPSel toggle.
+    // Exception entry forces SPSel=1, so SP = SP_EL1 on entry: the
+    // current kernel stack, since this group is entered from EL1.
     // Synchronous (e.g., kernel data abort)
     ".balign 128",
     "b sync_el1_stub",
@@ -502,7 +504,9 @@ core::arch::global_asm!(
     "b unhandled_exception",
 
     // --- Group 2: Lower EL, AArch64 (user → kernel) ---
-    // SP_EL1 = kernel stack (set by set_kernel_stack on last ctx switch).
+    // SP_EL1 = the top of this task's kernel stack: the last eret to EL0
+    // left it at the top of the frame it restored, which the EL0-return
+    // frame check ties to PerCpu.kernel_stack_top.
     // Synchronous (SVC, data abort, instruction abort from EL0)
     ".balign 128",
     "b sync_el0_stub",
@@ -606,7 +610,7 @@ core::arch::global_asm!(
     // being resumed (PerCpu offsets 40 and 32); a mismatch is a switch
     // path that missed a save or a restore, and halts with a report.
     "and x5, x3, #0xF",
-    "cbnz x5, .Lfp_ok_timer",
+    "cbnz x5, .Lel0_ok_timer",
     "mrs x5, tpidr_el1",
     "ldr w6, [x5, #40]",      // PerCpu.fp_owner_slot
     "ldr w7, [x5, #32]",      // PerCpu.current_task_id
@@ -617,6 +621,20 @@ core::arch::global_asm!(
     "mov x2, x7",
     "bl fp_owner_mismatch_halt",
     ".Lfp_ok_timer:",
+    // Frame check, same gate: an EL0 frame sits 288 bytes below the top
+    // of its task's kernel stack, and PerCpu.kernel_stack_top holds the
+    // top the last applied switch hint named. A frame anywhere else is a
+    // frame that switch did not name (the FP owner check cannot see one:
+    // both of its fields come from the hint). Halt with a report.
+    "add x8, sp, #288",
+    "ldr x9, [x5, #24]",      // PerCpu.kernel_stack_top
+    "cmp x8, x9",
+    "b.eq .Lel0_ok_timer",
+    "mov x0, sp",
+    "mov x1, x8",
+    "mov x2, x9",
+    "bl frame_witness_mismatch_halt",
+    ".Lel0_ok_timer:",
     "msr elr_el1, x2",
     "msr spsr_el1, x3",
     // Restore SP_EL0 via SPSel toggle (QEMU traps msr sp_el0)
@@ -734,9 +752,10 @@ core::arch::global_asm!(
     "ldr x2, [sp, #248]",
     "ldr x3, [sp, #256]",
     "ldr x4, [sp, #264]",
-    // ADR-041 § 3 EL0-return owner check (see timer_isr_stub).
+    // ADR-041 § 3 EL0-return owner check, then the frame check (see
+    // timer_isr_stub).
     "and x5, x3, #0xF",
-    "cbnz x5, .Lfp_ok_sync",
+    "cbnz x5, .Lel0_ok_sync",
     "mrs x5, tpidr_el1",
     "ldr w6, [x5, #40]",      // PerCpu.fp_owner_slot
     "ldr w7, [x5, #32]",      // PerCpu.current_task_id
@@ -747,6 +766,15 @@ core::arch::global_asm!(
     "mov x2, x7",
     "bl fp_owner_mismatch_halt",
     ".Lfp_ok_sync:",
+    "add x8, sp, #288",
+    "ldr x9, [x5, #24]",      // PerCpu.kernel_stack_top
+    "cmp x8, x9",
+    "b.eq .Lel0_ok_sync",
+    "mov x0, sp",
+    "mov x1, x8",
+    "mov x2, x9",
+    "bl frame_witness_mismatch_halt",
+    ".Lel0_ok_sync:",
     "msr elr_el1, x2",
     "msr spsr_el1, x3",
     // Restore user SP_EL0 via SPSel toggle
@@ -1031,11 +1059,13 @@ extern "C" fn timer_isr_inner(current_sp: u64) -> u64 {
         // general-purpose registers (the stub restores those after we
         // return). Interrupts are masked: this is the IRQ handler.
         fpsimd::fp_switch_in(hint.task_slot);
-        if hint.kernel_stack_top != 0 {
-            // SAFETY: Called from IRQ handler at EL1 with interrupts masked.
-            // hint.kernel_stack_top is the top of the next task's kernel stack.
-            unsafe { gdt::set_kernel_stack(hint.kernel_stack_top); }
-        }
+        // Recorded for every switch, 0 included (the idle task, whose
+        // frames are never EL0): a stale top from the previous task would
+        // let the EL0-return frame check pass on that task's frame.
+        // SAFETY: Called from IRQ handler at EL1 with interrupts masked.
+        // hint.kernel_stack_top is the top of the next task's kernel stack
+        // (0 for idle); set_kernel_stack only records it in PerCpu.
+        unsafe { gdt::set_kernel_stack(hint.kernel_stack_top); }
         if hint.page_table_root != 0 {
             let current_ttbr0: u64;
             // SAFETY: reading TTBR0_EL1 is always safe at EL1.
@@ -1106,6 +1136,39 @@ extern "C" fn timer_isr_inner(current_sp: u64) -> u64 {
     }
 
     new_sp
+}
+
+/// The frame check at a return to EL0 failed: the frame about to be
+/// resumed does not sit at the top of the kernel stack the last applied
+/// switch hint named.
+///
+/// An EL0 frame is always 288 bytes below its task's kernel-stack top: the
+/// loader builds a task's first frame there, each `eret` to EL0 leaves
+/// `SP_EL1` at the top of the frame it restored, and the entry stubs build
+/// the next frame from that `SP_EL1`. `set_kernel_stack` records the
+/// incoming task's top in `PerCpu.kernel_stack_top` from the same hint
+/// `fp_switch_in` applies. So `frame_top` must equal `expected_top`; when
+/// it does not, this CPU is about to resume a frame the switch did not
+/// name, while the scheduler, the page tables and the FP registers belong
+/// to the task it did. Called from the three `eret` paths with interrupts
+/// masked. A kernel invariant broken is a decision, not a continue
+/// (ADR-040 § 4 shape): report and halt.
+#[unsafe(no_mangle)]
+extern "C" fn frame_witness_mismatch_halt(frame: *const SavedContext, frame_top: u64, expected_top: u64) -> ! {
+    // SAFETY: `frame` is the exit path's own `SavedContext` on this CPU's
+    // kernel stack, fully written before the exit sequence began.
+    let elr = unsafe { (*frame).elr_el1 };
+    // SAFETY: as above; the same frame, a second field.
+    let spsr = unsafe { (*frame).spsr_el1 };
+    // SAFETY: TPIDR_EL1 is set on every CPU that can reach an EL0 return.
+    let cpu = unsafe { percpu::current_percpu().cpu_id() };
+    // Interrupts are masked here: try_print, never a spin on a console the
+    // interrupted context may hold.
+    crate::io::try_print(format_args!(
+        "\n!!! KERNEL FAULT !!!\n  Type: EL0 return with a frame the switch did not name (frame top != PerCpu.kernel_stack_top)\n  CPU: {}\n  Frame top: {:#x}\n  Expected top: {:#x}\n  ELR: {:#x}\n  SPSR: {:#x}\n",
+        cpu, frame_top, expected_top, elr, spsr
+    ));
+    crate::halt()
 }
 
 // ============================================================================
@@ -1331,11 +1394,13 @@ core::arch::global_asm!(
     "ldr x2, [sp, #248]",          // elr_el1
     "ldr x3, [sp, #256]",          // spsr_el1
     "ldr x4, [sp, #264]",          // sp_el0
-    // ADR-041 § 3 EL0-return owner check (see timer_isr_stub). A frame
-    // restored here is another task's EL0 frame or a yielded task's
-    // EL1h resume frame; only the former is checked.
+    // ADR-041 § 3 EL0-return owner check, then the frame check (see
+    // timer_isr_stub). A frame restored here is another task's EL0 frame
+    // or a yielded task's EL1h resume frame, which sits lower on its
+    // stack; the gate is the frame's own mode, so only the former is
+    // checked.
     "and x5, x3, #0xF",
-    "cbnz x5, .Lfp_ok_yield",
+    "cbnz x5, .Lel0_ok_yield",
     "mrs x5, tpidr_el1",
     "ldr w6, [x5, #40]",           // PerCpu.fp_owner_slot
     "ldr w7, [x5, #32]",           // PerCpu.current_task_id
@@ -1346,6 +1411,15 @@ core::arch::global_asm!(
     "mov x2, x7",
     "bl fp_owner_mismatch_halt",
     ".Lfp_ok_yield:",
+    "add x8, sp, #288",
+    "ldr x9, [x5, #24]",           // PerCpu.kernel_stack_top
+    "cmp x8, x9",
+    "b.eq .Lel0_ok_yield",
+    "mov x0, sp",
+    "mov x1, x8",
+    "mov x2, x9",
+    "bl frame_witness_mismatch_halt",
+    ".Lel0_ok_yield:",
     "msr elr_el1, x2",
     "msr spsr_el1, x3",
     // Restore SP_EL0 via SPSel toggle (same technique as timer_isr_stub)
@@ -1450,11 +1524,11 @@ extern "C" fn yield_inner(current_sp: u64) -> u64 {
         // general-purpose registers. Interrupts are masked (`daifset` at
         // the top of `yield_save_and_switch`).
         fpsimd::fp_switch_in(hint.task_slot);
-        if hint.kernel_stack_top != 0 {
-            // SAFETY: Called with interrupts masked (daifset in trampoline).
-            // hint.kernel_stack_top is the next task's kernel stack top.
-            unsafe { gdt::set_kernel_stack(hint.kernel_stack_top); }
-        }
+        // Recorded for every switch, 0 included (see timer_isr_inner).
+        // SAFETY: Called with interrupts masked (daifset in trampoline).
+        // hint.kernel_stack_top is the next task's kernel stack top (0 for
+        // idle); set_kernel_stack only records it in PerCpu.
+        unsafe { gdt::set_kernel_stack(hint.kernel_stack_top); }
         if hint.page_table_root != 0 {
             let current_ttbr0: u64;
             // SAFETY: reading TTBR0_EL1 is always safe at EL1.

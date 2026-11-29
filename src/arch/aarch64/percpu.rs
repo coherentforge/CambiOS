@@ -45,8 +45,12 @@ pub const MAX_CPUS: usize = 256;
 /// |  40    | fp_owner_slot    |  4   |
 /// |  44    | (pad)            |  4   |
 ///
-/// The EL0 exit paths in `mod.rs` read `current_task_id` (offset 32) and
-/// `fp_owner_slot` (offset 40) by these offsets (ADR-041 § 3).
+/// Assembly reads fields by these offsets: the EL0 exit paths in `mod.rs`
+/// load `kernel_stack_top` (24, the frame check), `current_task_id` (32)
+/// and `fp_owner_slot` (40, ADR-041 § 3); `set_kernel_stack` stores at 24;
+/// `gic::current_cpu_index` reads `cpu_id` at 8. The `const` assertions
+/// after the struct fail the build of any aarch64 kernel whose layout
+/// moves without them.
 #[repr(C)]
 pub struct PerCpu {
     /// Pointer to self — enables `mrs x0, tpidr_el1` + load to get the struct.
@@ -55,9 +59,10 @@ pub struct PerCpu {
     cpu_id: u32,
     /// MPIDR affinity value (hardware CPU identity, used for SGIs)
     mpidr_aff: u64,
-    /// Kernel stack top for the current task. Updated on every context switch
-    /// via `set_kernel_stack()`. Read by exception stubs from EL0 to switch
-    /// to the correct kernel stack (offset 24 from TPIDR_EL1).
+    /// Kernel stack top of the task the last applied switch hint named.
+    /// Written by `set_kernel_stack()` on every context switch; read by
+    /// the EL0 exit paths, which check that the frame they resume sits
+    /// 288 bytes below it (offset 24 from TPIDR_EL1).
     kernel_stack_top: u64,
     /// Slot of the task running on this CPU (0 = idle/none). Written by
     /// `fpsimd::fp_switch_in` when a `ContextSwitchHint` is applied; read
@@ -70,6 +75,16 @@ pub struct PerCpu {
     /// this CPU's scheduler critical section (ADR-041 § 3).
     fp_owner_slot: u32,
 }
+
+// The layout table above, checked on every aarch64 kernel build (the
+// assembly and `gic.rs` read these offsets as literals).
+const _: () = assert!(core::mem::offset_of!(PerCpu, self_ptr) == 0);
+const _: () = assert!(core::mem::offset_of!(PerCpu, cpu_id) == 8);
+const _: () = assert!(core::mem::offset_of!(PerCpu, mpidr_aff) == 16);
+const _: () = assert!(core::mem::offset_of!(PerCpu, kernel_stack_top) == 24);
+const _: () = assert!(core::mem::offset_of!(PerCpu, current_task_id) == 32);
+const _: () = assert!(core::mem::offset_of!(PerCpu, interrupt_depth) == 36);
+const _: () = assert!(core::mem::offset_of!(PerCpu, fp_owner_slot) == 40);
 
 // SAFETY: PerCpu is only accessed by its owning CPU (via TPIDR_EL1), so there
 // is no cross-thread sharing of a single instance. The static array requires
@@ -296,20 +311,6 @@ pub unsafe fn current_percpu_mut() -> &'static mut PerCpu {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::mem;
-
-    #[test]
-    fn test_percpu_struct_layout() {
-        // Verify offsets match the documented layout (used in assembly)
-        assert_eq!(mem::offset_of!(PerCpu, self_ptr), 0);
-        assert_eq!(mem::offset_of!(PerCpu, cpu_id), 8);
-        // pad at 12
-        assert_eq!(mem::offset_of!(PerCpu, mpidr_aff), 16);
-        assert_eq!(mem::offset_of!(PerCpu, kernel_stack_top), 24);
-        assert_eq!(mem::offset_of!(PerCpu, current_task_id), 32);
-        assert_eq!(mem::offset_of!(PerCpu, interrupt_depth), 36);
-        assert_eq!(mem::offset_of!(PerCpu, fp_owner_slot), 40);
-    }
 
     #[test]
     fn test_percpu_fp_owner_slot() {

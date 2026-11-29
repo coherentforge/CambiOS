@@ -14,11 +14,11 @@ src/arch/aarch64/mod.rs:171:USER_CS
 src/arch/aarch64/mod.rs:173:USER_SS
 src/arch/aarch64/mod.rs:175:KERNEL_CS
 src/arch/aarch64/mod.rs:177:KERNEL_SS
-src/arch/aarch64/mod.rs:936:SAVED_CTX_ELR_INDEX
-src/arch/aarch64/mod.rs:938:SAVED_CTX_SPSR_INDEX
-src/arch/aarch64/mod.rs:940:SAVED_CTX_SP_EL0_INDEX
-src/arch/aarch64/mod.rs:943:PL011_PHYS
-src/arch/aarch64/mod.rs:953:MAX_DEBUG_SWITCHES
+src/arch/aarch64/mod.rs:964:SAVED_CTX_ELR_INDEX
+src/arch/aarch64/mod.rs:966:SAVED_CTX_SPSR_INDEX
+src/arch/aarch64/mod.rs:968:SAVED_CTX_SP_EL0_INDEX
+src/arch/aarch64/mod.rs:971:PL011_PHYS
+src/arch/aarch64/mod.rs:981:MAX_DEBUG_SWITCHES
 src/arch/aarch64/paging.rs:49:DESC_VALID
 src/arch/aarch64/paging.rs:51:DESC_TABLE
 src/arch/aarch64/paging.rs:53:DESC_AF

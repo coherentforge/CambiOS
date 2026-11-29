@@ -74,8 +74,8 @@ src/arch/aarch64/mod.rs:170:placeholder
 src/arch/aarch64/mod.rs:172:placeholder
 src/arch/aarch64/mod.rs:174:placeholder
 src/arch/aarch64/mod.rs:176:placeholder
-src/arch/aarch64/mod.rs:530:placeholder
-src/arch/aarch64/mod.rs:1211:eventually
+src/arch/aarch64/mod.rs:534:placeholder
+src/arch/aarch64/mod.rs:1274:eventually
 src/arch/riscv64/mod.rs:119:placeholder
 src/arch/riscv64/mod.rs:121:placeholder
 src/arch/riscv64/mod.rs:123:placeholder
