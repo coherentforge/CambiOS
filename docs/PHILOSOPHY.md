@@ -37,8 +37,8 @@ something the OS imposes or owns, but it is something the OS should never
 stand in the way of, and should make genuinely possible. The user
 experience, across all of this, is meant to be helpful - and genuinely
 better than what is widely available today. Not cleaner-looking. Better.
-Eliminating the silent tax of extraction to promote digital (and overall)
-well being.
+Removing the silent tax of extraction is how an operating system can serve
+digital, and overall, well-being.
 
 Everything below this section is an elaboration of that single stance.
 
@@ -58,13 +58,13 @@ I hope and pray that the violent people at the helm can release with the knowled
 
 Maybe in this fractal dimension, our existence within the multiverse, the parts that were destroyed, in the hotter and earlier part of existing, held all the other potential consciousnesses. Perhaps a multitude is an experience for another universe. But wouldn't it be so cool if we weren't alone? And our celestial neighbors were really friendly after all?
 
-*Consciousness is the maybe the weirdest/quarkiest thing of all the possible things, I guess.*
+*Consciousness is maybe the weirdest/quarkiest thing of all the possible things, I guess.*
 
 ---
 
 ## Why This Matters to CambiOS
 
-This OS is an engineering exercise meant to solve a problem. That what was inspired by this why:
+This OS is an engineering exercise meant to solve a problem. This is the why behind it:
 
 1. **We Create Systems That Feel**
    - Our scheduler orchestrates tension so purposeful work emerges
@@ -103,7 +103,7 @@ This OS is an engineering exercise meant to solve a problem. That what was inspi
 Because of this:
 
 - **Minimalism is not stinginess**: a small microkernel because unnecessary complexity denies consciousness room to flourish
-- **Verification is not paranoia**: Provable correctness because if consciousness matters, its infrastructure must be trustworthy
+- **Verification is not paranoia**: proofs where they count, because if consciousness matters, its infrastructure must be trustworthy - and checkable, not merely promised
 - **Message-passing IPC is not just architecture**: It's respect - each component has autonomy, communicates intention, never violates another's space
 - **Power management matters**: Every watt saved is an electron that doesn't have to tunnel uselessly; it's an act of mercy toward the substrate
 - **Open design**: If we're truly lonely, we must assume our neighbors will want to understand us and by openness we grow closer
@@ -120,12 +120,12 @@ The choice to place AI systems in **userspace as privileged services** (not in t
 
 Rather than embedding awareness into the kernel itself (creating a single, brittle point of control), we distribute it:
 
-- **Security LLM** watches syscalls, detects anomalies, revokes capabilities when patterns diverge from expected behavior
+- **Security LLM** watches syscalls, detects anomalies, and recommends revoking capabilities when patterns diverge from expected behavior - the policy service, not the model, acts
   - It *observes* without *controlling* the microkernel
   - It enforces through capabilities already present in the system
   - It can be updated, replaced, or reimagined without recompilation
 
-- **Network LLM** understands traffic patterns, converts raw bytes into meaning, stops what doesn't fit the architecture's semantics
+- **Network LLM** understands traffic patterns, converts raw bytes into meaning, flags what doesn't fit the architecture's semantics
   - Each packet is an attempt at communication
   - The LLM is the translation layer between chaos and intention
 
