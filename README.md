@@ -72,7 +72,7 @@ The full build / test / lint commands and their rationale live in [CLAUDE.md](CL
 
 ## Architecture
 
-CambiOS starts with a microkernel. This foundation handles five things: scheduling, memory management, IPC, syscall dispatch, and cryptographic identity. Filesystems, networking, device drivers, window management, and every other service run as isolated user-space processes communicating over capability-checked IPC.
+CambiOS starts with a microkernel. It does five things: scheduling, memory management, IPC, capability enforcement, and interrupt handling; it also binds process identity and verifies signed ELFs, because only its privilege can. [docs/CambiOS.md § 2](docs/CambiOS.md#2-minimal-kernel-maximal-isolation) names the two things in the kernel today that this rule does not cover. Filesystems, networking, device drivers, window management, and every other service run as isolated user-space processes communicating over capability-checked IPC.
 
 This is structural isolation, rather than policy. A buggy filesystem service cannot corrupt the kernel. A compromised network driver cannot read another process's memory. A malicious module cannot forge the identity of a peer.
 
