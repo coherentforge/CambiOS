@@ -58,6 +58,10 @@ github_blob_url = "https://github.com/coherentforge/cambios/blob/main"
 "035-translation-layer-compatibility" = "035-translation-layer-compatibility"
 "036-typed-mmio-register-blocks" = "036-typed-mmio-register-blocks"
 "037-native-app-framework" = "037-native-app-framework"
+"038-sandboxed-guest-processes" = "038-sandboxed-guest-processes"
+"039-network-stack-architecture" = "039-network-stack-architecture"
+"040-trap-entry-discipline" = "040-trap-entry-discipline"
+"041-user-fp-simd-register-state" = "041-user-fp-simd-register-state"
 
 # Kernel docs/<FOO>.md references in ADR bodies (`](../FOO.md)`) -> site URL.
 # Anything not listed falls through to a GitHub blob link.
