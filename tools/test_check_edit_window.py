@@ -205,6 +205,19 @@ class LinkedWorktree(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class TrustedRemotes(unittest.TestCase):
+    """Which remotes' history counts as published for a push."""
+
+    def test_origin_alone_for_a_push_to_origin(self):
+        self.assertEqual(cew.trusted_remotes("origin"), ["origin"])
+
+    def test_origin_and_the_destination(self):
+        self.assertEqual(cew.trusted_remotes("sandbox"), ["origin", "sandbox"])
+
+    def test_origin_alone_without_a_name(self):
+        self.assertEqual(cew.trusted_remotes(None), ["origin"])
+
+
 class PublishedChange(unittest.TestCase):
     """A Claude-authored commit rebased onto a moved main and pushed
     again. Its change is already on the remote, but the edit log never
@@ -278,12 +291,23 @@ class PublishedChange(unittest.TestCase):
     def edit_line_25(self):
         self.replace_line(25, "line 25, edited")
 
-    def push(self, remote="origin", remote_oid=None):
-        """The pre-push hook for `topic`, as git runs it."""
+    def push(self, remote="origin", remote_oid=None, by_path=False):
+        """The pre-push hook for `topic`, as git runs it: the remote's name
+        and URL, or, for a push by path, the path twice."""
+        url = str(self.base / f"{remote}.git")
         line = f"refs/heads/topic {self.rev()} refs/heads/topic {remote_oid or self.published}\n"
         return subprocess.run(
-            [sys.executable, str(GATE), remote, str(self.base / f"{remote}.git")],
+            [sys.executable, str(GATE), url if by_path else remote, url],
             cwd=self.repo, env=self.env, input=line, text=True, capture_output=True)
+
+    def add_sandbox(self):
+        self.add_remote("sandbox")
+        self.git("remote", "add", "sandbox", str(self.base / "sandbox.git"))
+
+    def claude_commit_on_topic(self):
+        self.git("switch", "-q", "-c", "topic")
+        self.edit_line_25()
+        self.claude_commit()
 
     def test_rebased_change_already_on_the_remote_passes(self):
         self.publish_then_rebase(self.edit_line_25)
@@ -305,10 +329,39 @@ class PublishedChange(unittest.TestCase):
         self.claude_commit("--amend")
         self.assertEqual(self.push().returncode, 1)
 
+    def test_a_commit_only_on_the_sandbox_is_checked_when_pushed_to_origin(self):
+        self.claude_commit_on_topic()
+        self.add_sandbox()
+        self.git("push", "-q", "sandbox", "topic")
+        result = self.push(remote="origin", remote_oid=ZERO_OID)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("a.txt", result.stderr)
+
+    def test_a_commit_on_origin_is_not_checked_again_on_the_way_to_the_sandbox(self):
+        self.claude_commit_on_topic()
+        self.git("push", "-q", "origin", "topic")
+        self.add_sandbox()
+        result = self.push(remote="sandbox", remote_oid=ZERO_OID)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_push_by_path_counts_origin(self):
+        # tools/sandbox pushes main to the exchange by path, not by name.
+        self.claude_commit_on_topic()
+        self.git("push", "-q", "origin", "topic")
+        self.add_remote("exchange")
+        result = self.push(remote="exchange", remote_oid=ZERO_OID, by_path=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_rebased_origin_change_pushed_to_the_sandbox_passes(self):
+        self.publish_then_rebase(self.edit_line_25)
+        self.add_sandbox()
+        result = self.push(remote="sandbox", remote_oid=ZERO_OID)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("already on origin/topic", result.stderr)
+
     def test_a_change_only_on_another_remote_is_refused(self):
         self.publish_then_rebase(self.edit_line_25)
-        self.add_remote("sandbox")
-        self.git("remote", "add", "sandbox", str(self.base / "sandbox.git"))
+        self.add_sandbox()
         self.git("push", "-q", "sandbox", f"{self.published}:refs/heads/topic")
         self.git("push", "-q", "origin", "--delete", "topic")
         result = self.push(remote_oid=ZERO_OID)

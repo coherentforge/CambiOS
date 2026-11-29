@@ -18,7 +18,8 @@ Git invokes a pre-push hook with the line(s) of "<local_ref>
 range, this script:
 
   1. Lists the commits being pushed (`git rev-list <remote>..<local>
-     --not --remotes`: commits no remote-tracking ref has yet).
+     --not --remotes=origin --remotes=<destination>`: commits neither
+     origin nor the destination has yet; see `trusted_remotes`).
   2. For each commit with a `Co-Authored-By: Claude` trailer:
      a. Pulls the modified file list (`git diff-tree --no-commit-id
         --name-only -r <commit>`).
@@ -61,7 +62,7 @@ A rebase or a cherry-pick writes new commits whose changes are
 already published; the edit log may never have seen those files
 by their repository path (a scratch copy, a patch, an edit logged
 before the log recorded worktree files by repository path). A
-file missing from the log is accepted when a commit the
+file missing from the log is accepted when a commit origin or the
 destination remote already has, outside the history being pushed,
 changed it the same way: the `git patch-id --verbatim` of that
 commit's diff of the file equals this commit's (2026-11-29, the
@@ -72,15 +73,15 @@ file does not either. Any extra or altered hunk, whitespace
 included, and any conflict resolution give a different id. A
 binary change has no text diff and is never accepted this way.
 
-Only the remote being pushed to counts (the hook's first
-argument), never another remote: a change that exists only on the
-sandbox exchange is the sandboxed agent's work, and bringing it to
-origin stays a decision the gate refuses to make. Each acceptance
-prints a NOTICE naming the published commit and its ref. This
-extends the rule in `commits_in_range` (a commit a remote already
-has is not checked again) to a rewritten copy of such a commit; it
-does not help a file's first publication, which still needs the
-log.
+Only origin and the remote being pushed to count
+(`trusted_remotes`), never another remote: a change that exists
+only on the sandbox exchange is the sandboxed agent's work, and
+bringing it to origin stays a decision the gate refuses to make.
+Each acceptance prints a NOTICE naming the published commit and its
+ref. This extends the rule in `commits_in_range` (a commit origin or
+the destination already has is not checked again) to a rewritten
+copy of such a commit; it does not help a file's first publication,
+which still needs the log.
 
 The "union of all sessions" check is intentionally loose: it
 accepts a commit whose files were touched by *some* Claude
@@ -196,6 +197,31 @@ def lockfile_diff(commit: str, path: str) -> tuple[list[str], bool]:
 # baseline; fall back to inspecting the full new branch range.
 ZERO_OID = "0" * 40
 
+# The shared repository every clone pushes to. Its history counts as
+# published whatever the push's destination. A clone that names it
+# otherwise gets the stricter rule, the destination alone.
+CANONICAL_REMOTE = "origin"
+
+
+def trusted_remotes(remote: str | None) -> list[str]:
+    """The remotes whose tracking refs count as published for a push to
+    `remote`: the canonical remote and the destination (a path or URL
+    matches no tracking ref, so it adds nothing). Another remote's
+    history does not count: commits that
+    exist only on the sandbox exchange (refs/remotes/sandbox/*, fetched
+    from the agent) are checked when they are pushed to origin. A push
+    by path or URL, as tools/sandbox pushes main to the exchange, names
+    no remote, so origin alone counts and main is not checked again."""
+    names = [CANONICAL_REMOTE]
+    if remote and remote != CANONICAL_REMOTE:
+        names.append(remote)
+    return names
+
+
+def remote_args(remotes: list[str]) -> list[str]:
+    """`--remotes=<name>` for each name: that remote's tracking refs."""
+    return [f"--remotes={name}" for name in remotes]
+
 
 def file_change_id(commit: str, path: str) -> str | None:
     """The patch-id of `commit`'s change to `path`, whitespace kept, so
@@ -218,15 +244,16 @@ def file_change_id(commit: str, path: str) -> str | None:
     return out.split()[0] if out.strip() else None
 
 
-def published_change(commit: str, local_oid: str, path: str, remote: str) -> str | None:
-    """A commit `remote` already has, outside the history being pushed,
-    whose change to `path` is `commit`'s: `commit` is that change
-    rebased or cherry-picked. See "Published changes" above."""
+def published_change(commit: str, local_oid: str, path: str,
+                     remotes: list[str]) -> str | None:
+    """A commit one of `remotes` already has, outside the history being
+    pushed, whose change to `path` is `commit`'s: `commit` is that
+    change rebased or cherry-picked. See "Published changes" above."""
     change = file_change_id(commit, path)
     if change is None:
         return None
     candidates = subprocess.check_output(
-        ["git", "rev-list", "--no-merges", f"--remotes={remote}", "--not",
+        ["git", "rev-list", "--no-merges", *remote_args(remotes), "--not",
          local_oid, "--", path],
         text=True,
     ).split()
@@ -236,14 +263,18 @@ def published_change(commit: str, local_oid: str, path: str, remote: str) -> str
     return None
 
 
-def ref_holding(commit: str, remote: str) -> str:
-    """The first of `remote`'s tracking refs that contains `commit`."""
+def ref_holding(commit: str, remotes: list[str]) -> str:
+    """The first branch of one of `remotes` that contains `commit`;
+    `<remote>/HEAD` is skipped, since its short name is the bare remote."""
     refs = subprocess.check_output(
-        ["git", "for-each-ref", "--contains", commit, "--count=1",
-         "--format=%(refname:short)", f"refs/remotes/{remote}/"],
+        ["git", "for-each-ref", "--contains", commit, "--format=%(refname)",
+         *(f"refs/remotes/{name}/" for name in remotes)],
         text=True,
-    ).strip()
-    return refs or f"{remote}"
+    ).split()
+    for ref in refs:
+        if not ref.endswith("/HEAD"):
+            return ref.removeprefix("refs/remotes/")
+    return ", ".join(remotes)
 
 
 def edit_log_dir() -> Path:
@@ -299,21 +330,24 @@ def commit_files(commit: str) -> list[str]:
     return out.splitlines() if out else []
 
 
-def commits_in_range(local_oid: str, remote_oid: str) -> list[str]:
+def commits_in_range(local_oid: str, remote_oid: str, remotes: list[str]) -> list[str]:
     """Walk commits being pushed. On branch creation (remote == zero
     oid), inspect the entire new branch; on an update, the commits
     after the remote's tip. Either way, only commits not yet reachable
-    from any remote-tracking ref: a commit some remote already has was
-    published once, and checking it again only re-fires on history (a
-    push to the sandbox exchange re-checked the batch already on
-    origin/main, 2026-11-19)."""
+    from a tracking ref of `remotes` (`trusted_remotes`): a commit
+    origin or the destination already has was published once, and
+    checking it again only re-fires on history (a push to the sandbox
+    exchange re-checked the batch already on origin/main, 2026-11-19).
+    Until 2026-11-29 every remote counted, so a commit only the sandbox
+    exchange had went unchecked when pushed to origin."""
     if remote_oid == ZERO_OID:
-        rev_args = ["git", "rev-list", local_oid, "--not", "--remotes"]
+        rev_args = ["git", "rev-list", local_oid, "--not", *remote_args(remotes)]
     elif local_oid == ZERO_OID:
         # Branch deletion — nothing being pushed forward to inspect.
         return []
     else:
-        rev_args = ["git", "rev-list", f"{remote_oid}..{local_oid}", "--not", "--remotes"]
+        rev_args = ["git", "rev-list", f"{remote_oid}..{local_oid}", "--not",
+                    *remote_args(remotes)]
     out = subprocess.check_output(rev_args, text=True).strip()
     return out.splitlines() if out else []
 
@@ -324,6 +358,7 @@ def main() -> int:
     # Git passes the pre-push hook the destination remote's name (or its
     # URL when the push names no remote, which matches no tracking ref).
     remote = sys.argv[1] if len(sys.argv) > 1 else None
+    remotes = trusted_remotes(remote)
 
     # Read the pre-push protocol stdin: lines of
     #   <local_ref> <local_oid> <remote_ref> <remote_oid>
@@ -344,7 +379,7 @@ def main() -> int:
         if local_oid == ZERO_OID:
             continue  # branch deletion — nothing to inspect
 
-        for commit in commits_in_range(local_oid, remote_oid):
+        for commit in commits_in_range(local_oid, remote_oid, remotes):
             try:
                 if not commit_is_claude(commit):
                     continue
@@ -370,14 +405,13 @@ def main() -> int:
                     if derived_lockfile(f, changed, edit_union, diff_lines, created):
                         derived.append((commit, f))
                         continue
-                if remote is not None:
-                    try:
-                        source = published_change(commit, local_oid, f, remote)
-                    except subprocess.CalledProcessError:
-                        source = None  # no answer: the file stays missing
-                    if source is not None:
-                        published.append((commit, f, source))
-                        continue
+                try:
+                    source = published_change(commit, local_oid, f, remotes)
+                except subprocess.CalledProcessError:
+                    source = None  # no answer: the file stays missing
+                if source is not None:
+                    published.append((commit, f, source))
+                    continue
                 missing.append(f)
             if missing:
                 violations.append((commit, local_ref, missing))
@@ -426,7 +460,7 @@ def main() -> int:
         )
         print(
             f"NOTICE: {short}: accepted {f}: the same change as {source_short}, "
-            f"already on {ref_holding(source, remote)} (see check-edit-window.py "
+            f"already on {ref_holding(source, remotes)} (see check-edit-window.py "
             "\"Published changes\").",
             file=sys.stderr,
         )
@@ -445,7 +479,11 @@ def main() -> int:
         file=sys.stderr,
     )
     print(
-        "  that no commit already on the remote changes the same way:",
+        "  that no commit already on origin or the destination changes",
+        file=sys.stderr,
+    )
+    print(
+        "  the same way:",
         file=sys.stderr,
     )
     print("", file=sys.stderr)
