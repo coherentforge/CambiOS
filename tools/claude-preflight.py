@@ -26,9 +26,15 @@ recurrence rather than tightening prose — this script is the mechanism.
 
 If the env var `CLAUDE_PREFLIGHT_SESSION` is set, this script ALSO
 records each invocation in a per-session state file under
-`.git/claude-preflight/<session_id>.json`. The first call in a session
-snapshots `git status --porcelain` (tracked files only) into
-`initial_dirty_files`; subsequent calls add to `preflighted`.
+`claude-preflight/<session_id>.json` in the git directory of the
+checkout that holds the file (`.git/` in the main clone,
+`.git/worktrees/<name>/` for a linked worktree), where the commit-msg
+gate for that checkout reads it. The first call in a session for a
+checkout snapshots that checkout's `git status --porcelain` (tracked
+files only) into `initial_dirty_files`; subsequent calls add to
+`preflighted`. The status and diffs printed are that checkout's too:
+asked from the main clone about a worktree file, git reported a
+dirty file as clean.
 
 The companion `tools/check-preflight-discipline.py` runs in the
 commit-msg phase and rejects Claude-authored commits whose staged set
@@ -72,6 +78,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 
 def run(cmd: list[str]) -> tuple[int, str]:
@@ -82,26 +89,79 @@ def run(cmd: list[str]) -> tuple[int, str]:
     return proc.returncode, proc.stdout
 
 
-def repo_root() -> Path:
-    rc, out = run(["git", "rev-parse", "--show-toplevel"])
-    if rc != 0:
-        raise RuntimeError("not inside a git working tree")
-    return Path(out.strip())
+class Checkout(NamedTuple):
+    root: Path        # the working tree's top directory
+    git_dir: Path     # this checkout's own git directory
+    common_dir: Path  # the git directory every worktree shares
 
 
-def session_state_path(session_id: str) -> Path:
-    return repo_root() / ".git" / "claude-preflight" / f"{session_id}.json"
+def checkout_at(where: Path) -> Checkout | None:
+    """The checkout holding `where`, or None outside a git checkout."""
+    rc, out = run(["git", "-C", str(where), "rev-parse", "--path-format=absolute",
+                   "--show-toplevel", "--git-dir", "--git-common-dir"])
+    lines = out.splitlines()
+    if rc != 0 or len(lines) != 3:
+        return None
+    return Checkout(*(Path(line).resolve() for line in lines))
 
 
-def init_session_state(session_id: str) -> dict:
-    """First preflight in a session: snapshot HEAD + tracked-file dirty
-    set so the commit-msg gate can later reject sweeps. Untracked (`??`)
-    files are excluded — they have no HEAD baseline and are not the
-    sweep shape we're guarding against."""
-    rc_head, head = run(["git", "rev-parse", "HEAD"])
+def nearest_dir(path: Path) -> Path:
+    """`path`'s closest existing ancestor: a file about to be created
+    may sit in a directory that does not exist yet."""
+    for d in path.parents:
+        if d.is_dir():
+            return d
+    return Path.cwd()
+
+
+class Target(NamedTuple):
+    holder: Checkout | None  # the checkout holding the file
+    git_path: str            # the file as git commands in `holder` name it
+    state: Checkout | None   # the checkout whose session state records it
+    key: str                 # the name recorded in `preflighted`
+
+
+def resolve_target(arg: str) -> Target:
+    """A file in a checkout of the session's repository (the main clone
+    or a linked worktree) is described by, and recorded in, that
+    checkout: its commit-msg gate runs there. A path given relative to
+    the current directory is recorded by its path in that checkout,
+    the name `git diff --cached` prints there. An absolute path is
+    recorded as given, so it never matches a staged name: the
+    PreToolUse hook passes absolute paths with its output discarded,
+    and its calls have never counted toward the commit gate. Anything
+    else is described where it is and recorded in the session's own
+    checkout, as before."""
+    abs_path = Path(arg).resolve()
+    session = checkout_at(Path(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()))
+    holder = checkout_at(nearest_dir(abs_path))
+    git_path = arg
+    if holder is not None:
+        try:
+            git_path = str(abs_path.relative_to(holder.root))
+        except ValueError:
+            holder, git_path = None, arg
+    same_repo = (holder is not None and session is not None
+                 and holder.common_dir == session.common_dir)
+    state = holder if same_repo else session
+    key = git_path if same_repo and not Path(arg).is_absolute() else arg
+    return Target(holder, git_path, state, key)
+
+
+def session_state_path(session_id: str, checkout: Checkout) -> Path:
+    return checkout.git_dir / "claude-preflight" / f"{session_id}.json"
+
+
+def init_session_state(session_id: str, checkout: Checkout) -> dict:
+    """First preflight in a session for this checkout: snapshot HEAD +
+    tracked-file dirty set so the commit-msg gate can later reject
+    sweeps. Untracked (`??`) files are excluded — they have no HEAD
+    baseline and are not the sweep shape we're guarding against."""
+    git = ["git", "-C", str(checkout.root)]
+    rc_head, head = run(git + ["rev-parse", "HEAD"])
     head = head.strip() if rc_head == 0 else ""
 
-    _, status_out = run(["git", "status", "--porcelain"])
+    _, status_out = run(git + ["status", "--porcelain"])
     initial_dirty: list[str] = []
     for line in status_out.splitlines():
         if len(line) < 4:
@@ -126,19 +186,20 @@ def init_session_state(session_id: str) -> dict:
     }
 
 
-def record_preflight(session_id: str, file_path: str) -> None:
-    """Append `file_path` to the session's `preflighted` set. Initializes
-    the state file on first call. Best-effort: any IO error is logged
-    to stderr and swallowed — a broken state file MUST NOT prevent
-    Claude from running preflight, since that would block all editing."""
+def record_preflight(session_id: str, checkout: Checkout, key: str) -> None:
+    """Append `key` to the session's `preflighted` set for `checkout`.
+    Initializes the state file on first call. Best-effort: any IO error
+    is logged to stderr and swallowed — a broken state file MUST NOT
+    prevent Claude from running preflight, since that would block all
+    editing."""
     try:
-        state_path = session_state_path(session_id)
+        state_path = session_state_path(session_id, checkout)
         state_path.parent.mkdir(parents=True, exist_ok=True)
         if state_path.exists():
             state = json.loads(state_path.read_text())
         else:
-            state = init_session_state(session_id)
-        state.setdefault("preflighted", {})[file_path] = {
+            state = init_session_state(session_id, checkout)
+        state.setdefault("preflighted", {})[key] = {
             "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
         state_path.write_text(json.dumps(state, indent=2) + "\n")
@@ -155,19 +216,24 @@ def main() -> int:
         return 1
 
     path = sys.argv[1]
+    target = resolve_target(path)
 
     # Record this preflight for the current session, if one is declared.
     # Backward-compatible: when CLAUDE_PREFLIGHT_SESSION is unset, this
     # is a no-op and the script behaves exactly as before.
     session = os.environ.get("CLAUDE_PREFLIGHT_SESSION")
-    if session:
-        record_preflight(session, path)
+    if session and target.state is not None:
+        record_preflight(session, target.state, target.key)
 
     print(f"=== preflight: {path} ===")
 
+    # Every git command asks the checkout that holds the file.
+    git = ["git", "-C", str(target.holder.root)] if target.holder else ["git"]
+    rel = target.git_path
+
     # HEAD commit that last touched the file, if any.
     print("--- HEAD ---")
-    rc, head_log = run(["git", "log", "-1", "--format=%h %s (%cr)", "--", path])
+    rc, head_log = run(git + ["log", "-1", "--format=%h %s (%cr)", "--", rel])
     if rc == 0 and head_log.strip():
         print(head_log.rstrip())
     else:
@@ -176,15 +242,15 @@ def main() -> int:
     # Working-tree status for the file.
     print()
     print("--- status ---")
-    _, status_out = run(["git", "status", "--short", "--", path])
+    _, status_out = run(git + ["status", "--short", "--", rel])
     if not status_out.strip():
         print("(clean)")
         return 0
     print(status_out.rstrip())
 
     # Staged + unstaged diffs.
-    _, staged = run(["git", "diff", "--cached", "--", path])
-    _, unstaged = run(["git", "diff", "--", path])
+    _, staged = run(git + ["diff", "--cached", "--", rel])
+    _, unstaged = run(git + ["diff", "--", rel])
 
     if staged.strip():
         print()

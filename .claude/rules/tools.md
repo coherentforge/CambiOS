@@ -30,6 +30,10 @@ What the hooks require of a commit is stated in the root [CLAUDE.md](../../CLAUD
 #    AND was never preflighted. Catches the 6th-recurrence shape that H1
 #    misses (within-file sweeps). Set `CLAUDE_PREFLIGHT_SESSION=<id>`
 #    once per session to enable enforcement; warn-but-pass when unset.
+#    The state lives in the git directory of the checkout that holds
+#    the file, so a commit in a linked worktree is checked against that
+#    worktree (2026-11-29). Only a preflight given a relative path
+#    counts; the PreToolUse hook's absolute-path calls do not.
 #    Script: tools/check-preflight-discipline.py.
 # Pre-push hook (Claude-authored commits only):
 # 3. Edit-window gate (2026-04-25): rejects pushes whose Claude-authored

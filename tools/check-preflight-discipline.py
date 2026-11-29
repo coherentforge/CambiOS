@@ -25,6 +25,13 @@ Gradual rollout: this gate only fires when both
   (a) `CLAUDE_PREFLIGHT_SESSION` is set in the committer's env, AND
   (b) a state file exists for that session.
 
+The state is read from this checkout's own git directory (`git
+rev-parse --absolute-git-dir`: `.git/` in the main clone,
+`.git/worktrees/<name>/` for a linked worktree), where
+tools/claude-preflight.py records preflights of this checkout's
+files. A path built from the checkout root found no state in a
+linked worktree, whose `.git` is a file, so the gate never ran there.
+
 If either is missing, emit a one-line warning to stderr and exit 0.
 That keeps Jason's manual commits and any pre-adoption Claude
 sessions unblocked. Once adoption is universal, remove the
@@ -79,12 +86,12 @@ def main() -> int:
         )
         return 0
 
-    repo = Path(
+    git_dir = Path(
         subprocess.check_output(
-            ["git", "rev-parse", "--show-toplevel"], text=True
+            ["git", "rev-parse", "--absolute-git-dir"], text=True
         ).strip()
     )
-    state_path = repo / ".git" / "claude-preflight" / f"{session}.json"
+    state_path = git_dir / "claude-preflight" / f"{session}.json"
     if not state_path.exists():
         print(
             f"NOTICE: no preflight state for session {session}; skipping "
