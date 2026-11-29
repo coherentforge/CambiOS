@@ -116,6 +116,7 @@ def main():
     try:
         arch_list = _lists.arches()
         triples = _lists.per_arch("TRIPLE", arch_list)
+        kernel_triples = _lists.per_arch("KERNEL_TRIPLE", arch_list)
         pins = _lists.make_vars("LIMINE_DIR", "LIMINE_COMMIT", "ELF_LINK_TARGET")
     except _lists.ListError as e:
         print(f"check-env: {e}", file=sys.stderr)
@@ -149,7 +150,11 @@ def main():
         installed = set(installed.split())
         host = _lists.make_vars("HOST_TARGET")["HOST_TARGET"][0]
         test_target = _lists.make_vars("TEST_TARGET")["TEST_TARGET"][0]
-        wanted = [(triples[a][0], f"`make check-all` ({a} kernel)") for a in arch_list]
+        wanted = [(kernel_triples[a][0], f"`make check-all` ({a} kernel)") for a in arch_list]
+        # A user-crate triple that differs from the kernel's (aarch64: the
+        # kernel is soft-float, ADR-041 § 1; user crates are not).
+        wanted += [(triples[a][0], f"`make check-user` ({a} user crates)")
+                   for a in arch_list if triples[a][0] != kernel_triples[a][0]]
         wanted.append((test_target, "`make test` (unit tests build for the host triple)"))
         if IS_MAC:
             wanted.append((pins["ELF_LINK_TARGET"][0], "`make test` links the unit tests as ELF on a macOS host"))
@@ -163,6 +168,11 @@ def main():
             ok("clippy")
         else:
             missing("needed", "clippy", "`make check-clippy`", "rustup component add clippy")
+        if re.search(r"^llvm-tools", comps, re.M):
+            ok("llvm-tools", "llvm-objdump for the aarch64 FP/SIMD gate")
+        else:
+            missing("needed", "llvm-tools", "`make check-aarch64-fpsimd`, inside `make check-all` (ADR-041 § 1)",
+                    "rustup component add llvm-tools")
 
         # Can this machine run the test binaries? Native when TEST_TARGET
         # is the host triple (the default); an override to another

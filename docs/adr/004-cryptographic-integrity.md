@@ -151,7 +151,7 @@ Ed25519 signing/verification uses ~2KB of stack. Blake3 hashing uses ~1KB. Both 
 
 Both crates must compile for all three targets:
 - `x86_64-unknown-none` (kernel)
-- `aarch64-unknown-none` (kernel)
+- `aarch64-unknown-none-softfloat` (kernel)
 - `x86_64-apple-darwin` (host tests)
 
 If `blake3` has platform-specific SIMD optimizations, they must be disabled for bare-metal targets (the `no_std` feature flag handles this).
@@ -197,7 +197,7 @@ RUST_MIN_STACK=8388608 cargo test --lib --target x86_64-apple-darwin
 
 # Clean builds for both targets
 cargo build --target x86_64-unknown-none --release
-cargo build --target aarch64-unknown-none --release
+cargo build --target aarch64-unknown-none-softfloat --release
 
 # QEMU: signed modules load, unsigned modules rejected
 make run

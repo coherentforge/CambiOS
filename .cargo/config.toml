@@ -12,7 +12,13 @@ rustflags = [
     "-C", "relocation-model=static",
 ]
 
-[target.aarch64-unknown-none]
+# The aarch64 kernel builds soft-float (ADR-041 § 1): core and
+# compiler_builtins come prebuilt without NEON, so kernel code holds no
+# FP/SIMD state, and `make check-aarch64-fpsimd` checks the binary. User
+# crates build for aarch64-unknown-none from their own directories; the
+# Makefile's USER_CRATE_RULE replaces these rustflags with theirs, so no
+# [target.aarch64-unknown-none] section belongs here (check-lists).
+[target.aarch64-unknown-none-softfloat]
 rustflags = [
     "-C", "link-arg=--script=linker-aarch64.ld",
     "-C", "link-arg=-z", "-C", "link-arg=noexecstack",

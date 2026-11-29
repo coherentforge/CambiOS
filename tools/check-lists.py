@@ -90,8 +90,13 @@ def same(where, what, expected, actual):
         problem(where, f"{what}: unexpected {' '.join(extra)}")
 
 
-def check_arches(arch_list, triple):
-    triples = [triple[a] for a in arch_list]
+def check_arches(arch_list, triple, kernel_triple):
+    """`triple` is the user crates' triple per architecture, `kernel_triple`
+    the kernel's; they differ on aarch64 (the kernel is soft-float, ADR-041
+    § 1). The kernel builds, the root cargo config and CI's build matrix
+    follow the kernel triple; the toolchain file installs both."""
+    user_triples = [triple[a] for a in arch_list]
+    kernel_triples = [kernel_triple[a] for a in arch_list]
 
     mod = read("src/arch/mod.rs")
     for a in arch_list:
@@ -99,12 +104,12 @@ def check_arches(arch_list, triple):
             problem("src/arch/mod.rs", f'no `#[cfg(target_arch = "{a}")] pub mod {a};` for src/arch/{a}/')
 
     installed = toml("rust-toolchain.toml").get("toolchain", {}).get("targets", [])
-    for t in triples:
+    for t in sorted(set(user_triples) | set(kernel_triples)):
         if t not in installed:
             problem("rust-toolchain.toml", f"targets does not list {t}")
 
     cargo = toml(".cargo/config.toml")
-    for t in triples:
+    for t in kernel_triples:
         section = cargo.get("target", {}).get(t)
         if section is None:
             problem(".cargo/config.toml", f"no [target.{t}] section")
@@ -113,14 +118,25 @@ def check_arches(arch_list, triple):
             m = re.match(r"link-arg=--script=(.+)", flag)
             if m and not (ROOT / m.group(1)).is_file():
                 problem(".cargo/config.toml", f"[target.{t}] names linker script {m.group(1)}, which does not exist")
+    # The root config describes the kernel build; the user-crate rules
+    # replace its rustflags with their own. A section for a user-only triple
+    # would let `cargo build --target <user triple>` link a hard-float
+    # kernel with the kernel's linker script, past the soft-float decision.
+    for t in sorted(set(user_triples) - set(kernel_triples)):
+        if cargo.get("target", {}).get(t) is not None:
+            problem(".cargo/config.toml", f"[target.{t}] is a user-crate triple, not a kernel triple; the root config describes the kernel build")
 
     ci = read(".github/workflows/ci.yml")
     m = re.search(r"matrix:\s*\n\s*target:\s*\n((?:\s*- \S+\s*\n)+)", ci)
     matrix = re.findall(r"- (\S+)", m.group(1)) if m else []
-    same(".github/workflows/ci.yml", "build matrix targets", triples, matrix)
+    same(".github/workflows/ci.yml", "build matrix targets", kernel_triples, matrix)
     m = re.search(r"rustup target add ([^\n]+)\n\s*- uses: Swatinem/rust-cache@[^\n]+\n\s*with:\s*\n\s*key: clippy", ci)
     clippy = m.group(1).split() if m else []
-    same(".github/workflows/ci.yml", "clippy job `rustup target add`", triples, clippy)
+    same(".github/workflows/ci.yml", "clippy job `rustup target add`", kernel_triples, clippy)
+    if "aarch64" in arch_list:
+        cond = re.findall(r"if: matrix\.target == '([^']+)'\s*\n\s*run: make check-aarch64-fpsimd", ci)
+        same(".github/workflows/ci.yml", "the check-aarch64-fpsimd step's matrix condition (the aarch64 kernel triple)",
+             [kernel_triple["aarch64"]], cond)
 
 
 def check_user_crates(arch_list, crates, link):
@@ -247,6 +263,7 @@ def main():
     try:
         arch_list = _lists.arches()
         triple = {a: v[0] if v else "" for a, v in _lists.per_arch("TRIPLE", arch_list).items()}
+        kernel_triple = {a: v[0] if v else "" for a, v in _lists.per_arch("KERNEL_TRIPLE", arch_list).items()}
         link = {a: v[0] if v else "" for a, v in _lists.per_arch("USER_LINK", arch_list).items()}
         crates = _lists.per_arch("CRATES", arch_list)
         stage = _lists.per_arch("STAGE", arch_list)
@@ -261,7 +278,7 @@ def main():
               "nothing was checked", file=sys.stderr)
         return 2
 
-    check_arches(arch_list, triple)
+    check_arches(arch_list, triple, kernel_triple)
     check_user_crates(arch_list, crates, link)
     excluded = check_workspace_exclude()
     check_boot_configs(stage)

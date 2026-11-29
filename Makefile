@@ -48,10 +48,16 @@ LIMINE_REPO := https://github.com/limine-bootloader/limine.git
 # The architectures are the backend directories under src/arch/.
 ARCHES := $(sort $(patsubst src/arch/%/mod.rs,%,$(wildcard src/arch/*/mod.rs)))
 
-# Per architecture: Rust target triple, make-target suffix, the user crates'
-# linker script, and the `--target` argument user crates are built with.
-# x86_64 user crates pass no `--target`; the repository's .cargo/config.toml
-# default applies.
+# Per architecture: the kernel's Rust target triple, the user crates' triple,
+# make-target suffix, the user crates' linker script, and the `--target`
+# argument user crates are built with. The two triples differ on aarch64:
+# the kernel builds soft-float, so kernel code holds no FP/SIMD state
+# (ADR-041 § 1; `check-aarch64-fpsimd` checks the binary), while user crates
+# stay hard-float and may use the vector unit. x86_64 user crates pass no
+# `--target`; the repository's .cargo/config.toml default applies.
+KERNEL_TRIPLE_x86_64  := x86_64-unknown-none
+KERNEL_TRIPLE_aarch64 := aarch64-unknown-none-softfloat
+KERNEL_TRIPLE_riscv64 := riscv64gc-unknown-none-elf
 TRIPLE_x86_64  := x86_64-unknown-none
 TRIPLE_aarch64 := aarch64-unknown-none
 TRIPLE_riscv64 := riscv64gc-unknown-none-elf
@@ -67,7 +73,7 @@ USER_TARGET_ARG_riscv64 := --target $(TRIPLE_riscv64)
 
 # A backend directory with no entries above stops the build here, instead of
 # generating rules with an empty triple.
-$(foreach a,$(ARCHES),$(if $(TRIPLE_$(a)),,$(error src/arch/$(a)/ exists but this Makefile has no TRIPLE_$(a): add the per-architecture entries above)))
+$(foreach a,$(ARCHES),$(if $(and $(TRIPLE_$(a)),$(KERNEL_TRIPLE_$(a))),,$(error src/arch/$(a)/ exists but this Makefile has no TRIPLE_$(a) or no KERNEL_TRIPLE_$(a): add the per-architecture entries above)))
 
 # User crates staged into each architecture's boot image, in the order the
 # image recipe copies them (for riscv64 that is the initrd's module order).
@@ -1265,12 +1271,27 @@ update-unsafe-coverage-baseline:
 	python3 tools/check-unsafe-coverage.py --update-baseline
 
 # AArch64 targets
-KERNEL_AARCH64 := target/aarch64-unknown-none/release/cambios_microkernel
+KERNEL_AARCH64 := target/$(KERNEL_TRIPLE_aarch64)/release/cambios_microkernel
 IMG_AARCH64 := cambios-aarch64.img
 EFI_FW_AARCH64 ?= $(call efi_fw,edk2-aarch64-code.fd)
 
 kernel-aarch64:
-	cargo build --target aarch64-unknown-none --release
+	cargo build --target $(KERNEL_TRIPLE_aarch64) --release
+
+# ADR-041 § 1: the aarch64 kernel binary holds no FP/SIMD instruction
+# outside the allow-list in tools/check-aarch64-fpsimd.py (empty until the
+# save and restore routines of ADR-041 § 3 land). The soft-float triple is
+# the first line of defence; a dependency's inline assembly or a prebuilt
+# runtime routine can carry NEON past a target flag without a build error,
+# so the binary is what is checked. Fails closed on any word llvm-objdump
+# cannot decode. BUILD_GATE_aarch64 runs it as the second line of
+# check-aarch64's recipe, so `make check-all` and CI's aarch64 build carry
+# it; this target is the stand-alone form. llvm-objdump comes from the
+# `llvm-tools` component rust-toolchain.toml pins.
+.PHONY: check-aarch64-fpsimd
+check-aarch64-fpsimd: kernel-aarch64
+	python3 tools/check-aarch64-fpsimd.py $(KERNEL_AARCH64)
+BUILD_GATE_aarch64 := python3 tools/check-aarch64-fpsimd.py $(KERNEL_AARCH64)
 
 img-aarch64: kernel-aarch64 init-aarch64 manifest-aarch64 $(addsuffix $(SUFFIX_aarch64),$(STAGE_aarch64)) sign-tool limine
 	@echo "=== Building AArch64 FAT boot image (signing mode: $(SIGN_MODE)) ==="
@@ -1445,14 +1466,18 @@ check-all: $(addprefix check-,$(ARCHES))
 check-stable: check-x86_64 check-aarch64
 	@echo "=== x86_64 + aarch64 build cleanly (RISC-V intentionally excluded — see Makefile comment) ==="
 
-# One build rule and one clippy rule per architecture. check-x86 and
+# One build rule and one clippy rule per architecture, on the kernel
+# triple. BUILD_GATE_<arch>, where defined, runs on the built binary as the
+# second recipe line (aarch64: check-aarch64-fpsimd); an undefined one
+# expands to an empty line, which make skips. check-x86 and
 # check-clippy-x86 are the historical names for the x86_64 pair.
 define ARCH_GATE_RULES
 .PHONY: check-$(1) check-clippy-$(1)
 check-$(1):
-	cargo build --target $$(TRIPLE_$(1)) --release
+	cargo build --target $$(KERNEL_TRIPLE_$(1)) --release
+	$$(BUILD_GATE_$(1))
 check-clippy-$(1):
-	cargo clippy --target $$(TRIPLE_$(1)) --release --lib --bins -- -D warnings
+	cargo clippy --target $$(KERNEL_TRIPLE_$(1)) --release --lib --bins -- -D warnings
 endef
 $(foreach a,$(ARCHES),$(eval $(call ARCH_GATE_RULES,$(a))))
 

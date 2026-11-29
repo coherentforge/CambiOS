@@ -18,8 +18,9 @@ make check-clippy
 cargo build --target x86_64-unknown-none
 cargo build --target x86_64-unknown-none --release
 
-# Kernel build — AArch64 (release)
-cargo build --target aarch64-unknown-none --release
+# Kernel build — AArch64 (release, soft-float: ADR-041 § 1) and its FP/SIMD gate
+cargo build --target aarch64-unknown-none-softfloat --release
+make check-aarch64-fpsimd
 
 # QEMU integration (when touching boot/runtime paths)
 make run            # x86_64

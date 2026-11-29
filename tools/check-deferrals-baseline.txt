@@ -2,7 +2,6 @@
 # Do not hand-edit unless you understand Convention 9.
 # Format: path:line:token-name (see tools/check-deferrals.py).
 
-.claude/rules/kernel.md:48:eventually
 CLAUDE.md:15:eventually
 docs/CambiOS.md:224:deferred
 docs/CambiOS.md:363:deferred
@@ -68,7 +67,7 @@ docs/dev-notes/review-blk-reply-seam-2026-11-18.md:249:deferred
 docs/identity-synthesis.md:124:deferred
 docs/identity.md:121:eventually
 docs/manuals/03-signature-chain.md:67:placeholder
-docs/review-protocol.md:76:deferred
+docs/review-protocol.md:77:deferred
 docs/storage-planning.md:42:deferred
 src/arch/aarch64/gic.rs:131:deferred
 src/arch/aarch64/mod.rs:159:placeholder

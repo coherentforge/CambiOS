@@ -8,6 +8,10 @@
 channel = "nightly-2026-02-07"
 targets = [
     "x86_64-unknown-none",
+    # The aarch64 kernel triple (soft-float, ADR-041 § 1) and the aarch64
+    # user-crate triple. The Makefile's KERNEL_TRIPLE_aarch64 and
+    # TRIPLE_aarch64 name them.
+    "aarch64-unknown-none-softfloat",
     "aarch64-unknown-none",
     "riscv64gc-unknown-none-elf",
     # Host triples. The kernel's unit tests build for the host triple
@@ -20,5 +24,7 @@ targets = [
     # format CI links, without running them.
     "x86_64-unknown-linux-musl",
 ]
-# `make check-clippy` is a gate, so the lint tool comes with the toolchain.
-components = ["clippy"]
+# `make check-clippy` is a gate, so the lint tool comes with the toolchain;
+# `make check-aarch64-fpsimd` (inside `make check-all`) disassembles the
+# aarch64 kernel with this toolchain's llvm-objdump, so llvm-tools does too.
+components = ["clippy", "llvm-tools"]

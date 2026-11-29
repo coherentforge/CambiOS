@@ -44,7 +44,7 @@ x86_64, AArch64 and riscv64gc build at every commit ([ADR-013](../../docs/adr/01
 ### Rules for New Code
 - **Arch-specific code goes under `src/arch/<target>/`**, never in portable modules.
 - **New arch backends match the public API** in `src/arch/x86_64/mod.rs` (`SavedContext`, `context_switch()`, `timer_isr_inner()`, etc.). The closest structural reference for a new backend is `src/arch/aarch64/mod.rs` (single trap vector, `scause`-style dispatch, callee-saved `context_switch`); a new boot adapter satisfies the `BootInfo` contract in `src/boot/mod.rs`.
-- **Targets:** aarch64 = `aarch64-unknown-none` + `linker-aarch64.ld`. riscv64 = `riscv64gc-unknown-none-elf` + `linker-riscv64.ld`; code model must be `medium` (`medlow` can't reach higher-half).
+- **Targets:** aarch64 = `aarch64-unknown-none-softfloat` + `linker-aarch64.ld` (the kernel is soft-float and holds no FP/SIMD state, [ADR-041](../../docs/adr/041-user-fp-simd-register-state.md) § 1; `make check-aarch64-fpsimd` checks the binary; user crates build for `aarch64-unknown-none`). riscv64 = `riscv64gc-unknown-none-elf` + `linker-riscv64.ld`; code model must be `medium` (`medlow` can't reach higher-half).
 - **Interrupt subsystem portable where possible.** `interrupts/routing.rs` is arch-independent; PIC/PIT should eventually move under `arch/x86_64/`.
 - **Bootloader:** RISC-V = OpenSBI + custom S-mode stub; no Limine (unsupported). AArch64 device MMIO is not in Limine's direct map; see [platform-gotchas.md](platform-gotchas.md).
 - **RISC-V is generic-first.** Discover MMIO via DTB; no vendor-specific paths in the core backend.

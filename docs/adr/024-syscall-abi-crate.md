@@ -41,7 +41,7 @@ The kernel is AGPL-3.0-or-later; libsys is MPL-2.0. AGPL → MPL consumption is 
 
 ### Why `no_std` + zero dependencies beyond `core`
 
-`cambios-abi` is consumable by every CambiOS target — `x86_64-unknown-none`, `aarch64-unknown-none`, `riscv64gc-unknown-none-elf`, plus the `x86_64-apple-darwin` host for tests. Any non-`core` dependency would have to satisfy all four. More importantly, the crate is a future verification target: a Kani harness proving `from_u64 ∘ as_u64 = id` is straightforward when there's nothing to mock. Adding deps now would foreclose that.
+`cambios-abi` is consumable by every CambiOS target — `x86_64-unknown-none`, `aarch64-unknown-none-softfloat` (the kernel) and `aarch64-unknown-none` (user crates; [ADR-041](041-user-fp-simd-register-state.md) § 1), `riscv64gc-unknown-none-elf`, plus the `x86_64-apple-darwin` host for tests. Any non-`core` dependency would have to satisfy all five. More importantly, the crate is a future verification target: a Kani harness proving `from_u64 ∘ as_u64 = id` is straightforward when there's nothing to mock. Adding deps now would foreclose that.
 
 ### Why workspace-excluded
 

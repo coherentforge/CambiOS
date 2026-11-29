@@ -45,14 +45,14 @@ Never suggest adding telemetry, analytics, or any form of phone-home behavior.
 ## Development Environment
 
 - **Host:** macOS on Apple Silicon or x86_64 Linux (the host CI runs on). The Makefile detects the host triple; no command in this file needs one typed by hand. `make check-env` reports what a machine has and lacks.
-- **Kernel targets:** `x86_64-unknown-none`, `aarch64-unknown-none`, and `riscv64gc-unknown-none-elf` (ELF, bare metal). All three build at every commit (`make check-all`). What each one boots, and how far, is in [STATUS.md](STATUS.md); the RISC-V design is [ADR-013](docs/adr/013-riscv64-architecture-support.md).
+- **Kernel targets:** `x86_64-unknown-none`, `aarch64-unknown-none-softfloat`, and `riscv64gc-unknown-none-elf` (ELF, bare metal). The aarch64 kernel is soft-float: kernel code holds no FP/SIMD state ([ADR-041](docs/adr/041-user-fp-simd-register-state.md) § 1; `make check-aarch64-fpsimd` checks the binary, inside `check-all`). User crates build for `aarch64-unknown-none` and may use the vector unit. All three build at every commit (`make check-all`). What each one boots, and how far, is in [STATUS.md](STATUS.md); the RISC-V design is [ADR-013](docs/adr/013-riscv64-architecture-support.md).
 - **Unit tests:** `make test` (the kernel library, on the host) and `make test-user` (the user, protocol and tool crates that have host tests). A bare `cargo test` fails: the default cargo target is bare metal.
 - **AArch64 boot media:** FAT disk image via `mtools` (ISO/cdrom doesn't work for AArch64 UEFI on QEMU)
 - **RISC-V boot:** OpenSBI (M-mode firmware, ships with QEMU as `-bios default`) hands a DTB pointer to a custom S-mode boot stub at `src/boot/riscv.rs`. No Limine on RISC-V.
 
 ## Critical Rules
 
-- **NEVER** suggest `cargo run` or `cargo build` without `--target x86_64-unknown-none`, `--target aarch64-unknown-none`, or `--target riscv64gc-unknown-none-elf` for kernel crates.
+- **NEVER** suggest `cargo run` or `cargo build` without `--target x86_64-unknown-none`, `--target aarch64-unknown-none-softfloat`, or `--target riscv64gc-unknown-none-elf` for kernel crates.
 - **NEVER** suggest running kernel binaries directly on the host. Always use QEMU.
 - **AArch64 QEMU MUST use** `-machine virt,gic-version=3` (GICv3 required for ICC system registers).
 - **RISC-V QEMU MUST use** `-machine virt -bios default` (loads OpenSBI as M-mode firmware; the kernel is the S-mode payload). No vendor-specific machine types — generic-first per [ADR-013](docs/adr/013-riscv64-architecture-support.md).
@@ -211,11 +211,11 @@ Six things have to agree: the crate itself, the Makefile's build lists, `workspa
 ```bash
 # Kernel builds
 cargo build --target x86_64-unknown-none [--release]
-cargo build --target aarch64-unknown-none --release
+cargo build --target aarch64-unknown-none-softfloat --release
 cargo build --target riscv64gc-unknown-none-elf --release
 
 # Tri-arch gate (MANDATORY before commits) — ADR-013 § Tri-Architecture Regression Discipline
-make check-all        # x86_64 + aarch64 + riscv64 (permanent gate)
+make check-all        # x86_64 + aarch64 + riscv64 (permanent gate); check-aarch64 also runs check-aarch64-fpsimd
 make check-stable     # x86_64 + aarch64 only (escape hatch for temporary backend breakage)
 
 # Unit tests (host). `make test` builds for TEST_TARGET, the host triple, so each host runs its own backend's
@@ -250,6 +250,7 @@ make check-assumptions       # Convention 8 tags on numeric consts (CI)
 make check-deferrals         # Convention 9 Revisit-when triggers (CI)
 make check-boot-panics       # ADR-021: no panic paths in boot init (CI)
 make check-fail-open         # enforcement fails closed: no fail-open phrase (CI, hook)
+make check-aarch64-fpsimd    # ADR-041 § 1: no FP/SIMD instruction in the aarch64 kernel binary; fails closed on undecodable words (CI; inside check-aarch64)
 make check-doc-refs          # ASSUMPTIONS.md file.rs#Lnnn refs still name their symbol (CI, hook)
 make check-banned-paths      # tools/banned-paths.txt entries absent (CI, hook)
 make check-index-isolation   # no STATUS.md diff >20 lines with .rs staged (hook)

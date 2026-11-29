@@ -20,10 +20,11 @@
 # Actions are pinned by commit, with the release in a comment. A tag can
 # be moved to different code; a commit cannot.
 #
-# The pinned nightly and the three bare-metal targets come from
-# rust-toolchain.toml; rustup installs them automatically on first use. The
-# *-unknown-none targets are tier-2 with prebuilt core/alloc, so every build
-# here is a pure Rust cross-compile — no C toolchain, no build-std.
+# The pinned nightly, the kernel targets (the aarch64 kernel is soft-float,
+# ADR-041 § 1) and the llvm-tools component come from rust-toolchain.toml;
+# rustup installs them automatically on first use. The *-unknown-none
+# targets are tier-2 with prebuilt core/alloc, so every build here is a pure
+# Rust cross-compile — no C toolchain, no build-std.
 #
 # NOT in this workflow (deliberately):
 #   * Tier B — Kani proofs. Separate workflow: .github/workflows/proofs.yml.
@@ -64,7 +65,7 @@ jobs:
       matrix:
         target:
           - x86_64-unknown-none
-          - aarch64-unknown-none
+          - aarch64-unknown-none-softfloat
           - riscv64gc-unknown-none-elf
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -77,6 +78,12 @@ jobs:
           key: ${{ matrix.target }}
       - name: cargo build --release --locked
         run: cargo build --locked --target ${{ matrix.target }} --release
+      # ADR-041 § 1: the aarch64 kernel binary holds no FP/SIMD instruction
+      # (the second line of `make check-aarch64`; llvm-objdump from the
+      # pinned llvm-tools component). Reuses the build above.
+      - name: make check-aarch64-fpsimd
+        if: matrix.target == 'aarch64-unknown-none-softfloat'
+        run: make check-aarch64-fpsimd
 
   # ---------------------------------------------------------------------------
   # Host unit tests — `make test`. The Makefile picks the host triple
@@ -116,7 +123,7 @@ jobs:
         run: |
           rustup show
           rustup component add clippy
-          rustup target add x86_64-unknown-none aarch64-unknown-none riscv64gc-unknown-none-elf
+          rustup target add x86_64-unknown-none aarch64-unknown-none-softfloat riscv64gc-unknown-none-elf
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: clippy
