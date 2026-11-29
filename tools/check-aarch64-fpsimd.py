@@ -20,8 +20,8 @@ toolchain's llvm-objdump and flags, per symbol:
     closed.
 
 ALLOWED_SYMBOLS is the allow-list: the save and restore routines of
-ADR-041 § 3, the only FP/SIMD code the kernel may contain. Empty until
-they land. An allow-listed symbol may hold FP/SIMD instructions; it may
+ADR-041 § 3, the only FP/SIMD code the kernel may contain. An
+allow-listed symbol may hold FP/SIMD instructions; it may
 not hold undecodable words; and an allow-listed name the binary lacks is
 a failure (a stale allow-list is not a pass).
 
@@ -54,10 +54,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_KERNEL = ROOT / "target" / "aarch64-unknown-none-softfloat" / "release" / "cambios_microkernel"
 
-# ADR-041 § 3: the only symbols that may contain FP/SIMD instructions.
-# Empty until the save and restore routines land (ADR-041 § Sequencing,
-# step 2), when it becomes ("fpsimd_save", "fpsimd_restore").
-ALLOWED_SYMBOLS = ()
+# ADR-041 § 3: the only symbols that may contain FP/SIMD instructions,
+# the save and restore routines in src/arch/aarch64/fpsimd.rs.
+ALLOWED_SYMBOLS = ("fpsimd_save", "fpsimd_restore")
 
 # One header per symbol: `ffffffff80000000 <name>:`. Names are demangled
 # and may themselves contain `<` and `>`.

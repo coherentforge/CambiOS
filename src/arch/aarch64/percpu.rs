@@ -42,6 +42,11 @@ pub const MAX_CPUS: usize = 256;
 /// |  24    | kernel_stack_top |  8   |
 /// |  32    | current_task_id  |  4   |
 /// |  36    | interrupt_depth  |  4   |
+/// |  40    | fp_owner_slot    |  4   |
+/// |  44    | (pad)            |  4   |
+///
+/// The EL0 exit paths in `mod.rs` read `current_task_id` (offset 32) and
+/// `fp_owner_slot` (offset 40) by these offsets (ADR-041 § 3).
 #[repr(C)]
 pub struct PerCpu {
     /// Pointer to self — enables `mrs x0, tpidr_el1` + load to get the struct.
@@ -54,10 +59,16 @@ pub struct PerCpu {
     /// via `set_kernel_stack()`. Read by exception stubs from EL0 to switch
     /// to the correct kernel stack (offset 24 from TPIDR_EL1).
     kernel_stack_top: u64,
-    /// Task ID currently running on this CPU (0 = idle/none)
+    /// Slot of the task running on this CPU (0 = idle/none). Written by
+    /// `fpsimd::fp_switch_in` when a `ContextSwitchHint` is applied; read
+    /// by the EL0 exit paths against `fp_owner_slot` (ADR-041 § 3).
     current_task_id: u32,
     /// Interrupt nesting depth (0 = thread context, >0 = ISR context)
     interrupt_depth: u32,
+    /// Slot whose FP/SIMD state is live in this CPU's vector registers
+    /// (0 = none/idle). Written only by `fpsimd::fp_switch_out`, inside
+    /// this CPU's scheduler critical section (ADR-041 § 3).
+    fp_owner_slot: u32,
 }
 
 // SAFETY: PerCpu is only accessed by its owning CPU (via TPIDR_EL1), so there
@@ -80,7 +91,21 @@ impl PerCpu {
             kernel_stack_top: 0,
             current_task_id: 0,
             interrupt_depth: 0,
+            fp_owner_slot: 0,
         }
+    }
+
+    /// Slot whose FP/SIMD state is live in this CPU's registers (0 = none).
+    #[inline]
+    pub fn fp_owner_slot(&self) -> u32 {
+        self.fp_owner_slot
+    }
+
+    /// Record the slot whose FP/SIMD state is live in this CPU's registers.
+    /// Only `fpsimd::fp_switch_out` calls this (ADR-041 § 3).
+    #[inline]
+    pub fn set_fp_owner_slot(&mut self, slot: u32) {
+        self.fp_owner_slot = slot;
     }
 
     /// Logical CPU index (0 = BSP).
@@ -173,6 +198,7 @@ pub unsafe fn init_bsp(mpidr_aff: u64) {
     slot.mpidr_aff = mpidr_aff;
     slot.current_task_id = 0;
     slot.interrupt_depth = 0;
+    slot.fp_owner_slot = 0;
 
     // SAFETY: writing TPIDR_EL1 from EL1 is always permitted.
     unsafe {
@@ -207,6 +233,7 @@ pub unsafe fn init_ap(cpu_index: usize, mpidr_aff: u64) {
     slot.mpidr_aff = mpidr_aff;
     slot.current_task_id = 0;
     slot.interrupt_depth = 0;
+    slot.fp_owner_slot = 0;
 
     // SAFETY: writing TPIDR_EL1 from EL1 on this AP is safe.
     unsafe {
@@ -281,6 +308,15 @@ mod tests {
         assert_eq!(mem::offset_of!(PerCpu, kernel_stack_top), 24);
         assert_eq!(mem::offset_of!(PerCpu, current_task_id), 32);
         assert_eq!(mem::offset_of!(PerCpu, interrupt_depth), 36);
+        assert_eq!(mem::offset_of!(PerCpu, fp_owner_slot), 40);
+    }
+
+    #[test]
+    fn test_percpu_fp_owner_slot() {
+        let mut pc = PerCpu::new();
+        assert_eq!(pc.fp_owner_slot(), 0);
+        pc.set_fp_owner_slot(17);
+        assert_eq!(pc.fp_owner_slot(), 17);
     }
 
     #[test]

@@ -686,6 +686,20 @@ extern "C" fn yield_inner(current_sp: u64) -> u64 {
 /// (the JH7110 board).
 pub fn kick_cpu(_cpu: usize) {}
 
+/// FP state reset at task-slot claim and release (ADR-041 § 2): a no-op
+/// here, since no riscv64 task has FP state (`sstatus.FS` and `VS` are
+/// Off in S- and U-mode; an FP instruction is an illegal-instruction
+/// reap).
+/// Deferred: the 264-byte area per task slot (f0-f31, `fcsr`) and
+/// `FS` = Initial for U-mode.
+/// Why: no riscv64 program contains an FP instruction today.
+/// Revisit when: a riscv64 program needs floating point (ADR-041 § 4).
+pub fn fp_state_reset(_slot: usize) {}
+
+/// FP switch-out at the scheduler's hint builder (ADR-041 § 3 step 1): a
+/// no-op here for the reason `fp_state_reset` gives. Same deferral.
+pub fn fp_switch_out(_next_slot: u32) {}
+
 /// # Safety
 /// `kernel_stack_top` must point to the top of a valid kernel stack for
 /// this hart, or zero if no stack switch is desired.

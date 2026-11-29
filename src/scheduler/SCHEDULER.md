@@ -2,7 +2,7 @@
 doc_type: implementation_reference
 owns: src/scheduler/
 auto_refresh: required
-last_synced_to_code: 2026-11-04
+last_synced_to_code: 2026-11-29
 authoritative_for: scheduler internals, task lifecycle, time slicing, priority bands, blocking primitives, IPC integration with the scheduler
 -->
 
@@ -18,7 +18,7 @@ The scheduler is wired to two context-switch paths:
 1. **ISR-driven preemption** — the timer ISR saves the current task's full register state and restores the next task's, every 10ms
 2. **Voluntary yield** (`yield_save_and_switch`) — syscall handlers (`SYS_EXIT`, `SYS_YIELD`, `SYS_RECV_MSG`, `SYS_WAIT_IRQ`) build a synthetic exception frame on the kernel stack and call into the scheduler
 
-Both paths use the same `SavedContext` layout. From the scheduler's point of view, ISR preemption and voluntary yield are interchangeable — both deliver an `(old_rsp, new_rsp)` swap with the new task's `ContextSwitchHint` (kernel stack top + page table root).
+Both paths use the same `SavedContext` layout. From the scheduler's point of view, ISR preemption and voluntary yield are interchangeable — both deliver an `(old_rsp, new_rsp)` swap with the new task's `ContextSwitchHint` (kernel stack top, page table root, global task slot). The one hint builder, `switch_hint_for_current`, is also where the outgoing task's FP/SIMD state is saved, inside the scheduler's critical section (`arch::fp_switch_out`, [ADR-041](../../docs/adr/041-user-fp-simd-register-state.md) § 3); the architecture restores the incoming task's state where it applies the hint. The `SavedContext` frame itself stays general-purpose-register-only on every architecture.
 
 ## Architecture
 
@@ -126,16 +126,22 @@ on_timer_isr(current_rsp) → (new_rsp, Option<ContextSwitchHint>)
     │       │       ├── decrement current task's time_remaining
     │       │       ├── if time_slice_expired: schedule()
     │       │       └── return either current_rsp (no switch) or next task's saved_rsp
-    │       └── build ContextSwitchHint from new task's kernel_stack_top + cr3
+    │       └── switch_hint_for_current (lock still held):
+    │               ├── arch::fp_switch_out(next slot): save the outgoing task's FP/SIMD
+    │               │   state into its area, owner = next slot (ADR-041 § 3; aarch64 only today)
+    │               └── build ContextSwitchHint from new task's kernel_stack_top + cr3 + slot
     │
     ▼
 arch-specific ASM stub:
+    ├── fp_switch_in(hint.task_slot): restore the incoming task's FP/SIMD state (aarch64)
     ├── if hint.kernel_stack_top != 0: set_kernel_stack(top) (TSS.RSP0 / per-CPU SP_EL1)
     ├── if hint.page_table_root != 0 and != current: write CR3 / TTBR0_EL1 + TLB shootdown
     ├── EOI to APIC / GIC
     ├── restore registers from new SavedContext
-    └── iretq / eret → resume new task
+    └── iretq / eret → resume new task (aarch64: a return to EL0 first checks that the FP owner is the resumed slot)
 ```
+
+**FP/SIMD state at the switch ([ADR-041](../../docs/adr/041-user-fp-simd-register-state.md)).** The kernel holds no FP/SIMD state (soft-float targets; on aarch64 `make check-aarch64-fpsimd` checks the binary), so a task's vector registers are untouched from the moment it leaves the CPU until the kernel switches to another task, and the state is saved at a task switch only, never on a trap that returns to the same task. The save runs *inside* the scheduler's critical section, from `switch_hint_for_current`, because the guard is a local that drops when the entry point returns: a save at hint application would run after the drop, and another CPU could by then have taken both locks, migrated the outgoing task (it is Ready) and restored from an area not yet written. The restore of the incoming task runs after the drop, where the architecture applies the hint: the scheduler marked it Running under the lock, no other CPU migrates a Running task, and its slot is not released while it is Running. Areas are indexed by global task slot (`arch::aarch64::fpsimd::USER_FP_STATE`, `[FpSlot; MAX_TASKS]`); `claim_task_slot` writes the reset image and `release_task_slot` zeroes the area (`arch::fp_state_reset`). On aarch64 every return to EL0 checks `PerCpu.fp_owner_slot` (written by `fp_switch_out`) against `PerCpu.current_task_id` (written by `fp_switch_in`) and halts with a report on a mismatch: a switch path that skipped either half. x86_64 and riscv64 keep ring 3 / U-mode off the FP units and their `fp_switch_out` / `fp_state_reset` are no-ops until their areas land (ADR-041 § 4).
 
 `try_lock()` (rather than `lock()`) on both the timer and scheduler is essential: the ISR may preempt code that already holds those locks, and a blocking `lock()` would deadlock the CPU. If a `try_lock` fails the ISR skips that tick — the next one is 10 ms away.
 
@@ -155,9 +161,10 @@ yield_save_and_switch() (assembly)
     ├── push all GPRs onto the kernel stack
     ├── push elr_el1 / saved RIP, spsr_el1 / saved RFLAGS, sp_el0 / user RSP
     ├── call yield_inner(current_rsp) → on_voluntary_yield()
-    │       └── scheduler.voluntary_yield(current_rsp)
-    │               (always saves current task's saved_rsp; selects next task)
-    ├── arch-specific post-switch: kernel stack, page table, TLB
+    │       ├── scheduler.voluntary_yield(current_rsp)
+    │       │       (always saves current task's saved_rsp; selects next task)
+    │       └── switch_hint_for_current: fp_switch_out under the lock, then the hint
+    ├── arch-specific post-switch: FP/SIMD restore (aarch64), kernel stack, page table, TLB
     ├── restore registers from next task's SavedContext
     └── eret / iretq → resume next task
 ```

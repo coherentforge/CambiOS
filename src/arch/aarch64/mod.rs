@@ -33,6 +33,11 @@
 //! | GS base (percpu)   | TPIDR_EL1              | Per-CPU data pointer        |
 //! | TLB shootdown IPI  | TLBI broadcast         | Hardware-assisted on v8.4+  |
 
+pub mod fpsimd;
+/// The portable callers (`claim_task_slot`, `release_task_slot`, the
+/// scheduler's hint builder) reach these as `arch::…`, like the other
+/// backends' no-ops.
+pub use fpsimd::{fp_state_reset, fp_switch_out};
 pub mod gic;
 pub mod paging;
 pub mod percpu;
@@ -115,8 +120,9 @@ pub fn irq_save_disable() -> usize {
 #[inline]
 pub fn irq_restore(_token: usize) {}
 
-/// Enable FP/Advanced-SIMD at EL0 and EL1 on the calling CPU
-/// (CPACR_EL1.FPEN = 0b11, ARM DDI 0487 D17.2.30).
+/// Enable FP/Advanced-SIMD at EL0 and EL1 on the calling CPU and keep
+/// SVE and SME off: CPACR_EL1.FPEN = 0b11, ZEN = 0b00, SMEN = 0b00,
+/// written explicitly (ARM DDI 0487 D17.2.30; ADR-041 § 4).
 ///
 /// CPACR_EL1 is a per-CPU register, so the BSP and every AP must each call
 /// this before any user task runs on them. Rust-compiled user code reaches
@@ -124,19 +130,24 @@ pub fn irq_restore(_token: usize) {}
 /// unset that instruction traps as EC=0x07 and the task is reaped. The
 /// first task placed on an AP by spawn-time placement — the policy
 /// service — hit exactly that from 2026-10-27 until the AP path gained
-/// this call (2026-11-04). Idempotent; no FP/SIMD state is saved or
-/// restored across context switches on either architecture yet (tracked
-/// in STATUS.md Known issues).
+/// this call (2026-11-04). ZEN and SMEN are cleared rather than inherited
+/// from the bootloader: the per-task save area (`fpsimd::UserFpState`) is
+/// a complete record of what EL0 can hold only while an SVE or SME
+/// instruction traps. Idempotent. The kernel itself holds no FP/SIMD
+/// state (ADR-041 § 1); a task's state is saved at the task switch
+/// (`fpsimd`).
 #[cfg(target_os = "none")]
 #[inline]
 pub fn enable_fpsimd() {
-    // SAFETY: CPACR_EL1 is always writable at EL1; setting FPEN only
-    // removes a trap and touches no memory. `isb` makes the new setting
-    // visible to the next instruction.
+    // SAFETY: CPACR_EL1 is always writable at EL1; the write adjusts
+    // which EL0/EL1 instructions trap and touches no memory. `isb` makes
+    // the new setting visible to the next instruction.
     unsafe {
         core::arch::asm!(
             "mrs {tmp}, cpacr_el1",
-            "orr {tmp}, {tmp}, #(3 << 20)",
+            "bic {tmp}, {tmp}, #(3 << 16)",   // ZEN  = 0b00: SVE traps
+            "bic {tmp}, {tmp}, #(3 << 24)",   // SMEN = 0b00: SME traps
+            "orr {tmp}, {tmp}, #(3 << 20)",   // FPEN = 0b11: FP/SIMD at EL0 and EL1
             "msr cpacr_el1, {tmp}",
             "isb",
             tmp = out(reg) _,
@@ -590,6 +601,22 @@ core::arch::global_asm!(
     "ldr x2, [sp, #248]",     // elr_el1
     "ldr x3, [sp, #256]",     // spsr_el1
     "ldr x4, [sp, #264]",     // sp_el0
+    // ADR-041 § 3: returning to EL0 (SPSR.M[3:0] = 0, EL0t), the FP/SIMD
+    // owner this CPU recorded under the scheduler lock must be the task
+    // being resumed (PerCpu offsets 40 and 32); a mismatch is a switch
+    // path that missed a save or a restore, and halts with a report.
+    "and x5, x3, #0xF",
+    "cbnz x5, .Lfp_ok_timer",
+    "mrs x5, tpidr_el1",
+    "ldr w6, [x5, #40]",      // PerCpu.fp_owner_slot
+    "ldr w7, [x5, #32]",      // PerCpu.current_task_id
+    "cmp w6, w7",
+    "b.eq .Lfp_ok_timer",
+    "mov x0, sp",
+    "mov x1, x6",
+    "mov x2, x7",
+    "bl fp_owner_mismatch_halt",
+    ".Lfp_ok_timer:",
     "msr elr_el1, x2",
     "msr spsr_el1, x3",
     // Restore SP_EL0 via SPSel toggle (QEMU traps msr sp_el0)
@@ -707,6 +734,19 @@ core::arch::global_asm!(
     "ldr x2, [sp, #248]",
     "ldr x3, [sp, #256]",
     "ldr x4, [sp, #264]",
+    // ADR-041 § 3 EL0-return owner check (see timer_isr_stub).
+    "and x5, x3, #0xF",
+    "cbnz x5, .Lfp_ok_sync",
+    "mrs x5, tpidr_el1",
+    "ldr w6, [x5, #40]",      // PerCpu.fp_owner_slot
+    "ldr w7, [x5, #32]",      // PerCpu.current_task_id
+    "cmp w6, w7",
+    "b.eq .Lfp_ok_sync",
+    "mov x0, sp",
+    "mov x1, x6",
+    "mov x2, x7",
+    "bl fp_owner_mismatch_halt",
+    ".Lfp_ok_sync:",
     "msr elr_el1, x2",
     "msr spsr_el1, x3",
     // Restore user SP_EL0 via SPSel toggle
@@ -987,6 +1027,10 @@ extern "C" fn timer_isr_inner(current_sp: u64) -> u64 {
 
     // AArch64-specific post-switch: update kernel stack and TTBR0 (page table)
     if let Some(ref hint) = hint {
+        // ADR-041 § 3: the incoming task's FP/SIMD state, before its
+        // general-purpose registers (the stub restores those after we
+        // return). Interrupts are masked: this is the IRQ handler.
+        fpsimd::fp_switch_in(hint.task_slot);
         if hint.kernel_stack_top != 0 {
             // SAFETY: Called from IRQ handler at EL1 with interrupts masked.
             // hint.kernel_stack_top is the top of the next task's kernel stack.
@@ -1287,6 +1331,21 @@ core::arch::global_asm!(
     "ldr x2, [sp, #248]",          // elr_el1
     "ldr x3, [sp, #256]",          // spsr_el1
     "ldr x4, [sp, #264]",          // sp_el0
+    // ADR-041 § 3 EL0-return owner check (see timer_isr_stub). A frame
+    // restored here is another task's EL0 frame or a yielded task's
+    // EL1h resume frame; only the former is checked.
+    "and x5, x3, #0xF",
+    "cbnz x5, .Lfp_ok_yield",
+    "mrs x5, tpidr_el1",
+    "ldr w6, [x5, #40]",           // PerCpu.fp_owner_slot
+    "ldr w7, [x5, #32]",           // PerCpu.current_task_id
+    "cmp w6, w7",
+    "b.eq .Lfp_ok_yield",
+    "mov x0, sp",
+    "mov x1, x6",
+    "mov x2, x7",
+    "bl fp_owner_mismatch_halt",
+    ".Lfp_ok_yield:",
     "msr elr_el1, x2",
     "msr spsr_el1, x3",
     // Restore SP_EL0 via SPSel toggle (same technique as timer_isr_stub)
@@ -1387,6 +1446,10 @@ extern "C" fn yield_inner(current_sp: u64) -> u64 {
     // AArch64-specific post-switch: update kernel stack and TTBR0 (page table)
     // (same as timer_isr_inner, minus GIC acknowledge/EOI and timer rearm)
     if let Some(hint) = hint {
+        // ADR-041 § 3: the incoming task's FP/SIMD state, before its
+        // general-purpose registers. Interrupts are masked (`daifset` at
+        // the top of `yield_save_and_switch`).
+        fpsimd::fp_switch_in(hint.task_slot);
         if hint.kernel_stack_top != 0 {
             // SAFETY: Called with interrupts masked (daifset in trampoline).
             // hint.kernel_stack_top is the next task's kernel stack top.

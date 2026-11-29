@@ -329,7 +329,13 @@ pub fn claim_task_slot() -> Option<usize> {
                         .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
-                        return Some(word_idx * 64 + bit as usize);
+                        let slot = word_idx * 64 + bit as usize;
+                        // ADR-041 § 2: the slot's FP/SIMD area holds the
+                        // reset image before the slot is live anywhere,
+                        // so the task's first dispatch restores a fresh
+                        // FP unit, never the previous occupant's registers.
+                        arch::fp_state_reset(slot);
+                        return Some(slot);
                     }
                     // CAS lost: another CPU mutated the word; reload and retry.
                 }
@@ -351,6 +357,12 @@ pub fn release_task_slot(slot: usize) {
     if slot == 0 || slot >= MAX_TASKS {
         return;
     }
+    // ADR-041 § 2: zero the dead task's FP/SIMD area while the slot is
+    // still ours. Release runs on the CPU the task died on, after its
+    // terminal switch saved the area for the last time and moved that
+    // CPU's owner off this slot, so no register image of a dead task
+    // sits in kernel memory until the slot is reused.
+    arch::fp_state_reset(slot);
     let word_idx = slot / 64;
     let mask = !(1u64 << (slot % 64));
     TASK_SLOT_BITMAP[word_idx].fetch_and(mask, Ordering::AcqRel);

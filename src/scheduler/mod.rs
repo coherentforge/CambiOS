@@ -28,6 +28,10 @@ pub struct ContextSwitchHint {
     /// Page table root for the new task (x86: CR3, ARM: TTBR0)
     /// 0 means use the kernel page table.
     pub page_table_root: u64,
+    /// Global task slot of the new task (0 = the idle task). The
+    /// architecture restores the task's FP/SIMD state from the area this
+    /// slot indexes when it applies the hint (ADR-041 § 3).
+    pub task_slot: u32,
 }
 
 /// Outcome of [`Scheduler::arm_quiesce`] (ADR-027 Phase 1).
@@ -202,7 +206,20 @@ pub fn on_timer_isr(current_rsp: u64) -> (u64, Option<ContextSwitchHint>) {
 }
 
 /// The platform hint for the task the scheduler just made current:
-/// its kernel stack top and the page-table root to load.
+/// its kernel stack top, the page-table root to load and its slot.
+///
+/// The one place every switch-away passes through with the scheduler
+/// lock still held (`on_timer_isr`, `on_resched_ipi` and
+/// `on_voluntary_yield` all build their hint here, inside their guard),
+/// so it is where the outgoing task's FP/SIMD state is saved
+/// (`arch::fp_switch_out`, ADR-041 § 3 step 1). The save must precede
+/// the lock drop: once the lock is released another CPU may take both
+/// scheduler locks, migrate the outgoing task (it is Ready) and restore
+/// from its area, so the area has to be complete before any other CPU
+/// can observe the task as not Running (ADR-041 § 2). The restore of the
+/// incoming task happens after the drop, where the architecture applies
+/// the hint. On x86_64 and riscv64 `fp_switch_out` is a no-op until
+/// their areas land (ADR-041 § 4).
 fn switch_hint_for_current(sched: &Scheduler) -> Option<ContextSwitchHint> {
     sched.current_task_ref().map(|task| {
         let page_table_root = if task.cr3 != 0 {
@@ -210,9 +227,12 @@ fn switch_hint_for_current(sched: &Scheduler) -> Option<ContextSwitchHint> {
         } else {
             crate::kernel_cr3()
         };
+        let task_slot = task.id.slot();
+        crate::arch::fp_switch_out(task_slot);
         ContextSwitchHint {
             kernel_stack_top: task.kernel_stack_top,
             page_table_root,
+            task_slot,
         }
     })
 }
@@ -278,19 +298,9 @@ pub fn on_voluntary_yield(current_rsp: u64) -> (u64, Option<ContextSwitchHint>) 
         crate::set_local_cpu_idle(sched.current_is_idle());
 
         if new_rsp != current_rsp {
-            // Context switch occurred — collect platform hint
-            let hint = sched.current_task_ref().map(|task| {
-                let page_table_root = if task.cr3 != 0 {
-                    task.cr3
-                } else {
-                    crate::kernel_cr3()
-                };
-                ContextSwitchHint {
-                    kernel_stack_top: task.kernel_stack_top,
-                    page_table_root,
-                }
-            });
-            (new_rsp, hint)
+            // Context switch occurred — collect platform hint (and save
+            // the outgoing task's FP/SIMD state, under the lock we hold)
+            (new_rsp, switch_hint_for_current(sched))
         } else {
             (current_rsp, None)
         }

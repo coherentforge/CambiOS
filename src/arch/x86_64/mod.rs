@@ -481,6 +481,20 @@ pub fn kick_cpu(cpu: usize) {
     });
 }
 
+/// FP state reset at task-slot claim and release (ADR-041 § 2): a no-op
+/// here, since no x86_64 task has FP state (`CR0.EM` = 1 and
+/// `CR4.OSXSAVE` = 0 keep ring 3 off the units, ADR-040 § 6).
+/// Deferred: the 512-byte `FXSAVE` area per task slot and its reset image
+/// (`FCW` = 0x037F, `MXCSR` = 0x1F80), with `CR0.EM` → 0.
+/// Why: no x86_64 program contains an FP or SSE instruction today.
+/// Revisit when: ADR-041 § Sequencing step 4 (the x86_64 area), or the
+/// first x86_64 program that needs floating point, whichever is first.
+pub fn fp_state_reset(_slot: usize) {}
+
+/// FP switch-out at the scheduler's hint builder (ADR-041 § 3 step 1): a
+/// no-op here for the reason `fp_state_reset` gives. Same deferral.
+pub fn fp_switch_out(_next_slot: u32) {}
+
 /// Timer handler (vector 32), called from `interrupts::x86_trap`.
 ///
 /// Receives the current task's saved RSP (pointing to SavedContext on its stack).
