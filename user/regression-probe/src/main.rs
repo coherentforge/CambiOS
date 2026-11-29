@@ -47,7 +47,26 @@
 //!   during the reap took it as the per-CPU pointer (§ 9). A stage passes
 //!   when the child ends with the expected result and the probe itself is
 //!   still running. `SYS_WAIT_TASK` does not yet say which fault (ADR-019's
-//!   `ExitInfo`); the kernel's `[Fault]` line in the log does.
+//!   `ExitInfo`); the kernel's `[Fault]` line in the log does. riscv64's
+//!   second stage executes one floating-point instruction, which
+//!   `sstatus.FS` = Off must trap (ADR-041 § 4).
+//! - **FP/SIMD stages** (aarch64, ADR-041 § 2 and § 3; they run before the
+//!   reaper stage). `fp-switch`: the probe starts several `regress-victim`
+//!   fillers, which keep writing their own pattern into v0-v31, FPCR and
+//!   FPSR while yielding (spawn-time placement spreads them over the CPUs,
+//!   so at least one shares the probe's), then loads its own pattern into
+//!   the same registers and holds it in one assembly block across spins,
+//!   `yield` and `get-time` syscalls for at least 30 ticks, and reads the
+//!   registers back. On a kernel that saves no FP state the fillers'
+//!   bytes come back; on a correct kernel the pattern does. The syscalls
+//!   inside the block are a kernel-property check (ADR-041 § 1: the
+//!   soft-float kernel writes no vector register), not an ABI test: § 5
+//!   promises no vector register across a syscall, and this part of the
+//!   stage is rewritten the day a kernel path uses the unit. `fp-fresh`:
+//!   after the registers of both CPUs have been filled, a new
+//!   `regress-victim` reports how many of its 34 FP/SIMD items (v0-v31,
+//!   FPCR, FPSR) were non-zero at its first instruction. A correct kernel
+//!   hands a new task the reset image: 0.
 
 #![no_std]
 #![no_main]
@@ -78,28 +97,104 @@ const REAPER_CHILDREN: usize = 4;
 
 /// ARCHITECTURAL: this probe's endpoint (its manifest row): regress-victim
 /// reports there that it is listening.
-#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 const PROBE_ENDPOINT: u32 = 59;
 
 /// ARCHITECTURAL: regress-victim's endpoint (its manifest row): the probe
 /// sends the mode byte there.
-#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 const VICTIM_ENDPOINT: u32 = 60;
 
 /// What regress-victim sends once it is listening.
-#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 const VICTIM_READY: &[u8] = b"victim-ready";
 
 /// TUNING: ticks (5 s at 100 Hz) the probe waits for regress-victim to
 /// report that it is listening before the stage fails. A spawn and the
 /// child's first syscalls take a few ticks under QEMU.
-#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 const VICTIM_READY_TICKS: u64 = 500;
+
+/// regress-victim's aarch64 mode bytes (shared with `user/regress-victim`;
+/// keep the two in step): fill the FP/SIMD registers across yields, and
+/// report the registers at entry.
+#[cfg(target_arch = "aarch64")]
+const MODE_FP_FILL: u8 = 12;
+#[cfg(target_arch = "aarch64")]
+const MODE_FP_FRESH: u8 = 13;
+
+/// TUNING: fillers the fp-switch stage runs beside itself. Spawn-time
+/// placement homes each on the CPU with the fewest tasks, so with two
+/// CPUs and four fillers at least one lands on the probe's CPU and
+/// interleaves with its hold; a soft-float kernel that saves no FP state
+/// leaves nothing else that would overwrite the probe's registers.
+#[cfg(target_arch = "aarch64")]
+const FP_FILLERS: usize = 4;
+
+/// TUNING: ticks (10 ms each) the probe holds its pattern in the FP/SIMD
+/// registers across spins, yields and syscalls. ADR-041 § Sequencing step
+/// 3 asks for at least 30; the fillers run 40 (`FP_FILL_TICKS` in
+/// regress-victim), so they outlast the hold.
+#[cfg(target_arch = "aarch64")]
+const FP_SWITCH_TICKS: u64 = 30;
+
+/// TUNING: register countdown between two syscalls of the hold loop:
+/// ring-3 time in which a timer tick can preempt the probe with the
+/// pattern live. About a millisecond under QEMU's TCG; small enough that
+/// the yields still come often.
+#[cfg(target_arch = "aarch64")]
+const FP_SPIN: u64 = 1 << 20;
+
+/// HARDWARE: v0-v31 at 16 bytes each, then FPCR and FPSR as 64-bit words:
+/// the kernel's `UserFpState` layout (ADR-041 § 4), 528 bytes.
+#[cfg(target_arch = "aarch64")]
+const FP_IMAGE_BYTES: usize = 528;
+
+/// The FPCR value the probe holds: RMode = 01 (round towards plus
+/// infinity, bits 23:22), FZ (bit 24) and DN (bit 25) set. Three
+/// implemented control bits that read back as written, none of them a
+/// trap enable.
+#[cfg(target_arch = "aarch64")]
+const FP_PATTERN_FPCR: u64 = 0x0340_0000;
+
+/// The FPSR value the probe holds: the five cumulative exception flags
+/// (bits 4:0), IDC (bit 7) and QC (bit 27), all sticky and writable.
+#[cfg(target_arch = "aarch64")]
+const FP_PATTERN_FPSR: u64 = 0x0800_009F;
 
 /// What `SYS_WAIT_TASK` returns for a child the kernel reaped for a fault:
 /// the kernel's `reap::FAULTED_EXIT_CODE` (`i32::MIN`), sign-extended.
 #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 const FAULTED: i64 = i32::MIN as i64;
+
+/// The 528-byte register image the fp-switch stage loads and reads back.
+#[cfg(target_arch = "aarch64")]
+#[repr(C, align(16))]
+struct FpImage([u8; FP_IMAGE_BYTES]);
+
+#[cfg(target_arch = "aarch64")]
+impl FpImage {
+    /// The probe's pattern: every vector register distinct, every lane
+    /// distinct within it, no byte equal to the fillers' 0xF1, and the
+    /// two control-register values above.
+    fn pattern() -> FpImage {
+        let mut img = FpImage([0; FP_IMAGE_BYTES]);
+        for reg in 0..32usize {
+            for lane in 0..16usize {
+                let b = (reg as u8).wrapping_mul(13).wrapping_add((lane as u8).wrapping_mul(5)).wrapping_add(0x21);
+                img.0[16 * reg + lane] = if b == 0xF1 { 0x22 } else { b };
+            }
+        }
+        img.0[512..520].copy_from_slice(&FP_PATTERN_FPCR.to_le_bytes());
+        img.0[520..528].copy_from_slice(&FP_PATTERN_FPSR.to_le_bytes());
+        img
+    }
+
+    /// Index of the first of the 34 items (v0-v31, FPCR, FPSR) that
+    /// differs between `self` and `other`, or `None` if none does.
+    fn first_difference(&self, other: &FpImage) -> Option<usize> {
+        (0..34).find(|&item| {
+            let (off, len) = if item < 32 { (16 * item, 16) } else { (512 + 8 * (item - 32), 8) };
+            self.0[off..off + len] != other.0[off..off + len]
+        })
+    }
+}
 
 /// The x86_64 trap stages: regress-victim's mode byte (shared with
 /// `user/regress-victim`; keep the two in step), the stage id, and what a
@@ -137,8 +232,9 @@ const TRAP_STAGES: [(u8, &[u8], &[u8], i64, Requires); 10] = [
 /// after mapping enough memory that its reap spans timer ticks with
 /// interrupts on (ADR-040 § 9).
 #[cfg(target_arch = "riscv64")]
-const TRAP_STAGES: [(u8, &[u8], &[u8], i64, Requires); 1] = [
+const TRAP_STAGES: [(u8, &[u8], &[u8], i64, Requires); 2] = [
     (11, b"trap-tp-reap", b"a fault with tp set reaps the program; the ticks during the reap do not take the program's tp as the per-CPU pointer", FAULTED, Requires::Nothing),
+    (14, b"trap-fp-off", b"a floating-point instruction in U-mode reaps the program: sstatus.FS is Off and no FP state exists while none is saved across a switch", FAULTED, Requires::Nothing),
 ];
 
 /// A CPU feature a trap stage needs before its expectation holds.
@@ -445,17 +541,31 @@ fn stage_reaper(t: &mut Tally) {
     t.record(all, b"reaper", what);
 }
 
-/// One trap stage: spawn regress-victim, wait (bounded) for it to say it
-/// is listening, send it `mode`, wait for it to end, and pass if
-/// `SYS_WAIT_TASK` returns `expect`.
-#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
-fn stage_trap(t: &mut Tally, mode: u8, id: &[u8], what: &[u8], expect: i64) {
+/// Why a regress-victim could not be started with its mode.
+enum VictimStart {
+    SpawnFailed,
+    NeverListened,
+    ModeNotSent,
+}
+
+impl VictimStart {
+    fn reason(&self) -> &'static [u8] {
+        match self {
+            VictimStart::SpawnFailed => b"regress-victim could not be spawned",
+            VictimStart::NeverListened => b"regress-victim never reported that it was listening",
+            VictimStart::ModeNotSent => b"the mode byte could not be sent to regress-victim",
+        }
+    }
+}
+
+/// Spawn regress-victim, wait (bounded) for it to say it is listening and
+/// send it `mode`. Returns its task handle; the caller waits for it.
+fn start_victim(mode: u8, id: &[u8]) -> Result<u64, VictimStart> {
     let handle = sys::spawn(b"regress-victim");
     if handle < 0 {
         Line::new().text(b"[REGRESS] ").text(id).text(b": spawn regress-victim failed rc=")
             .dec(handle.unsigned_abs()).emit();
-        t.record(false, id, b"regress-victim could not be spawned");
-        return;
+        return Err(VictimStart::SpawnFailed);
     }
     let deadline = sys::get_time() + VICTIM_READY_TICKS;
     let mut buf = [0u8; 96];
@@ -471,25 +581,186 @@ fn stage_trap(t: &mut Tally, mode: u8, id: &[u8], what: &[u8], expect: i64) {
         sys::yield_now();
     };
     if !listening {
-        t.record(false, id, b"regress-victim never reported that it was listening");
-        return;
+        return Err(VictimStart::NeverListened);
     }
     if sys::write(VICTIM_ENDPOINT, &[mode]) < 0 {
-        t.record(false, id, b"the mode byte could not be sent to regress-victim");
-        return;
+        return Err(VictimStart::ModeNotSent);
     }
-    let code = sys::wait_task(handle as u64);
+    Ok(handle as u64)
+}
+
+/// One trap stage: start regress-victim with `mode`, wait for it to end,
+/// and pass if `SYS_WAIT_TASK` returns `expect`.
+fn stage_trap(t: &mut Tally, mode: u8, id: &[u8], what: &[u8], expect: i64) {
+    let handle = match start_victim(mode, id) {
+        Ok(h) => h,
+        Err(e) => {
+            t.record(false, id, e.reason());
+            return;
+        }
+    };
+    let code = sys::wait_task(handle);
     Line::new().text(b"[REGRESS] ").text(id).text(b": regress-victim ended, wait rc=")
         .hex(code as u64).emit();
     t.record(code == expect, id, what);
 }
 
+/// Load `pattern` into v0-v31, FPCR and FPSR, hold it across spins,
+/// `get-time` and `yield` syscalls until the tick counter reaches
+/// `deadline`, then store the registers into `out`. One assembly block,
+/// so no compiler-generated code touches the registers in between.
+#[cfg(target_arch = "aarch64")]
+fn hold_fp_pattern(pattern: &FpImage, out: &mut FpImage, deadline: u64) {
+    // SAFETY: `pattern` and `out` are 16-byte aligned 528-byte images
+    // (`FpImage`); the block reads the first and writes the second
+    // through x20 and x21, callee-saved registers the kernel restores
+    // across `svc` (the kernel restores x0-x30 from the frame; libsys
+    // declares x0-x18 clobbered). The two syscalls are libsys's `svc #0`
+    // convention (x8 = number, x0 = result); `clobber_abi("C")` declares
+    // x0-x17, x30 and every vector register clobbered, and FPCR / FPSR are
+    // left as the pattern sets them, which is this program's own state.
+    // The loop is bounded by the tick counter, which the timer advances.
+    unsafe {
+        core::arch::asm!(
+            "ldp q0,  q1,  [x20, #0]",
+            "ldp q2,  q3,  [x20, #32]",
+            "ldp q4,  q5,  [x20, #64]",
+            "ldp q6,  q7,  [x20, #96]",
+            "ldp q8,  q9,  [x20, #128]",
+            "ldp q10, q11, [x20, #160]",
+            "ldp q12, q13, [x20, #192]",
+            "ldp q14, q15, [x20, #224]",
+            "ldp q16, q17, [x20, #256]",
+            "ldp q18, q19, [x20, #288]",
+            "ldp q20, q21, [x20, #320]",
+            "ldp q22, q23, [x20, #352]",
+            "ldp q24, q25, [x20, #384]",
+            "ldp q26, q27, [x20, #416]",
+            "ldp q28, q29, [x20, #448]",
+            "ldp q30, q31, [x20, #480]",
+            "ldr x0, [x20, #512]",
+            "msr fpcr, x0",
+            "ldr x0, [x20, #520]",
+            "msr fpsr, x0",
+            "2:",
+            // Ring-3 time with the pattern live: a tick here preempts us.
+            "mov x1, x23",
+            "3:",
+            "subs x1, x1, #1",
+            "b.ne 3b",
+            "mov x8, {get_time}",
+            "svc #0",
+            "cmp x0, x22",
+            "b.hs 4f",
+            "mov x8, {yield_now}",
+            "svc #0",
+            "b 2b",
+            "4:",
+            "stp q0,  q1,  [x21, #0]",
+            "stp q2,  q3,  [x21, #32]",
+            "stp q4,  q5,  [x21, #64]",
+            "stp q6,  q7,  [x21, #96]",
+            "stp q8,  q9,  [x21, #128]",
+            "stp q10, q11, [x21, #160]",
+            "stp q12, q13, [x21, #192]",
+            "stp q14, q15, [x21, #224]",
+            "stp q16, q17, [x21, #256]",
+            "stp q18, q19, [x21, #288]",
+            "stp q20, q21, [x21, #320]",
+            "stp q22, q23, [x21, #352]",
+            "stp q24, q25, [x21, #384]",
+            "stp q26, q27, [x21, #416]",
+            "stp q28, q29, [x21, #448]",
+            "stp q30, q31, [x21, #480]",
+            "mrs x0, fpcr",
+            "str x0, [x21, #512]",
+            "mrs x0, fpsr",
+            "str x0, [x21, #520]",
+            get_time = const sys::SyscallNumber::GetTime as u64,
+            yield_now = const sys::SyscallNumber::Yield as u64,
+            in("x20") pattern.0.as_ptr(),
+            in("x21") out.0.as_mut_ptr(),
+            in("x22") deadline,
+            in("x23") FP_SPIN,
+            clobber_abi("C"),
+            options(nostack),
+        )
+    };
+}
+
+/// The aarch64 FP/SIMD stages (ADR-041 § 2 and § 3): `fp-switch`, then
+/// `fp-fresh`.
+#[cfg(target_arch = "aarch64")]
+fn stage_fp(t: &mut Tally) {
+    // Fillers first: they rewrite the registers of whichever CPU they run
+    // on for longer than the hold below lasts.
+    let mut fillers = [0u64; FP_FILLERS];
+    let mut started = 0usize;
+    for slot in fillers.iter_mut() {
+        match start_victim(MODE_FP_FILL, b"fp-switch") {
+            Ok(h) => {
+                *slot = h;
+                started += 1;
+            }
+            Err(e) => {
+                Line::new().text(b"[REGRESS] fp-switch: filler not started: ").text(e.reason()).emit();
+                break;
+            }
+        }
+    }
+
+    let pattern = FpImage::pattern();
+    let mut out = FpImage([0; FP_IMAGE_BYTES]);
+    let start = sys::get_time();
+    hold_fp_pattern(&pattern, &mut out, start.wrapping_add(FP_SWITCH_TICKS));
+    let held = sys::get_time().wrapping_sub(start);
+    let difference = pattern.first_difference(&out);
+
+    let mut fillers_ok = started == FP_FILLERS;
+    for &h in fillers.iter().take(started) {
+        if sys::wait_task(h) != 0 {
+            fillers_ok = false;
+        }
+    }
+
+    match difference {
+        None => Line::new().text(b"[REGRESS] fp-switch: pattern intact after ").dec(held).text(b" ticks").emit(),
+        Some(item) => Line::new()
+            .text(b"[REGRESS] fp-switch: item ")
+            .dec(item as u64)
+            .text(b" (0-31 = v0-v31, 32 = FPCR, 33 = FPSR) changed; first 8 bytes read back ")
+            .hex(u64::from_le_bytes(out.0[if item < 32 { 16 * item } else { 512 + 8 * (item - 32) }..][..8].try_into().unwrap_or([0; 8])))
+            .text(b" after ")
+            .dec(held)
+            .text(b" ticks")
+            .emit(),
+    }
+    let ok = difference.is_none() && fillers_ok;
+    let what: &[u8] = if !fillers_ok {
+        b"the fillers did not all start and exit 0, so the hold proved nothing"
+    } else if ok {
+        b"v0-v31, FPCR and FPSR survive 30 ticks of yields, preemption and syscalls while other tasks fill theirs"
+    } else {
+        b"another task's FP/SIMD values, or none, came back after a switch"
+    };
+    t.record(ok, b"fp-switch", what);
+
+    // Every CPU's registers now hold a filler's or the probe's values; a
+    // new program must see none of them.
+    stage_trap(
+        t,
+        MODE_FP_FRESH,
+        b"fp-fresh",
+        b"a new program's v0-v31, FPCR and FPSR read as zero at its first instruction",
+        0,
+    );
+}
+
 fn run() -> ! {
-    // The trap stages' handshake endpoint; registered before the readiness
-    // ping, as the entry macro would.
-    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+    // The victim handshake endpoint; registered before the readiness ping,
+    // as the entry macro would.
     if sys::register_endpoint(PROBE_ENDPOINT) < 0 {
-        sys::print(b"[REGRESS] could not register endpoint 59; the trap stages will fail\r\n");
+        sys::print(b"[REGRESS] could not register endpoint 59; the regress-victim stages will fail\r\n");
     }
     // A boot-wave row: report ready first so init settles the wave while the
     // stages run.
@@ -512,6 +783,8 @@ fn run() -> ! {
         }
         stage_trap(&mut t, mode, id, what, expect);
     }
+    #[cfg(target_arch = "aarch64")]
+    stage_fp(&mut t);
     stage_reaper(&mut t);
 
     Line::new()

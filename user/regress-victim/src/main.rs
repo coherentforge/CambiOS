@@ -8,12 +8,22 @@
 //! and sends it one byte naming a hostile instruction sequence: one a
 //! program can execute in ring 3 and that once halted the whole kernel, or
 //! once ran when it must not (x87 with no FP state saved, `rdtsc`, `sidt`).
-//! On riscv64 the one mode sets `tp`, which the trap vector once left in
-//! `sscratch` for the kernel to trust, then faults. This program executes
-//! the sequence; the modes are per architecture (`execute`). For most
-//! modes a correct kernel reaps it for the fault; for the nested-task and
-//! GS modes a correct kernel lets it finish and exit 0. The probe checks
-//! which happened and that the kernel kept running.
+//! On riscv64 one mode sets `tp`, which the trap vector once left in
+//! `sscratch` for the kernel to trust, then faults; the other executes one
+//! floating-point instruction, which `sstatus.FS` = Off must trap. On
+//! aarch64 the modes serve ADR-041's FP/SIMD stages: `fp-fill` keeps
+//! writing a pattern into v0-v31, FPCR and FPSR while it yields, so that a
+//! kernel which does not save a task's FP state hands this program's
+//! values to whoever runs next on the CPU; `fp-fresh` reports how many of
+//! the registers this program was handed at its very first instruction
+//! were non-zero (the entry `_start_fp_capture`, named by
+//! `link-aarch64.ld`, stores them before the runtime's `_start` runs; a
+//! kernel that gives a new task the reset image makes that 0). This
+//! program executes the sequence; the modes are per architecture
+//! (`execute`). For most modes a correct kernel reaps it for the fault;
+//! for the nested-task, GS and FP modes a correct kernel lets it finish
+//! and exit (0, or the count for `fp-fresh`). The probe checks which
+//! happened and that the kernel kept running.
 //!
 //! The mode arrives over IPC because `SYS_SPAWN` carries only a name: one
 //! program can then serve every hostile stage instead of one crate per
@@ -41,7 +51,8 @@ const PROBE_ENDPOINT: u32 = 59;
 const READY: &[u8] = b"victim-ready";
 
 /// Mode bytes, shared with `user/regression-probe` (keep the two in step).
-/// 1-10 are x86_64 instruction sequences, 11 is riscv64's.
+/// 1-10 are x86_64 instruction sequences, 11 and 14 riscv64's, 12 and 13
+/// aarch64's.
 #[cfg(target_arch = "x86_64")]
 const MODE_UD: u8 = 1;
 #[cfg(target_arch = "x86_64")]
@@ -64,6 +75,80 @@ const MODE_RDTSC: u8 = 9;
 const MODE_SIDT: u8 = 10;
 #[cfg(target_arch = "riscv64")]
 const MODE_TP_REAP: u8 = 11;
+#[cfg(target_arch = "aarch64")]
+const MODE_FP_FILL: u8 = 12;
+#[cfg(target_arch = "aarch64")]
+const MODE_FP_FRESH: u8 = 13;
+#[cfg(target_arch = "riscv64")]
+const MODE_FP_OFF: u8 = 14;
+
+/// TUNING: ticks (10 ms each) the aarch64 `fp-fill` mode keeps rewriting
+/// the FP/SIMD registers while yielding. Longer than the probe's own
+/// 30-tick hold (`FP_SWITCH_TICKS` there), so a filler on the probe's CPU
+/// interleaves with the whole of it.
+#[cfg(target_arch = "aarch64")]
+const FP_FILL_TICKS: u64 = 40;
+
+/// The byte every lane of every vector register takes in `fp-fill`.
+/// Distinct from anything the probe's pattern contains, so a register the
+/// probe reads back with this value names which task wrote it.
+#[cfg(target_arch = "aarch64")]
+const FP_FILL_BYTE: u8 = 0xF1;
+
+/// HARDWARE: the aarch64 FP/SIMD register file as the kernel's
+/// `UserFpState` lays it out (ADR-041 § 4): v0-v31 at 16 bytes each, then
+/// FPCR and FPSR as 64-bit words. 528 bytes.
+#[cfg(target_arch = "aarch64")]
+const FP_IMAGE_BYTES: usize = 528;
+
+/// ARCHITECTURAL: the items `fp-fresh` counts: 32 vector registers, FPCR,
+/// FPSR. Its exit code is how many of them were non-zero at entry.
+#[cfg(target_arch = "aarch64")]
+const FP_IMAGE_ITEMS: usize = 34;
+
+/// The register image at entry, written by `_start_fp_capture` below
+/// before any Rust code runs and never written again.
+#[cfg(target_arch = "aarch64")]
+#[repr(C, align(16))]
+struct FpImage([u8; FP_IMAGE_BYTES]);
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(no_mangle)]
+static mut ENTRY_FP_IMAGE: FpImage = FpImage([0; FP_IMAGE_BYTES]);
+
+// The ELF entry on aarch64 (`ENTRY(_start_fp_capture)` in link-aarch64.ld):
+// store v0-v31, FPCR and FPSR exactly as the kernel's first `eret` into
+// this program left them, then continue at the runtime's `_start`. Nothing
+// runs before the first `stp`, so the image is what a new task is handed
+// (ADR-041 § 2: the reset image, all zeros, on a correct kernel).
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".global _start_fp_capture",
+    "_start_fp_capture:",
+    "adrp x0, ENTRY_FP_IMAGE",
+    "add x0, x0, :lo12:ENTRY_FP_IMAGE",
+    "stp q0,  q1,  [x0, #0]",
+    "stp q2,  q3,  [x0, #32]",
+    "stp q4,  q5,  [x0, #64]",
+    "stp q6,  q7,  [x0, #96]",
+    "stp q8,  q9,  [x0, #128]",
+    "stp q10, q11, [x0, #160]",
+    "stp q12, q13, [x0, #192]",
+    "stp q14, q15, [x0, #224]",
+    "stp q16, q17, [x0, #256]",
+    "stp q18, q19, [x0, #288]",
+    "stp q20, q21, [x0, #320]",
+    "stp q22, q23, [x0, #352]",
+    "stp q24, q25, [x0, #384]",
+    "stp q26, q27, [x0, #416]",
+    "stp q28, q29, [x0, #448]",
+    "stp q30, q31, [x0, #480]",
+    "mrs x1, fpcr",
+    "mrs x2, fpsr",
+    "str x1, [x0, #512]",
+    "str x2, [x0, #520]",
+    "b _start",
+);
 
 /// ARCHITECTURAL: the kernel GDT's user data selector (index 3, RPL 3; see
 /// `.claude/rules/x86_64.md`). Ring 3 may load it into GS, which in 64-bit
@@ -303,8 +388,115 @@ fn execute(mode: u8) {
                 core::arch::asm!("li tp, 0xdead0000", "sd zero, 16(zero)", options(noreturn, nostack))
             };
         }
+        MODE_FP_OFF => {
+            sys::print(b"[REGRESS-VICTIM] fmv.d.x (one floating-point instruction)\r\n");
+            // SAFETY: deliberately faults: with `sstatus.FS` = Off every
+            // floating-point instruction is an illegal-instruction trap
+            // (ADR-041 § 4). On a kernel that left FS on, the instruction
+            // moves zero into ft0, declared clobbered; no memory is touched.
+            unsafe {
+                core::arch::asm!("fmv.d.x ft0, zero", out("ft0") _, options(nomem, nostack, preserves_flags))
+            };
+        }
         _ => unknown_mode(),
     }
+}
+
+/// Run the aarch64 sequence `mode` names. Both modes end in `exit`; the
+/// function returns only for an unknown mode's `unknown_mode`, which does
+/// not return either.
+#[cfg(target_arch = "aarch64")]
+fn execute(mode: u8) {
+    match mode {
+        MODE_FP_FILL => {
+            sys::print(b"[REGRESS-VICTIM] filling v0-v31, FPCR and FPSR across yields\r\n");
+            let deadline = sys::get_time().wrapping_add(FP_FILL_TICKS);
+            // Bounded by the tick counter, which the timer advances; each
+            // iteration rewrites the registers, so every time this program
+            // is on a CPU it leaves its values there.
+            while sys::get_time() < deadline {
+                fill_fp_registers(FP_FILL_BYTE);
+                sys::yield_now();
+            }
+            sys::print(b"[REGRESS-VICTIM] filled; exiting normally\r\n");
+            sys::exit(0);
+        }
+        MODE_FP_FRESH => {
+            let nonzero = entry_fp_nonzero_items();
+            sys::print(b"[REGRESS-VICTIM] FP/SIMD items non-zero at entry: ");
+            print_dec(nonzero as u64);
+            sys::print(b"\r\n");
+            sys::exit(nonzero);
+        }
+        _ => unknown_mode(),
+    }
+}
+
+/// Write `byte` into every lane of v0-v31 and zero FPCR and FPSR.
+#[cfg(target_arch = "aarch64")]
+fn fill_fp_registers(byte: u8) {
+    // SAFETY: writes registers only, no memory, no stack. Every vector
+    // register and both control registers are declared clobbered through
+    // `clobber_abi("C")` (all of v0-v31 on aarch64); FPCR = 0 and FPSR = 0
+    // are the architectural defaults this program runs under anyway.
+    unsafe {
+        core::arch::asm!(
+            "dup v0.16b, {b:w}",  "dup v1.16b, {b:w}",  "dup v2.16b, {b:w}",  "dup v3.16b, {b:w}",
+            "dup v4.16b, {b:w}",  "dup v5.16b, {b:w}",  "dup v6.16b, {b:w}",  "dup v7.16b, {b:w}",
+            "dup v8.16b, {b:w}",  "dup v9.16b, {b:w}",  "dup v10.16b, {b:w}", "dup v11.16b, {b:w}",
+            "dup v12.16b, {b:w}", "dup v13.16b, {b:w}", "dup v14.16b, {b:w}", "dup v15.16b, {b:w}",
+            "dup v16.16b, {b:w}", "dup v17.16b, {b:w}", "dup v18.16b, {b:w}", "dup v19.16b, {b:w}",
+            "dup v20.16b, {b:w}", "dup v21.16b, {b:w}", "dup v22.16b, {b:w}", "dup v23.16b, {b:w}",
+            "dup v24.16b, {b:w}", "dup v25.16b, {b:w}", "dup v26.16b, {b:w}", "dup v27.16b, {b:w}",
+            "dup v28.16b, {b:w}", "dup v29.16b, {b:w}", "dup v30.16b, {b:w}", "dup v31.16b, {b:w}",
+            "msr fpcr, xzr",
+            "msr fpsr, xzr",
+            b = in(reg) byte as u32,
+            clobber_abi("C"),
+            options(nomem, nostack, preserves_flags),
+        )
+    };
+}
+
+/// How many of the 34 items of the entry image (v0-v31, FPCR, FPSR) hold
+/// a non-zero value. Volatile reads: the static is written by assembly the
+/// compiler never sees.
+#[cfg(target_arch = "aarch64")]
+fn entry_fp_nonzero_items() -> u32 {
+    let base = core::ptr::addr_of!(ENTRY_FP_IMAGE) as *const u8;
+    let mut nonzero = 0u32;
+    for item in 0..FP_IMAGE_ITEMS {
+        // v0-v31 are 16 bytes each at 16 * item; FPCR and FPSR are 8-byte
+        // words at 512 and 520.
+        let (off, len) = if item < 32 { (16 * item, 16) } else { (512 + 8 * (item - 32), 8) };
+        let any = (0..len).any(|i| {
+            // SAFETY: `off + i` < 528, inside `ENTRY_FP_IMAGE`, a mapped,
+            // aligned static this program owns; nothing writes it after
+            // `_start_fp_capture`, so a read cannot race a write.
+            unsafe { core::ptr::read_volatile(base.add(off + i)) != 0 }
+        });
+        if any {
+            nonzero += 1;
+        }
+    }
+    nonzero
+}
+
+/// Print `n` in decimal (no formatting machinery in this program).
+#[cfg(target_arch = "aarch64")]
+fn print_dec(n: u64) {
+    let mut digits = [b'0'; 20];
+    let mut i = digits.len();
+    let mut n = n;
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    sys::print(&digits[i..]);
 }
 
 /// Print `prefix`, a tick count in decimal, and " tick(s)".

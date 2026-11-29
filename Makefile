@@ -85,7 +85,7 @@ STAGE_x86_64 := policy-service key-store-service fs-service virtio-blk nvme \
 STAGE_aarch64 := policy-service key-store-service fs-service virtio-blk \
 	fde-mount usb-host ccid virtio-net udp-stack scanout-virtio-gpu \
 	virtio-input compositor terminal-window tree hello-window faultme worm \
-	ping sprouty shell audit-tail regression-probe
+	ping sprouty shell audit-tail regression-probe regress-victim
 STAGE_riscv64 := policy-service key-store-service fs-service virtio-blk \
 	fde-mount usb-host ccid virtio-net udp-stack audit-tail shell faultme \
 	regression-probe regress-victim

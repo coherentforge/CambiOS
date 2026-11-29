@@ -264,9 +264,9 @@ lifetime = "on-demand"
 # only, so no shipping image spawns it. map-mmio: the R1 stage asks for
 # non-device physical memory and must be refused. spawn + wait-task +
 # create-process: the reaper stage spawns faultme after the boot wave,
-# and the x86_64 and riscv64 trap stages spawn regress-victim. Endpoint 59 +
-# register-endpoint + try-recv-msg: regress-victim reports there that it
-# is listening.
+# and the trap stages (x86_64, riscv64) and the FP/SIMD stages (aarch64,
+# ADR-041) spawn regress-victim. Endpoint 59 + register-endpoint +
+# try-recv-msg: regress-victim reports there that it is listening.
 [[service]]
 name = "regression-probe"
 syscalls = ["exit", "get-principal", "get-time", "map-mmio", "print", "register-endpoint", "spawn", "try-recv-msg", "wait-task", "write", "yield"]
@@ -276,18 +276,20 @@ lifetime = "one-shot"
 profile = ["regress"]
 
 # The probe's hostile child (user/regress-victim): receives one mode byte
-# on endpoint 60 and executes the instruction it names, which a correct
-# kernel answers by reaping it (ADR-040 § Sequencing). x86_64 and riscv64;
-# same add-on profile. get-time: the syscall the trap-flag and GS modes
-# make; yield: the nested-task mode's yielding syscall; allocate: the
-# riscv64 tp mode maps memory so its reap spans timer ticks.
+# on endpoint 60 and executes the sequence it names: an instruction a
+# correct kernel answers by reaping it (ADR-040 § Sequencing; riscv64's FP
+# instruction under sstatus.FS = Off, ADR-041 § 4), or on aarch64 the
+# FP/SIMD fill and the fresh-registers report of ADR-041's stages. Same
+# add-on profile. get-time: the syscall the trap-flag, GS and fill modes
+# make; yield: the nested-task and fill modes' yielding syscall; allocate:
+# the riscv64 tp mode maps memory so its reap spans timer ticks.
 [[service]]
 name = "regress-victim"
 syscalls = ["allocate", "exit", "get-time", "print", "recv-msg", "register-endpoint", "write", "yield"]
 endpoints = [60]
 lifetime = "on-demand"
 profile = ["regress"]
-arch = ["x86_64", "riscv64"]
+arch = ["x86_64", "aarch64", "riscv64"]
 
 # --- USB / PIV chain -------------------------------------------------------------
 
