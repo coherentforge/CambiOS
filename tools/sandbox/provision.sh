@@ -51,9 +51,11 @@ phase_packages() {
   # at the first session's boot; image.sh records the versions this leaves.
   sudo unattended-upgrade -v
   # Mirrors .github/workflows/boot-smoke.yml plus the aarch64/riscv64 QEMU
-  # system emulators and mtools (FAT images) the Makefile uses on those arches.
+  # system emulators and mtools (FAT images) the Makefile uses on those arches,
+  # and the aarch64 UEFI firmware `make run-aarch64` boots: Ubuntu ships QEMU's
+  # edk2 image in its own package, which --no-install-recommends leaves out.
   sudo apt-get install -y -q --no-install-recommends \
-    qemu-system-x86 qemu-system-arm qemu-system-misc qemu-utils \
+    qemu-system-x86 qemu-system-arm qemu-system-misc qemu-utils qemu-efi-aarch64 \
     xorriso mtools build-essential libpcsclite-dev pkg-config \
     git curl ca-certificates python3 openssh-server
   sudo apt-get clean

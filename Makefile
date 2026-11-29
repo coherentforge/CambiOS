@@ -798,16 +798,17 @@ img-x86: iso manifest-profile
 # UEFI firmware: the edk2 images QEMU itself ships, looked up where
 # Homebrew (Apple Silicon, then Intel) and a QEMU installed under /usr or
 # /usr/local put them. QEMU 10.x requires pflash loading (not -bios) per
-# its firmware/*.json descriptors. A distribution that packages the
-# firmware separately (ovmf, AAVMF) needs EFI_FW_X86 + EFI_VARS_X86 (a
-# matching code/vars pair) or EFI_FW_AARCH64 set by hand; `make check-env`
-# prints what this lookup finds.
+# its firmware/*.json descriptors. aarch64 also finds the Debian/Ubuntu
+# `qemu-efi-aarch64` package's image (EFI_FW_AARCH64, below). An x86_64
+# distribution package (ovmf) needs EFI_FW_X86 + EFI_VARS_X86 (a matching
+# code/vars pair) set by hand; `make check-env` prints what this lookup
+# finds.
 #
-# Deferred: a lookup for distribution firmware packages.
-# Why: their file names and code/vars pairings differ per distribution,
+# Deferred: a lookup for x86_64 distribution firmware packages.
+# Why: their code/vars file names and pairings differ per distribution,
 # and none has booted this tree, so a list here would be a guess.
-# Revisit when: a Linux host boots `make run-aarch64` or `make run-uefi`
-# with firmware from a distribution package.
+# Revisit when: a Linux host boots `make run-uefi` with firmware from a
+# distribution package.
 EFI_FW_DIRS := /opt/homebrew/Cellar/qemu /usr/local/Cellar/qemu /usr/local/share/qemu /usr/share/qemu
 efi_fw = $(shell find $(EFI_FW_DIRS) -name '$(1)' 2>/dev/null | head -1)
 EFI_FW_X86 ?= $(call efi_fw,edk2-x86_64-code.fd)
@@ -1273,7 +1274,10 @@ update-unsafe-coverage-baseline:
 # AArch64 targets
 KERNEL_AARCH64 := target/$(KERNEL_TRIPLE_aarch64)/release/cambios_microkernel
 IMG_AARCH64 := cambios-aarch64.img
-EFI_FW_AARCH64 ?= $(call efi_fw,edk2-aarch64-code.fd)
+# QEMU's own edk2 image first; then the -bios image of the Debian/Ubuntu
+# `qemu-efi-aarch64` package, which the sandbox image (Ubuntu 24.04,
+# QEMU 8.2) boots.
+EFI_FW_AARCH64 ?= $(or $(call efi_fw,edk2-aarch64-code.fd),$(wildcard /usr/share/qemu-efi-aarch64/QEMU_EFI.fd))
 
 kernel-aarch64:
 	cargo build --target $(KERNEL_TRIPLE_aarch64) --release
