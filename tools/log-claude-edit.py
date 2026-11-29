@@ -44,10 +44,19 @@ Configure via the `update-config` skill or directly in
 
 # What gets recorded
 
-`.git/claude-edit-log/<session_id>.jsonl`, one JSONL line per
+`claude-edit-log/<session_id>.jsonl` in the git directory every
+worktree of the session's repository shares (`git rev-parse
+--git-common-dir`: `.git/` in the main clone), one JSONL line per
 tool use:
 
   {"ts": "<iso>", "tool": "Edit", "file": "<repo-relative path>"}
+
+The session's repository is the one holding `CLAUDE_PROJECT_DIR`
+(the current directory when that is unset). The path is relative to
+the checkout that holds the file: a session started in the main
+clone that edits a linked worktree records the same path `git
+diff-tree` prints for the commit. A file outside every worktree of
+the repository keeps its absolute path, which the gate never matches.
 
 Same `<session_id>` as `tools/claude-preflight.py` uses, sourced
 from `CLAUDE_PREFLIGHT_SESSION`. Without the env var, this is a
@@ -74,16 +83,34 @@ import sys
 from pathlib import Path
 
 
-def repo_root() -> Path | None:
+def git_paths(where: Path) -> tuple[Path, Path] | None:
+    """The checkout root holding `where`, and the git directory every
+    worktree of its repository shares. None outside a git checkout."""
     try:
         out = subprocess.check_output(
-            ["git", "rev-parse", "--show-toplevel"],
+            ["git", "-C", str(where), "rev-parse", "--path-format=absolute",
+             "--show-toplevel", "--git-common-dir"],
             text=True,
             stderr=subprocess.DEVNULL,
-        )
-        return Path(out.strip())
-    except subprocess.CalledProcessError:
+        ).splitlines()
+    except (subprocess.CalledProcessError, OSError):
         return None
+    if len(out) != 2:
+        return None
+    return Path(out[0]).resolve(), Path(out[1]).resolve()
+
+
+def repo_relative(abs_path: Path, session_root: Path, common_dir: Path) -> str:
+    """The path the pre-push gate compares against `git diff-tree`:
+    relative to the checkout holding the file when that checkout is a
+    worktree of the session's repository, else relative to the
+    session's checkout, else absolute."""
+    holder = git_paths(abs_path.parent)
+    root = holder[0] if holder is not None and holder[1] == common_dir else session_root
+    try:
+        return str(abs_path.relative_to(root))
+    except ValueError:
+        return str(abs_path)
 
 
 def main() -> int:
@@ -91,9 +118,11 @@ def main() -> int:
     if not session:
         return 0  # gradual rollout — no env, no logging
 
-    repo = repo_root()
-    if repo is None:
+    anchor = Path(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    paths = git_paths(anchor)
+    if paths is None:
         return 0  # not inside a git tree — nothing useful to log against
+    session_root, common_dir = paths
 
     try:
         payload = json.load(sys.stdin)
@@ -111,18 +140,13 @@ def main() -> int:
 
     # Normalize to repo-relative path. Claude Code passes absolute
     # paths; pre-push checks compare against `git diff-tree` output
-    # which is always repo-relative.
-    abs_path = Path(file_path).resolve()
-    try:
-        rel_path = str(abs_path.relative_to(repo))
-    except ValueError:
-        # File outside the repo (rare; happens for /tmp scratch). Log
-        # under the absolute path so we at least have a record, but
-        # the pre-push check will never match it (intentional — only
-        # in-repo files matter).
-        rel_path = str(abs_path)
+    # which is always repo-relative. A file outside the repository
+    # (/tmp scratch, memory notes) keeps its absolute path so there is
+    # a record, which the pre-push check never matches (intentional:
+    # only in-repo files matter).
+    rel_path = repo_relative(Path(file_path).resolve(), session_root, common_dir)
 
-    log_dir = repo / ".git" / "claude-edit-log"
+    log_dir = common_dir / "claude-edit-log"
     log_path = log_dir / f"{session}.jsonl"
     try:
         log_dir.mkdir(parents=True, exist_ok=True)

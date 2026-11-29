@@ -38,6 +38,10 @@ What the hooks require of a commit is stated in the root [CLAUDE.md](../../CLAUD
 #    bypassed commit-msg via `--no-verify`. Requires the PostToolUse hook
 #    in .claude/settings.local.json (calls tools/log-claude-edit.py) plus
 #    `CLAUDE_PREFLIGHT_SESSION`. Warn-but-pass without an edit log.
+#    The log lives in the git directory every worktree shares, with
+#    paths relative to the checkout that holds each file, so a push
+#    from a linked worktree is checked too (2026-11-29). A worktree
+#    runs the hook scripts its own branch checks out.
 #    Checks only commits no remote-tracking ref already has.
 #    One derived-file case is accepted (2026-11-22): a Cargo.lock that
 #    cargo regenerated, when its sibling Cargo.toml changed in the same

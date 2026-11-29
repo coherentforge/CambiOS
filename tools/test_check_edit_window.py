@@ -1,18 +1,27 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2024-2026 Jason Ricca and CambiOS contributors
-"""Host tests for tools/check-edit-window.py's derived-lockfile rule.
+"""Host tests for tools/check-edit-window.py (the pre-push edit-window
+gate): its derived-lockfile rule, and the edit log it shares with
+tools/log-claude-edit.py across linked worktrees.
 
 Run with `make test-tools` (or `python3 -m unittest discover -s tools
 -p 'test_*.py'`). Stdlib only.
 """
 import importlib.util
+import json
+import os
 import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
+GATE = _HERE / "check-edit-window.py"
+WRITER = _HERE / "log-claude-edit.py"
+ZERO_OID = "0" * 40
 _spec = importlib.util.spec_from_file_location(
-    "check_edit_window", _HERE / "check-edit-window.py"
+    "check_edit_window", GATE
 )
 cew = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cew)
@@ -108,6 +117,84 @@ class AgainstTheCommitThatFoundIt(unittest.TestCase):
         lines, created = cew.lockfile_diff("f2a9991", LOCK)
         self.assertFalse(created)
         self.assertTrue(cew.derived_lockfile(LOCK, {LOCK, TOML}, {TOML}, lines, created))
+
+
+class LinkedWorktree(unittest.TestCase):
+    """A Claude-authored commit pushed from a linked worktree, whose
+    `.git` is a file. The session runs in the main clone and edits the
+    worktree, the way the ADR-039 branch was written; the gate runs at
+    the worktree's root, where git runs the pre-push hook. Before both
+    scripts used the shared git directory, the writer recorded the
+    worktree file by its absolute path and the gate found no log at
+    all, so every such push passed unchecked."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.main = self.base / "main"
+        self.wt = self.base / "wt"
+        # Isolated from the developer's git config: no signing, no hooks.
+        self.env = dict(
+            os.environ,
+            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+            GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.invalid",
+            GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.invalid",
+        )
+        self.env.pop("CLAUDE_PREFLIGHT_SESSION", None)
+        self.env.pop("CLAUDE_PROJECT_DIR", None)
+        self.git(self.base, "init", "-q", "-b", "main", str(self.main))
+        (self.main / "base.txt").write_text("base\n")
+        self.git(self.main, "add", "base.txt")
+        self.git(self.main, "commit", "-q", "-m", "base")
+        self.git(self.main, "worktree", "add", "-q", "-b", "topic", str(self.wt))
+        (self.wt / "f.txt").write_text("edited\n")
+        self.git(self.wt, "add", "f.txt")
+        self.git(self.wt, "commit", "-q", "-m",
+                 "topic: f\n\nCo-Authored-By: Claude Test <noreply@example.invalid>")
+        self.tip = self.git(self.wt, "rev-parse", "HEAD").strip()
+
+    def git(self, cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, env=self.env, text=True)
+
+    def log_edit(self, path):
+        """The PostToolUse hook, as the main clone's session runs it."""
+        env = dict(self.env, CLAUDE_PREFLIGHT_SESSION="s1", CLAUDE_PROJECT_DIR=str(self.main))
+        payload = json.dumps({"tool_name": "Edit", "tool_input": {"file_path": str(path)}})
+        subprocess.run([sys.executable, str(WRITER)], cwd=self.main, env=env,
+                       input=payload, text=True, check=True, capture_output=True)
+
+    def logged(self):
+        log = self.main / ".git" / "claude-edit-log" / "s1.jsonl"
+        return [json.loads(line)["file"] for line in log.read_text().splitlines()]
+
+    def push(self):
+        """The pre-push hook, run from the worktree for a new branch."""
+        line = f"refs/heads/topic {self.tip} refs/heads/topic {ZERO_OID}\n"
+        return subprocess.run([sys.executable, str(GATE)], cwd=self.wt, env=self.env,
+                              input=line, text=True, capture_output=True)
+
+    def test_worktree_file_is_logged_by_its_repository_path(self):
+        self.log_edit(self.wt / "f.txt")
+        self.assertEqual(self.logged(), ["f.txt"])
+
+    def test_file_in_another_repository_keeps_its_absolute_path(self):
+        other = self.base / "other"
+        self.git(self.base, "init", "-q", str(other))
+        (other / "g.txt").write_text("g\n")
+        self.log_edit(other / "g.txt")
+        self.assertEqual(self.logged(), [str(other / "g.txt")])
+
+    def test_unlogged_file_is_refused_from_the_worktree(self):
+        self.log_edit(self.wt / "other.txt")
+        result = self.push()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("f.txt", result.stderr)
+
+    def test_logged_file_passes_from_the_worktree(self):
+        self.log_edit(self.wt / "f.txt")
+        result = self.push()
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

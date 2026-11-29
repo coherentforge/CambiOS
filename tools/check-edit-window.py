@@ -23,7 +23,11 @@ range, this script:
      a. Pulls the modified file list (`git diff-tree --no-commit-id
         --name-only -r <commit>`).
      b. Loads the union of every recorded edit log under
-        `.git/claude-edit-log/*.jsonl`.
+        `claude-edit-log/*.jsonl` in the git directory every worktree
+        of the repository shares (`git rev-parse --git-common-dir`:
+        `.git/` in the main clone). A linked worktree's own `.git` is
+        a file, so a log path built from the checkout root found no
+        log there and the gate passed every push from a worktree.
      c. Rejects if any committed file is not in the union — that
         file was never observed being edited by Claude in any
         session, so the commit is almost certainly sweeping a
@@ -164,19 +168,21 @@ def lockfile_diff(commit: str, path: str) -> tuple[list[str], bool]:
 ZERO_OID = "0" * 40
 
 
-def repo_root() -> Path:
-    return Path(
-        subprocess.check_output(
-            ["git", "rev-parse", "--show-toplevel"], text=True
-        ).strip()
-    )
+def edit_log_dir() -> Path:
+    """`claude-edit-log/` in the git directory every worktree of this
+    repository shares. tools/log-claude-edit.py writes to the same
+    place, so a push from any worktree reads every session's log."""
+    common = subprocess.check_output(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        text=True,
+    ).strip()
+    return Path(common) / "claude-edit-log"
 
 
-def load_edit_log_union(repo: Path) -> set[str]:
+def load_edit_log_union(log_dir: Path) -> set[str]:
     """Return the set of repo-relative paths recorded across ALL
-    `.git/claude-edit-log/*.jsonl` files. Robust against malformed
-    lines (skip and continue)."""
-    log_dir = repo / ".git" / "claude-edit-log"
+    `<log_dir>/*.jsonl` files. Robust against malformed lines (skip
+    and continue)."""
     if not log_dir.is_dir():
         return set()
 
@@ -235,8 +241,8 @@ def commits_in_range(local_oid: str, remote_oid: str) -> list[str]:
 
 
 def main() -> int:
-    repo = repo_root()
-    edit_union = load_edit_log_union(repo)
+    log_dir = edit_log_dir()
+    edit_union = load_edit_log_union(log_dir)
 
     # Read the pre-push protocol stdin: lines of
     #   <local_ref> <local_oid> <remote_ref> <remote_oid>
@@ -298,7 +304,7 @@ def main() -> int:
             file=sys.stderr,
         )
         print(
-            "  commits but no .git/claude-edit-log/*.jsonl entries.",
+            f"  commits but no {log_dir}/*.jsonl entries.",
             file=sys.stderr,
         )
         print(
