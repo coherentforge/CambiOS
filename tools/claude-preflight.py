@@ -24,8 +24,9 @@ recurrence rather than tightening prose — this script is the mechanism.
 
 # Sticky behavior (2026-04-25, post-6th recurrence)
 
-If the env var `CLAUDE_PREFLIGHT_SESSION` is set, this script ALSO
-records each invocation in a per-session state file under
+If the session has an id (tools/claude_session.py: Claude Code's
+`CLAUDE_CODE_SESSION_ID`, else `CLAUDE_PREFLIGHT_SESSION`), this
+script ALSO records each invocation in a per-session state file under
 `claude-preflight/<session_id>.json` in the git directory of the
 checkout that holds the file (`.git/` in the main clone,
 `.git/worktrees/<name>/` for a linked worktree), where the commit-msg
@@ -43,15 +44,14 @@ preflighted by the current session — the exact shape of the 6th
 recurrence (`4d4a4ab` swept session A's uncommitted F2/F3 hunks into
 session B's STOMP fix because A skipped preflight on a dirty file).
 
-Without the env var, the script's behavior is unchanged: informational
-NOTICE only, exit 0. Gradual rollout: hooks warn-but-pass when
-CLAUDE_PREFLIGHT_SESSION is unset, so Jason's manual commits and
-sessions that haven't adopted the env var yet are not blocked.
+Without a session id, the script's behavior is unchanged:
+informational NOTICE only, exit 0. Gradual rollout: hooks warn-but-pass
+when no session id is set, so Jason's manual commits are not blocked.
 
 Usage:
   python3 tools/claude-preflight.py <path>
   make claude-preflight FILE=<path>
-  CLAUDE_PREFLIGHT_SESSION=<id> make claude-preflight FILE=<path>
+  CLAUDE_PREFLIGHT_SESSION=<id> make claude-preflight FILE=<path>   # outside a conversation
 
 Exit codes:
   0 — always (informational; NOTICE footer signals dirty state)
@@ -79,6 +79,8 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import NamedTuple
+
+from claude_session import session_id
 
 
 def run(cmd: list[str]) -> tuple[int, str]:
@@ -219,9 +221,9 @@ def main() -> int:
     target = resolve_target(path)
 
     # Record this preflight for the current session, if one is declared.
-    # Backward-compatible: when CLAUDE_PREFLIGHT_SESSION is unset, this
-    # is a no-op and the script behaves exactly as before.
-    session = os.environ.get("CLAUDE_PREFLIGHT_SESSION")
+    # Backward-compatible: with no session id, this is a no-op and the
+    # script behaves exactly as before.
+    session = session_id(os.environ)
     if session and target.state is not None:
         record_preflight(session, target.state, target.key)
 

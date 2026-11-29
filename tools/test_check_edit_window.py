@@ -141,8 +141,8 @@ class LinkedWorktree(unittest.TestCase):
             GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.invalid",
             GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.invalid",
         )
-        self.env.pop("CLAUDE_PREFLIGHT_SESSION", None)
-        self.env.pop("CLAUDE_PROJECT_DIR", None)
+        for var in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_PREFLIGHT_SESSION", "CLAUDE_PROJECT_DIR"):
+            self.env.pop(var, None)
         self.git(self.base, "init", "-q", "-b", "main", str(self.main))
         (self.main / "base.txt").write_text("base\n")
         self.git(self.main, "add", "base.txt")
@@ -157,16 +157,24 @@ class LinkedWorktree(unittest.TestCase):
     def git(self, cwd, *args):
         return subprocess.check_output(["git", *args], cwd=cwd, env=self.env, text=True)
 
-    def log_edit(self, path):
-        """The PostToolUse hook, as the main clone's session runs it."""
-        env = dict(self.env, CLAUDE_PREFLIGHT_SESSION="s1", CLAUDE_PROJECT_DIR=str(self.main))
+    def log_edit(self, path, ids=None):
+        """The PostToolUse hook, as the main clone's session runs it.
+        `ids` overrides the session variables."""
+        env = dict(self.env, **(ids or {"CLAUDE_PREFLIGHT_SESSION": "s1"}),
+                   CLAUDE_PROJECT_DIR=str(self.main))
         payload = json.dumps({"tool_name": "Edit", "tool_input": {"file_path": str(path)}})
         subprocess.run([sys.executable, str(WRITER)], cwd=self.main, env=env,
                        input=payload, text=True, check=True, capture_output=True)
 
-    def logged(self):
-        log = self.main / ".git" / "claude-edit-log" / "s1.jsonl"
+    def logged(self, session="s1"):
+        log = self.main / ".git" / "claude-edit-log" / f"{session}.jsonl"
         return [json.loads(line)["file"] for line in log.read_text().splitlines()]
+
+    def test_conversation_id_names_the_log(self):
+        self.log_edit(self.wt / "f.txt",
+                      ids={"CLAUDE_CODE_SESSION_ID": "conv", "CLAUDE_PREFLIGHT_SESSION": "stale"})
+        self.assertEqual(self.logged("conv"), ["f.txt"])
+        self.assertFalse((self.main / ".git" / "claude-edit-log" / "stale.jsonl").exists())
 
     def push(self):
         """The pre-push hook, run from the worktree for a new branch."""

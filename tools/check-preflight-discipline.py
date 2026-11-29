@@ -22,7 +22,9 @@ The gate. For each staged file:
     work the session never inspected.
 
 Gradual rollout: this gate only fires when both
-  (a) `CLAUDE_PREFLIGHT_SESSION` is set in the committer's env, AND
+  (a) the committer's env names the session (tools/claude_session.py:
+      `CLAUDE_CODE_SESSION_ID` inside the conversation, or a commit run
+      in a terminal as `CLAUDE_PREFLIGHT_SESSION=<id> git commit ...`), AND
   (b) a state file exists for that session.
 
 The state is read from this checkout's own git directory (`git
@@ -51,6 +53,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from claude_session import session_id
+
 
 def main() -> int:
     if len(sys.argv) < 2:
@@ -72,16 +76,16 @@ def main() -> int:
         # Manual Jason commit — gate does not apply.
         return 0
 
-    session = os.environ.get("CLAUDE_PREFLIGHT_SESSION")
+    session = session_id(os.environ)
     if not session:
         print(
-            "NOTICE: CLAUDE_PREFLIGHT_SESSION unset; skipping preflight-"
-            "discipline check.",
+            "NOTICE: no Claude session id; skipping preflight-discipline "
+            "check.",
             file=sys.stderr,
         )
         print(
-            "  Set CLAUDE_PREFLIGHT_SESSION to a unique-per-session id "
-            "(e.g., uuidgen) to enable enforcement.",
+            "  Commit as `CLAUDE_PREFLIGHT_SESSION=<the conversation's id> "
+            "git commit ...` to enable enforcement.",
             file=sys.stderr,
         )
         return 0

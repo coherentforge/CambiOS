@@ -58,9 +58,9 @@ clone that edits a linked worktree records the same path `git
 diff-tree` prints for the commit. A file outside every worktree of
 the repository keeps its absolute path, which the gate never matches.
 
-Same `<session_id>` as `tools/claude-preflight.py` uses, sourced
-from `CLAUDE_PREFLIGHT_SESSION`. Without the env var, this is a
-silent no-op (gradual rollout matches (a)).
+`<session_id>` is the conversation's id by the rule in
+tools/claude_session.py, the same id tools/claude-preflight.py uses.
+Without one, this is a silent no-op (gradual rollout matches (a)).
 
 # Failure mode
 
@@ -71,8 +71,7 @@ information to work with, which the gate handles via warn-but-pass.
 
 # Bypass
 
-To stop logging, unset CLAUDE_PREFLIGHT_SESSION or remove the
-hook from settings. To bypass the eventual pre-push check, run
+To stop logging, remove the hook from settings. To bypass the eventual pre-push check, run
 `git push --no-verify` (discouraged).
 """
 import datetime
@@ -81,6 +80,8 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+
+from claude_session import session_id
 
 
 def git_paths(where: Path) -> tuple[Path, Path] | None:
@@ -114,7 +115,7 @@ def repo_relative(abs_path: Path, session_root: Path, common_dir: Path) -> str:
 
 
 def main() -> int:
-    session = os.environ.get("CLAUDE_PREFLIGHT_SESSION")
+    session = session_id(os.environ)
     if not session:
         return 0  # gradual rollout — no env, no logging
 

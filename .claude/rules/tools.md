@@ -28,8 +28,11 @@ What the hooks require of a commit is stated in the root [CLAUDE.md](../../CLAUD
 # 2. Sticky preflight (2026-04-25): rejects commits that stage a file
 #    which was already dirty at the start of the current Claude session
 #    AND was never preflighted. Catches the 6th-recurrence shape that H1
-#    misses (within-file sweeps). Set `CLAUDE_PREFLIGHT_SESSION=<id>`
-#    once per session to enable enforcement; warn-but-pass when unset.
+#    misses (within-file sweeps). State is keyed by the conversation's
+#    id (tools/claude_session.py): Claude Code's CLAUDE_CODE_SESSION_ID
+#    inside the conversation; a commit run in a terminal names it as
+#    `CLAUDE_PREFLIGHT_SESSION=<id> git commit ...` (2026-11-29).
+#    Warn-but-pass when no id is set.
 #    The state lives in the git directory of the checkout that holds
 #    the file, so a commit in a linked worktree is checked against that
 #    worktree (2026-11-29). Only a preflight given a relative path
@@ -40,8 +43,9 @@ What the hooks require of a commit is stated in the root [CLAUDE.md](../../CLAUD
 #    commits modify files no Claude session ever touched via Edit/Write/
 #    NotebookEdit. Defense-in-depth on top of (2); catches anything that
 #    bypassed commit-msg via `--no-verify`. Requires the PostToolUse hook
-#    in .claude/settings.local.json (calls tools/log-claude-edit.py) plus
-#    `CLAUDE_PREFLIGHT_SESSION`. Warn-but-pass without an edit log.
+#    in .claude/settings.local.json (calls tools/log-claude-edit.py),
+#    which logs under the conversation's id. Warn-but-pass without an
+#    edit log.
 #    The log lives in the git directory every worktree shares, with
 #    paths relative to the checkout that holds each file, so a push
 #    from a linked worktree is checked too (2026-11-29). A worktree

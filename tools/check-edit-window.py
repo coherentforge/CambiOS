@@ -64,8 +64,9 @@ backstop.
 
 # Gradual rollout
 
-If no edit logs exist (CLAUDE_PREFLIGHT_SESSION never set, or
-the PostToolUse hook isn't installed yet), this gate emits a
+If no edit logs exist (no session id ever reached the writer, see
+tools/claude_session.py, or the PostToolUse hook isn't installed
+yet), this gate emits a
 single NOTICE and exits 0. That keeps Jason's manual pushes and
 pre-adoption Claude sessions unblocked. Once adoption is
 universal, tighten the no-log branch to a hard error.
@@ -297,8 +298,8 @@ def main() -> int:
 
     if not edit_union:
         # Claude commits being pushed but no edit log recorded — the
-        # PostToolUse hook isn't installed yet, or the session never
-        # set CLAUDE_PREFLIGHT_SESSION. Warn and pass.
+        # PostToolUse hook isn't installed yet, or no session id ever
+        # reached it. Warn and pass.
         print(
             "NOTICE: pre-push edit-window check found Claude-authored",
             file=sys.stderr,
@@ -312,11 +313,7 @@ def main() -> int:
             file=sys.stderr,
         )
         print(
-            "  and set CLAUDE_PREFLIGHT_SESSION per Claude session to enable",
-            file=sys.stderr,
-        )
-        print(
-            "  this gate. See ~/.claude/plans/threat-model-implementation.md.",
+            "  (tools/log-claude-edit.py) to enable this gate.",
             file=sys.stderr,
         )
         return 0
