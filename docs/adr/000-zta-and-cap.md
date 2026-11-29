@@ -144,7 +144,7 @@ The capability-model claims above are not just argued — they are proved mechan
 | Monotone delegation | `delegate_capability` denies delegation when the source lacks the `delegate` right, and refuses to escalate rights the source does not own |
 | Generation safety | Stale `ProcessId` references (wrong generation) are rejected by `lookup`, closing the slot-reuse identity-confusion gap |
 | Full process revocation | `revoke_all_for_process` clears every endpoint capability and every system-cap flag |
-| Bootstrap-gated revocation | `revoke` invoked without bootstrap authority returns `AccessDenied` with no state change |
+| Revoke-right-gated revocation | `revoke` by a process without the `revoke` right on the endpoint, or aimed at the revoker's own capability, returns `AccessDenied` with no state change; with the right, it removes the holder's capability |
 
 Tier-B harnesses (cross-process scenarios) use a 3-slot `Box::leak`'d manager — properties are quantified over state, not over state size, so the reduced bound is load-bearing for tractability without weakening the claim. Run via `make verify`. Harness-level specs (mapping each `#[kani::proof]` to the property it covers) live in [verification/capability-proofs/src/lib.rs](../../verification/capability-proofs/src/lib.rs).
 
@@ -247,7 +247,7 @@ The architectural extensions to the capability model have been moved into their 
 
 The remaining open items not yet captured in their own ADRs:
 
-- **Grantor / `revoke`-right delegation paths (Phase 3.4).** Phase 3.1 implements revocation gated to the bootstrap Principal. The grantor path (a process can revoke a capability it granted) and the explicit `revoke` right (a process can be granted the authority to revoke a third party's capability) are designed but deferred. See [STATUS.md](../../STATUS.md) and [ADR-007](007-capability-revocation-and-telemetry.md). Without these, the only authority that can revoke is bootstrap, which is enough to demonstrate the model but not enough for general policy-service-driven revocation.
+- **Grantor and policy-service revocation paths.** The `revoke` right is the authority today: a process granted it on an endpoint can revoke a third party's capability there ([ADR-007](007-capability-revocation-and-telemetry.md) § Who can revoke, path 2). The grantor path (a process can revoke a capability it granted) and the policy service's mediation (path 3) are designed and not built; until they are, revocation is only as general as the manifest's `Rights::revoke` grants. **Revisit when:** the policy service (ADR-006) issues its first revoke.
 - **Delegation graph for forensic revocation.** When capability X is delegated A → B → C and B is later compromised, the kernel currently has no record that C's authority traces through B. Tracking the delegation edge — who-granted-what-to-whom — is the substrate for "revoke everything derived from this compromised process." Deferred; not in any ADR yet.
 - **Cryptographic capabilities.** Replace kernel-managed capability tables with cryptographically signed tokens (HMAC or Ed25519). Enables distributed capability verification across networked CambiOS nodes without a central authority. Only relevant once mesh networking lands.
 
@@ -258,6 +258,8 @@ The remaining open items not yet captured in their own ADRs:
 **Unsigned object storage removed (2026-04-13).** fs-service no longer falls back to unsigned `ObjPut` when the key-store is unavailable. All object storage now requires a valid Ed25519 signature via `ObjPutSigned`. If the key-store is degraded, storage operations are denied rather than permitted without cryptographic integrity.
 
 **Formal backing for capability soundness (2026-04-21).** Twelve `#[kani::proof]` harnesses landed in `verification/capability-proofs/` mechanically proving the capability model's intent — least-privilege default, grant/revoke composition, monotone delegation, capacity invariant, generation safety, bootstrap-gated revocation. The substance has been promoted into the Architecture section: see [Verified Properties](#verified-properties). This entry is preserved as the landing record; the canonical reference for what is proved lives in the Architecture subsection so future readers find it before the prose drifts.
+
+**Revocation authority is the `revoke` right (2026-09-15, e40096e; recorded 2026-11-29).** The bootstrap-Principal gate on `SYS_REVOKE_CAPABILITY` admitted nobody once no process was bootstrap-bound, and was replaced by the `revoke` right on the endpoint (ADR-007 § Divergence 11). The capability proofs were rebuilt on the new rule (b80529c, CLAIMS C-18); the "bootstrap-gated revocation" named in the entry above is that property's earlier form. Prior wording: the Verified properties row read "Bootstrap-gated revocation: `revoke` invoked without bootstrap authority returns `AccessDenied` with no state change"; the Future Work item read "Phase 3.1 implements revocation gated to the bootstrap Principal. The grantor path [...] and the explicit `revoke` right [...] are designed but deferred. [...] Without these, the only authority that can revoke is bootstrap, which is enough to demonstrate the model but not enough for general policy-service-driven revocation."
 
 ## References
 
