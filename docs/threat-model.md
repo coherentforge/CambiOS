@@ -191,6 +191,22 @@ Each entry carries a `Revisit when:` line naming an **observable trigger** (per 
 
 ---
 
+## T-9 — The FP/SIMD register file as a cross-task channel
+
+**Threat.** A program's vector and floating-point registers are not part of its saved context, so (a) the next task on the CPU reads the previous task's values (key-store-service's blake3 hash state passes through them, and any byte that process copies with `memcpy`, key material included, passes through the same registers on aarch64; a program's own secrets do too); (b) a task preempted between a vector load and its store, or returning from a syscall whose kernel path wrote vector registers, resumes with another task's or the kernel's values in them: silent corruption of every `memset` / `memcpy` and every computation that uses the unit; (c) a kernel that uses the unit returns to EL0 with kernel-staged bytes in the registers, other processes' IPC payloads among them. On aarch64 the kernel is itself a NEON user (688 instructions in 38 functions of the release kernel, 2026-11-26), so any trap through one of those functions is a write and a disclosure.
+
+**Why it matters for CambiOS.** Every aarch64 Rust program reaches NEON through `compiler_builtins` and LLVM's inlined copies, so the channel is not opt-in; no static setting distinguishes kernel from user FP use (`CPACR_EL1.FPEN` traps EL0 alone or both levels, never EL1 alone), so nothing short of a toggle on every entry and exit says which side is writing.
+
+**Current mitigation.** The syscall half of (b) is closed in user space: libsys's aarch64 `svc` blocks declare the vector registers clobbered (`clobber_abi("C")`, 2026-11-28), so the compiler keeps no vector value live across a syscall; [ADR-041](adr/041-user-fp-simd-register-state.md) § 5 keeps that as the syscall ABI. Nothing yet covers preemption, (a) or (c) on aarch64. x86_64 and riscv64 are closed by keeping their programs off the units: `CR0.EM` = 1 and `CR4.OSXSAVE` = 0 ([ADR-040](adr/040-trap-entry-discipline.md) § 6, both rows); `sstatus.FS` = Off and `sstatus.VS` = Off (never enabled by kernel code; every synthesized frame carries both as 0).
+
+**Gap.** The aarch64 design is [ADR-041](adr/041-user-fp-simd-register-state.md) (soft-float kernel, per-task area, save at the switch); not built. riscv64's boot value of `FS` and `VS` is inherited from firmware, not written by the kernel (SBI leaves `sstatus` undefined but for `SIE`); ADR-041 step 2 clears both per hart, and step 3 adds the stage that expects the reap. riscv64's exclusion is the harshest: `riscv64gc` is a hard-float ABI, so the first `f64` a program computes reaps it.
+
+**Severity.** High (leaks another process's data). **Status.** Open on aarch64; closed by exclusion on x86_64 and riscv64.
+
+**Revisit when:** ADR-041 steps 1-3 land (the aarch64 mitigation; this entry's mitigation and status are rewritten in that commit); ADR-041 step 4 (the x86_64 area); a riscv64 program needs floating point (ADR-041 § 4, Open Problems).
+
+---
+
 ## F2 — Dead bootstrap-claim syscall
 
 **Finding.** `BOOTSTRAP_SECRET_KEY` at [lib.rs:421](../src/lib.rs#L421) is declared as 64 zero bytes. `BootstrapSecretKey::store()` is defined but **never called anywhere in the source tree** (grep 2026-04-23). `SYS_CLAIM_BOOTSTRAP_KEY` at [dispatcher.rs:1386-1388](../src/syscalls/dispatcher.rs#L1386-L1388) therefore always takes the `None` branch of `claim()` and returns `PermissionDenied`. The syscall number, the enum variant, the handler, the userspace wrapper, and the kernel-side secret slot are all vestigial Frame-A surface.
