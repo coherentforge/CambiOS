@@ -219,18 +219,33 @@ pub unsafe fn init_bsp(hart_id: u64) {
     // for "trap came from kernel"). Before entering U-mode for
     // the first time, the sret-return path sets sscratch =
     // kernel_tp so the next U→S trap picks up the swap.
-    // SAFETY: writing the tp / sscratch CSRs from S-mode is always permitted.
+    // The same write turns the FP and vector units off for this hart
+    // (`sstatus.FS` = `VS` = Off, ADR-041 § 4): the kernel holds no FP
+    // state and saves none for a U-mode program, so an FP instruction in
+    // either mode must trap. The boot value is firmware's, not a
+    // guarantee; this makes it ours.
+    // SAFETY: writing the tp / sscratch / sstatus CSRs from S-mode is
+    // always permitted; clearing FS and VS only adds a trap.
     unsafe {
         core::arch::asm!(
             "mv tp, {ptr}",
             "csrw sscratch, zero",
+            "csrc sstatus, {fs_vs}",
             ptr = in(reg) percpu as u64,
+            fs_vs = in(reg) SSTATUS_FS_VS_MASK,
             options(nostack, nomem, preserves_flags),
         );
     }
 
     CPU_COUNT.store(1, core::sync::atomic::Ordering::Release);
 }
+
+/// HARDWARE: `sstatus.FS` (bits 14:13) and `sstatus.VS` (bits 10:9), the
+/// floating-point and vector extension state fields (RISC-V Privileged
+/// Architecture, § 3.1.6.6 / § 4.1.1). Both cleared to Off at hart init
+/// (ADR-041 § 4), so an FP or V instruction in S- or U-mode is an
+/// illegal-instruction trap.
+const SSTATUS_FS_VS_MASK: u64 = (0b11 << 13) | (0b11 << 9);
 
 /// Initialize per-hart data for an Application Processor and set `tp`.
 ///
@@ -262,13 +277,18 @@ pub unsafe fn init_ap(cpu_index: usize, hart_id: u64) {
     // trap vector reads a non-zero sscratch as "came from U-mode" (ADR-040
     // § 9), and SBI HSM's hart_start leaves every register but satp,
     // sstatus.SIE, a0 and a1 undefined, so the AP must not inherit
-    // whatever the firmware left.
-    // SAFETY: writing the tp / sscratch CSRs from S-mode is always permitted.
+    // whatever the firmware left. `sstatus.FS` and `VS` are in that
+    // undefined set too: clear them to Off here, as init_bsp does
+    // (ADR-041 § 4).
+    // SAFETY: writing the tp / sscratch / sstatus CSRs from S-mode is
+    // always permitted; clearing FS and VS only adds a trap.
     unsafe {
         core::arch::asm!(
             "mv tp, {ptr}",
             "csrw sscratch, zero",
+            "csrc sstatus, {fs_vs}",
             ptr = in(reg) percpu as u64,
+            fs_vs = in(reg) SSTATUS_FS_VS_MASK,
             options(nostack, nomem, preserves_flags),
         );
     }
