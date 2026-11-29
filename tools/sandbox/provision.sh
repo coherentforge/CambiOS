@@ -43,6 +43,13 @@ phase_packages() {
   sudo dpkg --configure -a || true
   sudo apt-get update -q
   sudo apt-get -f install -y -q
+  # The stock image's packages are as old as its digest, and the install
+  # below upgrades only what it names. Apply Ubuntu's security pocket to
+  # everything else: unattended-upgrade with the image's own
+  # 50unattended-upgrades origins (the release and -security pockets; the
+  # ESM origins it lists are not enabled here). A kernel update takes effect
+  # at the first session's boot; image.sh records the versions this leaves.
+  sudo unattended-upgrade -v
   # Mirrors .github/workflows/boot-smoke.yml plus the aarch64/riscv64 QEMU
   # system emulators and mtools (FAT images) the Makefile uses on those arches.
   sudo apt-get install -y -q --no-install-recommends \

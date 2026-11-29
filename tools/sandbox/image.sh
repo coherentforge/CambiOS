@@ -13,9 +13,12 @@
 #
 # The stamp is a hash over every input that changes what the image must
 # contain offline: rust-toolchain.toml, every Cargo.lock, provision.sh, the
-# Limine pin, and the stock image digest. Things resolved at build time
-# (Claude Code's "stable" version, apt security updates) are recorded in the
-# stamp file but not hashed; a weekly rebuild refreshes those.
+# Limine pin, and the stock image digest. Things resolved at build time are
+# recorded in the stamp file but not hashed: Claude Code's "stable" version,
+# rustc, the QEMU and kernel packages the build ended with, and the updates
+# still pending after provision.sh applies Ubuntu's security pocket. A
+# rebuild refreshes them (`make sandbox-image`, or the weekly job
+# `make sandbox-image-schedule` installs).
 #
 # Environment (the Makefile passes these; defaults match it):
 #   SANDBOX_HOME, SANDBOX_GOLDEN, REPO    as in session.sh
@@ -116,9 +119,16 @@ cmd_build() {
   ssh_as admin "$ip" "chmod +x /tmp/provision.sh && STAMP=$s /tmp/provision.sh all" 2>&1 | tee "$SANDBOX_HOME/image-provision.log" | grep -E '^=== \[' || true
   grep -q 'done: packages' "$SANDBOX_HOME/image-provision.log" || die "provisioning did not finish; see $SANDBOX_HOME/image-provision.log"
 
-  local claude_v rustc_v
+  local claude_v rustc_v qemu_v kernels_v apt_pending
   claude_v=$(ssh_as agent "$ip" 'bash -lc "claude --version"' 2>/dev/null | tail -1)
   rustc_v=$(ssh_as agent "$ip" 'bash -lc "rustc --version"' 2>/dev/null | tail -1)
+  # What the packages phase's security pass left: the emulators every result
+  # depends on, the kernels the next boot chooses from, and apt's own count
+  # of updates still pending (all;security). Records, not gates: one that
+  # cannot be read says "unknown" instead of failing the build.
+  qemu_v=$(ssh_as admin "$ip" 'dpkg-query -W -f="\${Package}=\${Version} " qemu-system-x86 qemu-system-arm qemu-system-misc' 2>/dev/null || echo unknown)
+  kernels_v=$(ssh_as admin "$ip" 'cd /boot && ls vmlinuz-*' 2>/dev/null | tr '\n' ' ' || echo unknown)
+  apt_pending=$(ssh_as admin "$ip" '/usr/lib/update-notifier/apt-check 2>&1' 2>/dev/null | tail -1 || echo unknown)
 
   log "poweroff from inside"
   ssh_as admin "$ip" 'sync; (sleep 1; sudo systemctl poweroff) >/dev/null 2>&1 &' || true
@@ -141,6 +151,9 @@ cmd_build() {
     echo "head=$(git -C "$REPO" rev-parse --short HEAD)"
     echo "claude=$claude_v"
     echo "rustc=$rustc_v"
+    echo "qemu=$qemu_v"
+    echo "kernels=$kernels_v"
+    echo "apt-pending=$apt_pending (all;security, after the security pass)"
     echo "inputs:"; inputs | sed 's/^/  /'
   } > "$STAMP_FILE"
   log "golden image ready: $GOLDEN (stamp $s); previous kept as $PREV"
