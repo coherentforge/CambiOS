@@ -205,5 +205,121 @@ class LinkedWorktree(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class PublishedChange(unittest.TestCase):
+    """A Claude-authored commit rebased onto a moved main and pushed
+    again. Its change is already on the remote, but the edit log never
+    saw the file by its repository path: the PR #10 rebase (2026-11-29)
+    was refused this way for four files whose changes were byte-identical
+    before and after it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.repo = self.base / "repo"
+        # Isolated from the developer's git config: no signing, no hooks.
+        self.env = dict(
+            os.environ,
+            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+            GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.invalid",
+            GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.invalid",
+        )
+        for var in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_PREFLIGHT_SESSION", "CLAUDE_PROJECT_DIR"):
+            self.env.pop(var, None)
+        self.add_remote("origin")
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.repo)],
+                       env=self.env, check=True)
+        self.git("remote", "add", "origin", str(self.base / "origin.git"))
+        (self.repo / "a.txt").write_text("".join(f"line {i}\n" for i in range(1, 31)))
+        (self.repo / "b.bin").write_bytes(bytes(range(256)))
+        self.git("add", "a.txt", "b.bin")
+        self.git("commit", "-q", "-m", "base")
+        self.git("push", "-q", "origin", "main")
+        # The edit log exists, so the gate enforces, but never saw a.txt or b.bin.
+        log = self.repo / ".git" / "claude-edit-log"
+        log.mkdir()
+        (log / "s1.jsonl").write_text('{"file": "other.txt"}\n')
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env, text=True)
+
+    def add_remote(self, name):
+        subprocess.run(["git", "init", "-q", "--bare", str(self.base / f"{name}.git")],
+                       env=self.env, check=True)
+
+    def rev(self, ref="HEAD"):
+        return self.git("rev-parse", ref).strip()
+
+    def replace_line(self, n, text):
+        lines = (self.repo / "a.txt").read_text().splitlines(keepends=True)
+        lines[n - 1] = text + "\n"
+        (self.repo / "a.txt").write_text("".join(lines))
+
+    def claude_commit(self, *extra):
+        self.git("commit", "-q", "-a", *extra, "-m",
+                 "topic\n\nCo-Authored-By: Claude Test <noreply@example.invalid>")
+
+    def publish_then_rebase(self, edit):
+        """The Claude commit on `topic`, published on origin; then main
+        moves (a.txt, far from the hunk) and `topic` is rebased onto it."""
+        self.git("switch", "-q", "-c", "topic")
+        edit()
+        self.claude_commit()
+        self.published = self.rev()
+        self.git("push", "-q", "origin", "topic")
+        self.git("switch", "-q", "main")
+        self.replace_line(1, "line 1, upstream")
+        self.git("commit", "-q", "-a", "-m", "upstream")
+        self.git("push", "-q", "origin", "main")
+        self.git("switch", "-q", "topic")
+        self.git("rebase", "-q", "main")
+        self.assertNotEqual(self.rev(), self.published)
+
+    def edit_line_25(self):
+        self.replace_line(25, "line 25, edited")
+
+    def push(self, remote="origin", remote_oid=None):
+        """The pre-push hook for `topic`, as git runs it."""
+        line = f"refs/heads/topic {self.rev()} refs/heads/topic {remote_oid or self.published}\n"
+        return subprocess.run(
+            [sys.executable, str(GATE), remote, str(self.base / f"{remote}.git")],
+            cwd=self.repo, env=self.env, input=line, text=True, capture_output=True)
+
+    def test_rebased_change_already_on_the_remote_passes(self):
+        self.publish_then_rebase(self.edit_line_25)
+        result = self.push()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("already on origin/topic", result.stderr)
+
+    def test_an_extra_hunk_is_refused(self):
+        self.publish_then_rebase(self.edit_line_25)
+        self.replace_line(10, "line 10, swept in")
+        self.claude_commit("--amend")
+        result = self.push()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("a.txt", result.stderr)
+
+    def test_a_whitespace_only_difference_is_refused(self):
+        self.publish_then_rebase(self.edit_line_25)
+        self.replace_line(25, "line 25, edited ")
+        self.claude_commit("--amend")
+        self.assertEqual(self.push().returncode, 1)
+
+    def test_a_change_only_on_another_remote_is_refused(self):
+        self.publish_then_rebase(self.edit_line_25)
+        self.add_remote("sandbox")
+        self.git("remote", "add", "sandbox", str(self.base / "sandbox.git"))
+        self.git("push", "-q", "sandbox", f"{self.published}:refs/heads/topic")
+        self.git("push", "-q", "origin", "--delete", "topic")
+        result = self.push(remote_oid=ZERO_OID)
+        self.assertEqual(result.returncode, 1, result.stderr)
+
+    def test_a_binary_change_is_refused(self):
+        self.publish_then_rebase(lambda: (self.repo / "b.bin").write_bytes(bytes(range(255, -1, -1))))
+        result = self.push()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("b.bin", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

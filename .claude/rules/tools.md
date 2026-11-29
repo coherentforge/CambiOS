@@ -50,7 +50,13 @@ What the hooks require of a commit is stated in the root [CLAUDE.md](../../CLAUD
 #    paths relative to the checkout that holds each file, so a push
 #    from a linked worktree is checked too (2026-11-29). A worktree
 #    runs the hook scripts its own branch checks out.
-#    Checks only commits no remote-tracking ref already has.
+#    Checks only commits no remote-tracking ref already has. A file
+#    missing from the log also passes when a commit the destination
+#    remote already has changed it identically (per-file patch-id,
+#    whitespace kept): a rebase or cherry-pick of published work
+#    (2026-11-29). A change only on another remote, or binary, does not.
+#    Don't re-touch a file just to create a log entry; that is a human's
+#    call.
 #    One derived-file case is accepted (2026-11-22): a Cargo.lock that
 #    cargo regenerated, when its sibling Cargo.toml changed in the same
 #    commit and is in the edit log, and only path-package lines changed.

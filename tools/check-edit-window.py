@@ -28,10 +28,11 @@ range, this script:
         `.git/` in the main clone). A linked worktree's own `.git` is
         a file, so a log path built from the checkout root found no
         log there and the gate passed every push from a worktree.
-     c. Rejects if any committed file is not in the union — that
-        file was never observed being edited by Claude in any
-        session, so the commit is almost certainly sweeping a
-        parallel session's hunks.
+     c. Rejects if any committed file is not in the union and is
+        not accepted below (a derived lockfile, a published change).
+        That file was never observed being edited by Claude in any
+        session, so the commit is most likely sweeping a parallel
+        session's hunks.
 
 # Derived lockfiles
 
@@ -53,6 +54,33 @@ missing from the log is accepted as derived only when all of:
 Each acceptance prints a NOTICE naming the lockfile and its
 manifest. The rule is `derived_lockfile`, a pure function; host
 tests are `tools/test_check_edit_window.py` (`make test-tools`).
+
+# Published changes
+
+A rebase or a cherry-pick writes new commits whose changes are
+already published; the edit log may never have seen those files
+by their repository path (a scratch copy, a patch, an edit logged
+before the log recorded worktree files by repository path). A
+file missing from the log is accepted when a commit the
+destination remote already has, outside the history being pushed,
+changed it the same way: the `git patch-id --verbatim` of that
+commit's diff of the file equals this commit's (2026-11-29, the
+PR #10 rebase). The comparison is per file, so a neighbouring
+change upstream in another file does not matter; the patch-id
+ignores line numbers, so an upstream change elsewhere in the same
+file does not either. Any extra or altered hunk, whitespace
+included, and any conflict resolution give a different id. A
+binary change has no text diff and is never accepted this way.
+
+Only the remote being pushed to counts (the hook's first
+argument), never another remote: a change that exists only on the
+sandbox exchange is the sandboxed agent's work, and bringing it to
+origin stays a decision the gate refuses to make. Each acceptance
+prints a NOTICE naming the published commit and its ref. This
+extends the rule in `commits_in_range` (a commit a remote already
+has is not checked again) to a rewritten copy of such a commit; it
+does not help a file's first publication, which still needs the
+log.
 
 The "union of all sessions" check is intentionally loose: it
 accepts a commit whose files were touched by *some* Claude
@@ -169,6 +197,55 @@ def lockfile_diff(commit: str, path: str) -> tuple[list[str], bool]:
 ZERO_OID = "0" * 40
 
 
+def file_change_id(commit: str, path: str) -> str | None:
+    """The patch-id of `commit`'s change to `path`, whitespace kept, so
+    a whitespace-only difference is a different change. None when
+    there is no text diff to compare: a binary change, a merge, or
+    `path` untouched."""
+    numstat = subprocess.check_output(
+        ["git", "diff-tree", "--no-commit-id", "--root", "-r", "--numstat",
+         commit, "--", path],
+        text=True,
+    )
+    if not numstat.strip() or numstat.startswith("-\t-\t"):
+        return None
+    diff = subprocess.check_output(
+        ["git", "diff-tree", "--no-commit-id", "--root", "-p", commit, "--", path]
+    )
+    out = subprocess.run(
+        ["git", "patch-id", "--verbatim"], input=diff, capture_output=True, check=True
+    ).stdout.decode()
+    return out.split()[0] if out.strip() else None
+
+
+def published_change(commit: str, local_oid: str, path: str, remote: str) -> str | None:
+    """A commit `remote` already has, outside the history being pushed,
+    whose change to `path` is `commit`'s: `commit` is that change
+    rebased or cherry-picked. See "Published changes" above."""
+    change = file_change_id(commit, path)
+    if change is None:
+        return None
+    candidates = subprocess.check_output(
+        ["git", "rev-list", "--no-merges", f"--remotes={remote}", "--not",
+         local_oid, "--", path],
+        text=True,
+    ).split()
+    for candidate in candidates:
+        if file_change_id(candidate, path) == change:
+            return candidate
+    return None
+
+
+def ref_holding(commit: str, remote: str) -> str:
+    """The first of `remote`'s tracking refs that contains `commit`."""
+    refs = subprocess.check_output(
+        ["git", "for-each-ref", "--contains", commit, "--count=1",
+         "--format=%(refname:short)", f"refs/remotes/{remote}/"],
+        text=True,
+    ).strip()
+    return refs or f"{remote}"
+
+
 def edit_log_dir() -> Path:
     """`claude-edit-log/` in the git directory every worktree of this
     repository shares. tools/log-claude-edit.py writes to the same
@@ -244,6 +321,9 @@ def commits_in_range(local_oid: str, remote_oid: str) -> list[str]:
 def main() -> int:
     log_dir = edit_log_dir()
     edit_union = load_edit_log_union(log_dir)
+    # Git passes the pre-push hook the destination remote's name (or its
+    # URL when the push names no remote, which matches no tracking ref).
+    remote = sys.argv[1] if len(sys.argv) > 1 else None
 
     # Read the pre-push protocol stdin: lines of
     #   <local_ref> <local_oid> <remote_ref> <remote_oid>
@@ -251,6 +331,7 @@ def main() -> int:
 
     violations: list[tuple[str, str, list[str]]] = []
     derived: list[tuple[str, str]] = []
+    published: list[tuple[str, str, str]] = []
     saw_any_claude_commit = False
 
     for line in push_lines:
@@ -288,6 +369,14 @@ def main() -> int:
                         diff_lines, created = [], False
                     if derived_lockfile(f, changed, edit_union, diff_lines, created):
                         derived.append((commit, f))
+                        continue
+                if remote is not None:
+                    try:
+                        source = published_change(commit, local_oid, f, remote)
+                    except subprocess.CalledProcessError:
+                        source = None  # no answer: the file stays missing
+                    if source is not None:
+                        published.append((commit, f, source))
                         continue
                 missing.append(f)
             if missing:
@@ -330,6 +419,18 @@ def main() -> int:
             file=sys.stderr,
         )
 
+    for commit, f, source in published:
+        short, source_short = (
+            subprocess.check_output(["git", "log", "-1", "--format=%h", c], text=True).strip()
+            for c in (commit, source)
+        )
+        print(
+            f"NOTICE: {short}: accepted {f}: the same change as {source_short}, "
+            f"already on {ref_holding(source, remote)} (see check-edit-window.py "
+            "\"Published changes\").",
+            file=sys.stderr,
+        )
+
     if not violations:
         return 0
 
@@ -340,7 +441,11 @@ def main() -> int:
         file=sys.stderr,
     )
     print(
-        "  session ever touched via Edit / Write / NotebookEdit:",
+        "  session ever touched via Edit / Write / NotebookEdit, and",
+        file=sys.stderr,
+    )
+    print(
+        "  that no commit already on the remote changes the same way:",
         file=sys.stderr,
     )
     print("", file=sys.stderr)
@@ -371,7 +476,7 @@ def main() -> int:
         )
         print("", file=sys.stderr)
     print(
-        "  Almost-certain cause: a parallel Claude session's uncommitted",
+        "  Likely cause: a parallel Claude session's uncommitted",
         file=sys.stderr,
     )
     print(
@@ -394,6 +499,19 @@ def main() -> int:
     )
     print(
         "  edited. Coordinate with the parallel session if needed.",
+        file=sys.stderr,
+    )
+    print("", file=sys.stderr)
+    print(
+        "  The other cause: the file reached the commit by a path the log",
+        file=sys.stderr,
+    )
+    print(
+        "  never sees (a script, a copy, a patch). That is a human's call,",
+        file=sys.stderr,
+    )
+    print(
+        "  not a reason to re-touch the file to create a log entry.",
         file=sys.stderr,
     )
     print("", file=sys.stderr)
