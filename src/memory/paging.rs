@@ -520,9 +520,22 @@ pub mod flags {
         PageTableFlags::PRESENT | PageTableFlags::WRITABLE
     }
 
-    /// User code: present, user-accessible
-    pub fn user_ro() -> PageTableFlags {
+    /// User code: present, user-accessible, readable and executable, not
+    /// writable. The only user constructor without NO_EXECUTE; its one
+    /// caller is the loader, for an ELF segment that carries PF_X.
+    pub fn user_rx() -> PageTableFlags {
         PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE
+    }
+
+    /// User read-only data: present, user-accessible, never executable.
+    /// ELF segments without PF_W and PF_X, the read-only side of a
+    /// channel, the tombstone page, the audit ring and the manifest blob.
+    /// aarch64 sets UXN and riscv64 leaves X clear for the same
+    /// constructor.
+    pub fn user_ro() -> PageTableFlags {
+        PageTableFlags::PRESENT
+            | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::NO_EXECUTE
     }
 
     /// User data: present, writable, user-accessible, never executable
@@ -591,6 +604,32 @@ mod tests {
     fn user_ro_permits_read_only() {
         assert!(entry_permits_user(flags::user_ro(), Read));
         assert!(!entry_permits_user(flags::user_ro(), Write));
+    }
+
+    #[test]
+    fn user_rx_permits_read_only() {
+        assert!(entry_permits_user(flags::user_rx(), Read));
+        assert!(!entry_permits_user(flags::user_rx(), Write));
+    }
+
+    /// Ring 3 can execute from a 4 KiB entry: present, user-accessible and
+    /// NO_EXECUTE clear.
+    fn user_can_execute(f: PageTableFlags) -> bool {
+        f.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+            && !f.contains(PageTableFlags::NO_EXECUTE)
+    }
+
+    #[test]
+    fn only_user_rx_is_user_executable() {
+        assert!(user_can_execute(flags::user_rx()));
+        for f in [
+            flags::user_ro(),
+            flags::user_rw(),
+            flags::user_mmio(),
+            flags::user_framebuffer(),
+        ] {
+            assert!(!user_can_execute(f));
+        }
     }
 
     #[test]

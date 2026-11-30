@@ -329,10 +329,19 @@ pub mod flags {
         PageFlags(DESC_UXN | DESC_PXN | DEVICE_MEMORY_FLAG)
     }
 
-    /// User read-only, executable from EL0.
-    /// PXN set: kernel can't execute user pages.
-    pub fn user_ro() -> PageFlags {
+    /// User code: EL0 read-only, executable from EL0 (UXN clear). PXN
+    /// set: the kernel can't execute user pages. The only user
+    /// constructor without UXN; its one caller is the loader, for an ELF
+    /// segment that carries PF_X.
+    pub fn user_rx() -> PageFlags {
         PageFlags(DESC_AP_EL0 | DESC_AP_RO | DESC_PXN)
+    }
+
+    /// User read-only data: EL0 read-only, UXN + PXN (no execute). ELF
+    /// segments without PF_W and PF_X, the read-only side of a channel,
+    /// the tombstone page, the audit ring and the manifest blob.
+    pub fn user_ro() -> PageFlags {
+        PageFlags(DESC_AP_EL0 | DESC_AP_RO | DESC_UXN | DESC_PXN)
     }
 
     /// User read-write, no execute (W^X) + PXN (no kernel execute of
@@ -381,6 +390,47 @@ mod tests {
         let pte = make_leaf_pte(FRAME, flags::user_ro());
         assert!(pte_leaf_permits_user(pte, Read));
         assert!(!pte_leaf_permits_user(pte, Write));
+    }
+
+    #[test]
+    fn leaf_user_rx_permits_read_only() {
+        let pte = make_leaf_pte(FRAME, flags::user_rx());
+        assert!(pte_leaf_permits_user(pte, Read));
+        assert!(!pte_leaf_permits_user(pte, Write));
+    }
+
+    /// EL0 can execute from an L3 descriptor: a valid page, AP[1] set
+    /// (EL0 access) and UXN clear.
+    fn user_can_execute(pte: u64) -> bool {
+        let page = DESC_VALID | DESC_TABLE | DESC_AP_EL0;
+        pte & page == page && pte & DESC_UXN == 0
+    }
+
+    #[test]
+    fn only_user_rx_is_user_executable() {
+        assert!(user_can_execute(make_leaf_pte(FRAME, flags::user_rx())));
+        for f in [
+            flags::user_ro(),
+            flags::user_rw(),
+            flags::user_mmio(),
+            flags::user_framebuffer(),
+        ] {
+            assert!(!user_can_execute(make_leaf_pte(FRAME, f)));
+        }
+    }
+
+    #[test]
+    fn no_user_leaf_is_kernel_executable() {
+        // PXN on every user constructor: EL1 never executes a user page.
+        for f in [
+            flags::user_rx(),
+            flags::user_ro(),
+            flags::user_rw(),
+            flags::user_mmio(),
+            flags::user_framebuffer(),
+        ] {
+            assert!(make_leaf_pte(FRAME, f) & DESC_PXN != 0);
+        }
     }
 
     #[test]

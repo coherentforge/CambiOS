@@ -511,7 +511,7 @@ pub fn load_elf_process(
     let segments = &segments[..seg_count];
 
     // --- Step 3: Verify before execute ---
-    match verifier.verify(binary, &metadata, segments) {
+    match enforce_wx(verifier.verify(binary, &metadata, segments), segments) {
         VerifyResult::Allow => {
             // Emit BinaryLoaded audit event.
             let hash_prefix = {
@@ -565,10 +565,10 @@ pub fn load_elf_process(
         let total_bytes = offset_in_first_page + seg.memsz;
         let num_pages = total_bytes.div_ceil(PAGE_SIZE) as usize;
 
-        let flags = if seg.writable {
-            paging::flags::user_rw()
-        } else {
-            paging::flags::user_ro()
+        let flags = match segment_perm(seg.writable, seg.executable)? {
+            SegmentPerm::Code => paging::flags::user_rx(),
+            SegmentPerm::ReadOnlyData => paging::flags::user_ro(),
+            SegmentPerm::WritableData => paging::flags::user_rw(),
         };
 
         for page_idx in 0..num_pages {
@@ -895,6 +895,58 @@ pub fn build_boot_elf(code: &[u8], entry_vaddr: u64) -> alloc::vec::Vec<u8> {
 }
 
 // ============================================================================
+// Segment permissions
+// ============================================================================
+
+/// What the pages of one LOAD segment may do in user mode. Code is the
+/// only executable mapping; read-only data (`.rodata`) and writable data
+/// never are. There is no writable-and-executable variant: past
+/// [`segment_perm`] W^X is unrepresentable, so the mapping step's match
+/// has no arm that could map one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentPerm {
+    /// PF_X without PF_W: `paging::flags::user_rx()`.
+    Code,
+    /// Neither PF_W nor PF_X: `paging::flags::user_ro()`.
+    ReadOnlyData,
+    /// PF_W without PF_X: `paging::flags::user_rw()`.
+    WritableData,
+}
+
+/// Choose a segment's page permissions from its ELF flags (PF_W, PF_X).
+/// Pure. A writable and executable segment is a typed error, never a
+/// fallback to another permission.
+fn segment_perm(writable: bool, executable: bool) -> Result<SegmentPerm, LoaderError> {
+    match (writable, executable) {
+        (false, true) => Ok(SegmentPerm::Code),
+        (false, false) => Ok(SegmentPerm::ReadOnlyData),
+        (true, false) => Ok(SegmentPerm::WritableData),
+        (true, true) => Err(LoaderError::Denied(DenyReason::WritableAndExecutable)),
+    }
+}
+
+/// Narrow a verifier's verdict by the loader's own W^X check. Pure.
+/// `DefaultVerifier` and `SignedBinaryVerifier` deny a writable and
+/// executable segment themselves, but [`BinaryVerifier`] is a trait, and
+/// the mapping step must not depend on every implementation carrying that
+/// check. An `Allow` for a binary with such a segment becomes
+/// `Deny(WritableAndExecutable)`, so it is refused and audited on the
+/// verifier's path, before the process exists. A `Deny` passes through
+/// with its own reason. Bounded by the segment count.
+fn enforce_wx(verdict: VerifyResult, segments: &[SegmentLoad]) -> VerifyResult {
+    match verdict {
+        VerifyResult::Deny(reason) => VerifyResult::Deny(reason),
+        VerifyResult::Allow => {
+            if segments.iter().any(|seg| segment_perm(seg.writable, seg.executable).is_err()) {
+                VerifyResult::Deny(DenyReason::WritableAndExecutable)
+            } else {
+                VerifyResult::Allow
+            }
+        }
+    }
+}
+
+// ============================================================================
 // Tests
 // ============================================================================
 
@@ -1055,6 +1107,78 @@ mod tests {
         assert_eq!(
             verifier.verify(&binary, &metadata, &segs[..count]),
             VerifyResult::Deny(DenyReason::WritableAndExecutable),
+        );
+    }
+
+    #[test]
+    fn test_segment_perm_truth_table() {
+        assert_eq!(segment_perm(false, true), Ok(SegmentPerm::Code));
+        assert_eq!(segment_perm(false, false), Ok(SegmentPerm::ReadOnlyData));
+        assert_eq!(segment_perm(true, false), Ok(SegmentPerm::WritableData));
+    }
+
+    #[test]
+    fn test_segment_perm_refuses_writable_executable() {
+        // The typed refusal, not a fallback to another permission.
+        assert_eq!(
+            segment_perm(true, true),
+            Err(LoaderError::Denied(DenyReason::WritableAndExecutable)),
+        );
+    }
+
+    #[test]
+    fn test_enforce_wx_denies_what_a_lax_verifier_allowed() {
+        // A verifier without a W^X check says Allow; the loader's own
+        // check turns that into the typed denial.
+        let binary = build_test_elf(0x400000, &[
+            (0x400000, 0x1000, 0x1000, phdr_flags::PF_R | phdr_flags::PF_W | phdr_flags::PF_X),
+        ]);
+        let (segs, count) = elf::collect_load_segments(&binary).unwrap();
+        assert_eq!(
+            enforce_wx(VerifyResult::Allow, &segs[..count]),
+            VerifyResult::Deny(DenyReason::WritableAndExecutable),
+        );
+    }
+
+    #[test]
+    fn test_enforce_wx_passes_other_verdicts_through() {
+        let binary = build_test_elf(0x400000, &[
+            (0x400000, 0x1000, 0x1000, phdr_flags::PF_R | phdr_flags::PF_X),
+            (0x401000, 0x1000, 0x1000, phdr_flags::PF_R),
+            (0x402000, 0x1000, 0x1000, phdr_flags::PF_R | phdr_flags::PF_W),
+        ]);
+        let (segs, count) = elf::collect_load_segments(&binary).unwrap();
+        assert_eq!(enforce_wx(VerifyResult::Allow, &segs[..count]), VerifyResult::Allow);
+        // A denial keeps its own reason.
+        assert_eq!(
+            enforce_wx(VerifyResult::Deny(DenyReason::PolicyViolation), &segs[..count]),
+            VerifyResult::Deny(DenyReason::PolicyViolation),
+        );
+    }
+
+    #[test]
+    fn test_segment_perm_follows_elf_flags() {
+        // .text (R+X), .rodata (R) and .data (R+W) as the user link
+        // scripts lay them out: only the first is code.
+        let binary = build_test_elf(0x400000, &[
+            (0x400000, 0x1000, 0x1000, phdr_flags::PF_R | phdr_flags::PF_X),
+            (0x401000, 0x1000, 0x1000, phdr_flags::PF_R),
+            (0x402000, 0x1000, 0x1000, phdr_flags::PF_R | phdr_flags::PF_W),
+        ]);
+        let (segs, count) = elf::collect_load_segments(&binary).unwrap();
+        assert_eq!(count, 3);
+        let perms = [
+            segment_perm(segs[0].writable, segs[0].executable),
+            segment_perm(segs[1].writable, segs[1].executable),
+            segment_perm(segs[2].writable, segs[2].executable),
+        ];
+        assert_eq!(
+            perms,
+            [
+                Ok(SegmentPerm::Code),
+                Ok(SegmentPerm::ReadOnlyData),
+                Ok(SegmentPerm::WritableData),
+            ],
         );
     }
 

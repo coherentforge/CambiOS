@@ -277,9 +277,18 @@ pub mod flags {
         PageFlags(PTE_R | PTE_W | PTE_G)
     }
 
-    /// User read-only, executable from U-mode: R + X + U.
-    pub fn user_ro() -> PageFlags {
+    /// User code: readable and executable from U-mode, not writable:
+    /// R + X + U. The only constructor that sets X; its one caller is the
+    /// loader, for an ELF segment that carries PF_X.
+    pub fn user_rx() -> PageFlags {
         PageFlags(PTE_R | PTE_X | PTE_U)
+    }
+
+    /// User read-only data, no execute: R + U. ELF segments without PF_W
+    /// and PF_X, the read-only side of a channel, the tombstone page, the
+    /// audit ring and the manifest blob.
+    pub fn user_ro() -> PageFlags {
+        PageFlags(PTE_R | PTE_U)
     }
 
     /// User read-write, no execute (W^X): R + W + U.
@@ -304,5 +313,51 @@ pub mod flags {
     /// (the JH7110 board).
     pub fn user_framebuffer() -> PageFlags {
         user_mmio()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::UserAccess::{Read, Write};
+
+    const FRAME: u64 = 0x8000_1000;
+
+    /// U-mode can execute from a leaf: V, U and X all set.
+    fn user_can_execute(pte: u64) -> bool {
+        let needed = PTE_V | PTE_U | PTE_X;
+        pte & needed == needed
+    }
+
+    #[test]
+    fn only_user_rx_is_user_executable() {
+        assert!(user_can_execute(make_leaf_pte(FRAME, flags::user_rx())));
+        for f in [
+            flags::user_ro(),
+            flags::user_rw(),
+            flags::user_mmio(),
+            flags::user_framebuffer(),
+        ] {
+            assert!(!user_can_execute(make_leaf_pte(FRAME, f)));
+        }
+    }
+
+    #[test]
+    fn leaf_user_rx_and_user_ro_permit_read_only() {
+        for f in [flags::user_rx(), flags::user_ro()] {
+            let pte = make_leaf_pte(FRAME, f);
+            assert!(pte_leaf_permits_user(pte, Read));
+            assert!(!pte_leaf_permits_user(pte, Write));
+        }
+    }
+
+    #[test]
+    fn kernel_leaves_are_not_executable_and_permit_no_user_access() {
+        for f in [flags::KERNEL_RO, flags::kernel_rw()] {
+            let pte = make_leaf_pte(FRAME, f);
+            assert!(pte & PTE_X == 0);
+            assert!(!pte_leaf_permits_user(pte, Read));
+            assert!(!pte_leaf_permits_user(pte, Write));
+        }
     }
 }
