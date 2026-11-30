@@ -34,6 +34,21 @@ pub struct ContextSwitchHint {
     pub task_slot: u32,
 }
 
+/// Proof that this CPU has entered its scheduler since its last switch
+/// decision, so it is no longer on the kernel stack of the task that
+/// decision left (ADR-001 § Task Migration).
+///
+/// Only [`Scheduler::note_entry`] makes one, and [`Scheduler::schedule`]
+/// consumes one, so every switch decision follows a clear of
+/// `Scheduler::leaving` and no two decisions share one: an entry point
+/// that forgot the clear, or decided twice, does not compile. What the
+/// type cannot see, and the three entry points (`on_timer_isr`,
+/// `on_resched_ipi`, `on_voluntary_yield`) are written to keep: one
+/// `note_entry` per entry, first under the lock.
+pub struct SchedulerEntry {
+    _private: (),
+}
+
 /// Why a scheduler entry point cannot resume the task `schedule()` just
 /// made current.
 ///
@@ -215,6 +230,10 @@ pub fn on_timer_isr(current_rsp: u64) -> (u64, Option<ContextSwitchHint>) {
     // dropped (`broken_switch_halt`).
     let decision = if let Some(mut sched_guard) = crate::local_scheduler().try_lock() {
         if let Some(sched) = sched_guard.as_mut() {
+            // First under the lock: this CPU is off the stack its last
+            // switch decision left (`Scheduler::note_entry`).
+            let entry = sched.note_entry();
+
             // Wake any tasks blocked on the timer IRQ (IoWait(0))
             sched.wake_irq_waiters(0);
 
@@ -228,7 +247,7 @@ pub fn on_timer_isr(current_rsp: u64) -> (u64, Option<ContextSwitchHint>) {
                 return (current_rsp, None);
             }
 
-            sched.isr_tick_and_schedule(current_rsp).map(|new_rsp| {
+            sched.isr_tick_and_schedule(entry, current_rsp).map(|new_rsp| {
                 crate::set_local_cpu_idle(sched.current_is_idle());
                 if new_rsp != current_rsp {
                     // Context switch occurred — collect platform hint
@@ -309,7 +328,8 @@ pub fn on_resched_ipi(current_rsp: u64) -> (u64, Option<ContextSwitchHint>) {
     }
     let decision = if let Some(mut sched_guard) = crate::local_scheduler().try_lock() {
         if let Some(sched) = sched_guard.as_mut() {
-            sched.isr_kick(current_rsp).map(|new_rsp| {
+            let entry = sched.note_entry();
+            sched.isr_kick(entry, current_rsp).map(|new_rsp| {
                 crate::set_local_cpu_idle(sched.current_is_idle());
                 if new_rsp != current_rsp {
                     (new_rsp, switch_hint_for_current(sched))
@@ -347,10 +367,23 @@ pub fn on_voluntary_yield(current_rsp: u64) -> (u64, Option<ContextSwitchHint>) 
     // rule out. Every caller drops its locks first (CLAUDE.md Blocking
     // pattern); this names the invariant where it is relied upon.
     debug_assert!(!crate::preemption_held(), "voluntary yield with a plain spinlock held");
+    // The trampoline masked interrupts before calling here, and that mask,
+    // not the scheduler guard, is what keeps them off from the switch
+    // decision to the stack switch: the guard restores the state it found
+    // when it drops, which must already be masked. A timer interrupt in
+    // that stretch would enter the scheduler on the stack this decision
+    // leaves and clear `leaving` while the CPU is still on it
+    // (`Scheduler::note_entry`; ADR-001 § Task Migration). Host stub
+    // returns false.
+    debug_assert!(
+        !crate::arch::interrupts_enabled(),
+        "voluntary yield entered with interrupts enabled",
+    );
     let decision = {
         let mut sched_guard = crate::local_scheduler().lock();
         if let Some(sched) = sched_guard.as_mut() {
-            sched.voluntary_yield(current_rsp).map(|new_rsp| {
+            let entry = sched.note_entry();
+            sched.voluntary_yield(entry, current_rsp).map(|new_rsp| {
                 crate::set_local_cpu_idle(sched.current_is_idle());
                 if new_rsp != current_rsp {
                     // Context switch occurred — collect platform hint (and
@@ -411,6 +444,9 @@ pub enum SchedulerState {
 /// - Ready tasks are enqueued in their priority band's VecDeque
 /// - Timer ticks decrement `time_remaining` on the running task
 /// - `runnable_count` tracks non-idle Ready + Running tasks
+/// - Every task whose kernel stack this CPU may be executing on is the
+///   idle task, `current_task`, `leaving`, or Terminated, and
+///   `remove_task` refuses all four (ADR-001 § Task Migration)
 ///
 /// The task array is heap-allocated (Vec) so MAX_TASKS can scale without
 /// risking stack overflow. Ready queues provide O(1) scheduling by popping
@@ -427,6 +463,14 @@ pub struct Scheduler {
     runnable_count: usize,
     /// Currently running task ID
     current_task: Option<TaskId>,
+    /// The task this CPU switched away from at its last switch decision,
+    /// whose kernel stack it may still be on: the decision is made under
+    /// this scheduler's lock, but the CPU leaves the old stack only after
+    /// the lock drops, at the `eret` / `iretq` / `sret` onto the next
+    /// frame. Set by `schedule()`, cleared by `note_entry()` at the CPU's
+    /// next scheduler entry, which runs on the stack of the task it
+    /// resumed. Migration refuses it meanwhile (ADR-001 § Task Migration).
+    leaving: Option<TaskId>,
     /// Number of scheduler ticks
     total_ticks: u64,
     /// Scheduler state
@@ -455,6 +499,7 @@ impl Scheduler {
             task_count: 0,
             runnable_count: 0,
             current_task: None,
+            leaving: None,
             total_ticks: 0,
             state: SchedulerState::Uninitialized,
         }
@@ -616,7 +661,18 @@ impl Scheduler {
     /// Perform a context switch - select next ready task by priority
     ///
     /// Transitions scheduler to Running state on first invocation.
-    pub fn schedule(&mut self) -> Result<TaskId, ScheduleError> {
+    ///
+    /// Takes the [`SchedulerEntry`] its entry point got from `note_entry`,
+    /// so `leaving` is clear here, and records in it the task this
+    /// decision leaves when it makes a different one current. A re-pick of
+    /// the same task leaves it clear: that task stays protected as
+    /// `current_task`. A task `purge_task` already removed from
+    /// `current_task` (a death path's terminal switch) is not recorded:
+    /// the Terminated refusal in [`Scheduler::migration_refusal`] is what
+    /// protects its stack.
+    fn schedule(&mut self, _entry: SchedulerEntry) -> Result<TaskId, ScheduleError> {
+        let previous = self.current_task;
+
         // Save current task state — push to ready queue if it was Running
         if let Some(task_id) = self.current_task {
             // Extract priority before mutating, to avoid overlapping borrows
@@ -653,6 +709,9 @@ impl Scheduler {
         }
 
         self.current_task = Some(next_task);
+        if previous != Some(next_task) {
+            self.leaving = previous;
+        }
 
         // Transition to Running state on first schedule
         if self.state == SchedulerState::Initialized {
@@ -702,6 +761,27 @@ impl Scheduler {
     /// Get a reference to the current running task
     pub fn current_task_ref(&self) -> Option<&Task> {
         self.current_task.and_then(|id| self.get_task(id))
+    }
+
+    /// Record that this CPU has entered its scheduler, and return the
+    /// [`SchedulerEntry`] a switch decision needs.
+    ///
+    /// Called first under the lock by each entry point (`on_timer_isr`,
+    /// `on_resched_ipi`, `on_voluntary_yield`), the timer's tick-only path
+    /// included. A path that returns without taking the lock (a contended
+    /// `try_lock`, the kick declining while a plain spinlock or the boot
+    /// context holds the CPU) leaves `leaving` set, which only delays a
+    /// migration. Clearing `leaving` here is sound because the CPU is now
+    /// running on the stack of the task it resumed: a switch decision is
+    /// made with interrupts masked, they stay masked until the
+    /// `eret` / `iretq` / `sret` onto the next frame (by the trap's own
+    /// masking on the interrupt paths, by the trampoline's explicit mask
+    /// on the yield path, which `on_voluntary_yield` asserts), and no
+    /// trap that ignores the mask calls the scheduler. So no entry on this
+    /// CPU can run between a decision and its stack switch.
+    pub fn note_entry(&mut self) -> SchedulerEntry {
+        self.leaving = None;
+        SchedulerEntry { _private: () }
     }
 
     /// The accounting half of a timer tick: count it, record the Running
@@ -764,7 +844,11 @@ impl Scheduler {
     /// Must only be called from ISR context with interrupts disabled (inside
     /// the timer ISR stub), since it mutates task state without additional
     /// locking beyond the Spinlock already held by the caller.
-    pub fn isr_tick_and_schedule(&mut self, current_rsp: u64) -> Result<u64, BrokenSwitch> {
+    pub fn isr_tick_and_schedule(
+        &mut self,
+        entry: SchedulerEntry,
+        current_rsp: u64,
+    ) -> Result<u64, BrokenSwitch> {
         self.isr_tick_only(current_rsp);
 
         // ADR-027 Phase 1 quiesce hook: if the current task has a pending
@@ -780,7 +864,7 @@ impl Scheduler {
         }
 
         // Time slice expired — select next task
-        let scheduled = self.schedule();
+        let scheduled = self.schedule(entry);
         self.frame_of_scheduled(scheduled)
     }
 
@@ -796,7 +880,11 @@ impl Scheduler {
     /// preempt work; preemption stays the timer's job. Mirrors the
     /// expiry branch of `isr_tick_and_schedule` without the tick, `Err`
     /// included.
-    pub fn isr_kick(&mut self, current_rsp: u64) -> Result<u64, BrokenSwitch> {
+    pub fn isr_kick(
+        &mut self,
+        entry: SchedulerEntry,
+        current_rsp: u64,
+    ) -> Result<u64, BrokenSwitch> {
         let current_keeps_cpu = match self.current_task {
             Some(t) if t.slot() != 0 => self
                 .get_task(t)
@@ -814,7 +902,7 @@ impl Scheduler {
                 }
             }
         }
-        let scheduled = self.schedule();
+        let scheduled = self.schedule(entry);
         self.frame_of_scheduled(scheduled)
     }
 
@@ -828,7 +916,11 @@ impl Scheduler {
     ///
     /// Unconditionally calls `schedule()` to select the next task. `Err`
     /// when the task it made current cannot be resumed ([`BrokenSwitch`]).
-    pub fn voluntary_yield(&mut self, current_rsp: u64) -> Result<u64, BrokenSwitch> {
+    pub fn voluntary_yield(
+        &mut self,
+        entry: SchedulerEntry,
+        current_rsp: u64,
+    ) -> Result<u64, BrokenSwitch> {
         // Always save RSP — the caller built a SavedContext that must be
         // preserved for correct resumption regardless of task state.
         if let Some(task_id) = self.current_task {
@@ -845,7 +937,7 @@ impl Scheduler {
         self.try_park_current_for_quiesce();
 
         // Select next task
-        let scheduled = self.schedule();
+        let scheduled = self.schedule(entry);
         self.frame_of_scheduled(scheduled)
     }
 
@@ -1445,41 +1537,52 @@ impl Scheduler {
     // Task migration primitives
     // ========================================================================
 
-    /// Remove a task from this scheduler's run queue, returning it.
+    /// Why `task` cannot leave this scheduler now, or `None` if it can.
     ///
-    /// The task must be in Ready or Blocked state. Cannot remove the idle task
-    /// (slot 0) or the currently running task.
+    /// The one predicate behind [`Scheduler::remove_task`] and
+    /// [`Scheduler::pick_migratable_task`]. It refuses every task whose
+    /// kernel stack this CPU may be executing on (ADR-001 § Task
+    /// Migration): the idle task (the boot stack), `current_task`, the task
+    /// `leaving` names, and a Terminated task, which runs its death path
+    /// on its own stack after `purge_task` has cleared `current_task` and
+    /// so is never recorded in `leaving`; its slot is released by its own
+    /// CPU's reaper. A Running task is refused too: it is some CPU's
+    /// current task.
+    fn migration_refusal(&self, task: &Task) -> Option<ScheduleError> {
+        if task.id.is_idle() || self.current_task == Some(task.id) {
+            return Some(ScheduleError::InvalidTaskState);
+        }
+        if self.leaving == Some(task.id) {
+            return Some(ScheduleError::StillOnCpu);
+        }
+        match task.state {
+            TaskState::Running | TaskState::Terminated => Some(ScheduleError::InvalidTaskState),
+            TaskState::Ready | TaskState::Blocked | TaskState::Suspended => None,
+        }
+    }
+
+    /// Remove a task from this scheduler, returning it (the migration
+    /// source half).
+    ///
+    /// Refuses what [`Scheduler::migration_refusal`] refuses. The lookup is
+    /// generation-checked, so a stale id whose slot now holds another task
+    /// is `TaskNotFound`, never that task.
     pub fn remove_task(&mut self, task_id: TaskId) -> Result<Task, ScheduleError> {
-        // Never remove idle task
-        if task_id.is_idle() {
-            return Err(ScheduleError::InvalidTaskState);
+        let task = self.get_task(task_id).ok_or(ScheduleError::TaskNotFound)?;
+        if let Some(refusal) = self.migration_refusal(task) {
+            return Err(refusal);
         }
-        // Cannot remove the currently running task
-        if self.current_task == Some(task_id) {
-            return Err(ScheduleError::InvalidTaskState);
+        let task = self
+            .tasks
+            .get_mut(task_id.slot() as usize)
+            .and_then(Option::take)
+            .ok_or(ScheduleError::TaskNotFound)?;
+        if task.state == TaskState::Ready {
+            self.runnable_count = self.runnable_count.saturating_sub(1);
+            // Stale queue entry cleaned lazily on pop
         }
-
-        let idx = task_id.slot() as usize;
-        if idx >= self.tasks.len() {
-            return Err(ScheduleError::TaskNotFound);
-        }
-
-        match self.tasks[idx].take() {
-            Some(task) => {
-                if task.state == TaskState::Running {
-                    // Put it back — shouldn't remove Running tasks
-                    self.tasks[idx] = Some(task);
-                    return Err(ScheduleError::InvalidTaskState);
-                }
-                if task.state == TaskState::Ready {
-                    self.runnable_count = self.runnable_count.saturating_sub(1);
-                    // Stale queue entry cleaned lazily on pop
-                }
-                self.task_count -= 1;
-                Ok(task)
-            }
-            None => Err(ScheduleError::TaskNotFound),
-        }
+        self.task_count = self.task_count.saturating_sub(1);
+        Ok(task)
     }
 
     /// Accept a task from another scheduler (migration target).
@@ -1567,15 +1670,20 @@ impl Scheduler {
 
     /// Pick a Ready non-idle task suitable for migration.
     ///
-    /// Peeks into ready queues (highest band first) for a non-pinned task.
-    /// Does not dequeue — the load balancer will remove via `remove_task()`.
+    /// Peeks into ready queues (highest band first) for a non-pinned task
+    /// that [`Scheduler::migration_refusal`] accepts. Does not dequeue — the
+    /// load balancer will remove via `remove_task()`, which applies the
+    /// same predicate again under both locks: the pick and the migration
+    /// are separate lock holds, so this view can be stale by then. Skipping
+    /// here only spares the balancer a round spent on a refusal.
     pub fn pick_migratable_task(&self) -> Option<TaskId> {
         for band in (0..NUM_PRIORITY_BANDS).rev() {
             for tid in self.ready_queues[band].iter() {
-                let idx = tid.slot() as usize;
-                if idx == 0 { continue; } // skip idle
-                if let Some(Some(task)) = self.tasks.get(idx) {
-                    if task.state == TaskState::Ready && !task.pinned {
+                if let Some(task) = self.get_task(*tid) {
+                    if task.state == TaskState::Ready
+                        && !task.pinned
+                        && self.migration_refusal(task).is_none()
+                    {
                         return Some(*tid);
                     }
                 }
@@ -2321,6 +2429,345 @@ mod tests {
     }
 
     // ========================================================================
+    // ADR-001 § Task Migration: no task leaves a scheduler while its CPU
+    // may still be on the task's kernel stack (`leaving`, and the
+    // Terminated refusal)
+    // ========================================================================
+
+    /// Two Ready tasks; the CPU runs the first, then switches to the
+    /// second. Returns them with the second current and `leaving` naming
+    /// the first.
+    fn sched_switched_from_first_to_second() -> (Scheduler, TaskId, TaskId) {
+        let mut sched = Scheduler::new();
+        sched.init().unwrap();
+        let first = sched.create_isr_task(1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL).unwrap();
+        let second = sched.create_isr_task(2, 0x2000, 0x2222, 0x2_0000, Priority::NORMAL).unwrap();
+        let e = sched.note_entry();
+        assert_eq!(sched.schedule(e), Ok(first));
+        let e = sched.note_entry();
+        assert_eq!(sched.schedule(e), Ok(second));
+        (sched, first, second)
+    }
+
+    #[test]
+    fn test_schedule_records_the_task_it_leaves() {
+        let (sched, first, second) = sched_switched_from_first_to_second();
+        assert_eq!(sched.current_task, Some(second));
+        assert_eq!(sched.leaving, Some(first));
+    }
+
+    #[test]
+    fn test_schedule_repick_leaves_leaving_clear() {
+        let mut sched = Scheduler::new();
+        sched.init().unwrap();
+        let only = sched.create_isr_task(1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL).unwrap();
+        let e = sched.note_entry();
+        assert_eq!(sched.schedule(e), Ok(only));
+        // Re-picked over the idle task: it stays current, which protects it.
+        let e = sched.note_entry();
+        assert_eq!(sched.schedule(e), Ok(only));
+        assert_eq!(sched.leaving, None);
+    }
+
+    #[test]
+    fn test_remove_task_refuses_leaving_until_next_entry() {
+        let (mut sched, first, _second) = sched_switched_from_first_to_second();
+        // The CPU may still be on `first`'s kernel stack.
+        assert_eq!(sched.remove_task(first).err(), Some(ScheduleError::StillOnCpu));
+        assert!(sched.get_task_pub(first).is_some());
+        // Its next scheduler entry runs on `second`'s stack.
+        let _entry = sched.note_entry();
+        assert_eq!(sched.remove_task(first).map(|t| t.id), Ok(first));
+    }
+
+    #[test]
+    fn test_remove_task_refuses_terminated() {
+        // A dying task runs its death path on its own stack after
+        // `purge_task` cleared `current_task`, so `leaving` never names it:
+        // the Terminated refusal is the only thing protecting that stack.
+        let mut sched = Scheduler::new();
+        sched.init().unwrap();
+        let dying = sched.create_isr_task(1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL).unwrap();
+        let e = sched.note_entry();
+        assert_eq!(sched.schedule(e), Ok(dying));
+        sched.get_task_mut_pub(dying).unwrap().state = TaskState::Terminated;
+        sched.purge_task(dying);
+        assert_eq!(sched.current_task, None);
+        // During the death path.
+        assert_eq!(sched.remove_task(dying).err(), Some(ScheduleError::InvalidTaskState));
+        // Its terminal switch records nothing.
+        let e = sched.note_entry();
+        assert_eq!(sched.schedule(e), Ok(TaskId::IDLE));
+        assert_eq!(sched.leaving, None);
+        assert_eq!(sched.remove_task(dying).err(), Some(ScheduleError::InvalidTaskState));
+        // Its slot stays with its own CPU's reaper.
+        assert!(sched.reap_slot(dying));
+    }
+
+    #[test]
+    fn test_remove_task_stale_generation_is_not_found() {
+        let mut sched = Scheduler::new();
+        sched.init().unwrap();
+        let tid = sched.create_isr_task(1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL).unwrap();
+        let stale = TaskId::new(tid.slot(), tid.generation().wrapping_add(1));
+        assert_eq!(sched.remove_task(stale).err(), Some(ScheduleError::TaskNotFound));
+        assert!(sched.get_task_pub(tid).is_some());
+    }
+
+    #[test]
+    fn test_pick_migratable_task_skips_leaving() {
+        // Two tasks alternating on one CPU: between its entries one is
+        // current and the other `leaving`, so neither can be picked. The
+        // liveness cost ADR-001 § Task Migration names.
+        let (mut sched, first, _second) = sched_switched_from_first_to_second();
+        assert_eq!(sched.pick_migratable_task(), None);
+        let _entry = sched.note_entry();
+        assert_eq!(sched.pick_migratable_task(), Some(first));
+    }
+
+    /// A deterministic xorshift64* stream for the model test below.
+    struct ModelRng(u64);
+
+    impl ModelRng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// One CPU of the model: its scheduler, and beside it what the CPU is
+    /// physically doing, changed only by the events that change it.
+    struct ModelCpu {
+        sched: Scheduler,
+        /// The task whose kernel stack this CPU is executing on.
+        on_stack: TaskId,
+        /// A switch decision whose stack switch has not happened yet: the
+        /// stretch from the scheduler lock's drop to the `eret`.
+        switching_to: Option<TaskId>,
+        /// The running task blocked with interrupts masked: its yield is
+        /// this CPU's next event.
+        must_yield: bool,
+        /// Dead tasks queued for this CPU's reaper.
+        reclaim: Vec<TaskId>,
+    }
+
+    impl ModelCpu {
+        /// Whether this CPU is on, or about to move onto, `task`'s stack.
+        fn may_be_on(&self, task: TaskId) -> bool {
+            self.on_stack == task || self.switching_to == Some(task)
+        }
+
+        /// The task this CPU runs, when it is its scheduler's Running
+        /// current task (not idle, not mid-switch, not dying).
+        fn running_current(&self) -> Option<TaskId> {
+            if self.switching_to.is_some() || self.must_yield {
+                return None;
+            }
+            let current = self.sched.current_task?;
+            let running = self.sched.get_task(current)?.state == TaskState::Running;
+            (current == self.on_stack && !current.is_idle() && running).then_some(current)
+        }
+    }
+
+    const MODEL_CPUS: usize = 2;
+    const MODEL_TASKS: usize = 5;
+
+    fn model_two_mut(cpus: &mut [ModelCpu], a: usize, b: usize) -> (&mut ModelCpu, &mut ModelCpu) {
+        assert_ne!(a, b);
+        if a < b {
+            let (low, high) = cpus.split_at_mut(b);
+            (&mut low[a], &mut high[0])
+        } else {
+            let (low, high) = cpus.split_at_mut(a);
+            (&mut high[0], &mut low[b])
+        }
+    }
+
+    /// A scheduler entry: the timer (with or without the plain-spinlock
+    /// hold), the reschedule kick, or a yield.
+    fn model_entry(cpu: &mut ModelCpu, rng: &mut ModelRng) {
+        if cpu.switching_to.is_some() {
+            return; // interrupts are masked from the decision to the stack switch
+        }
+        let rsp = 0x100 * u64::from(cpu.on_stack.slot()) + 0x10;
+        let entry = cpu.sched.note_entry();
+        let kind = if cpu.must_yield { 2 } else { rng.below(4) };
+        cpu.must_yield = false;
+        let resumed = match kind {
+            0 => {
+                cpu.sched.isr_tick_only(rsp);
+                Ok(rsp)
+            }
+            1 => cpu.sched.isr_kick(entry, rsp),
+            2 => cpu.sched.voluntary_yield(entry, rsp),
+            _ => cpu.sched.isr_tick_and_schedule(entry, rsp),
+        };
+        assert!(resumed.is_ok(), "entry kind {kind}: {resumed:?}");
+        match cpu.sched.current_task {
+            Some(next) if next != cpu.on_stack => cpu.switching_to = Some(next),
+            _ => {}
+        }
+    }
+
+    fn model_complete_switch(cpu: &mut ModelCpu) {
+        if let Some(next) = cpu.switching_to.take() {
+            cpu.on_stack = next;
+        }
+    }
+
+    /// The reaper on CPU `c` frees every queued dead task: each must be on
+    /// no CPU's stack and still in this CPU's scheduler.
+    fn model_drain(cpus: &mut [ModelCpu], c: usize, at: (u64, usize)) {
+        let queued = core::mem::take(&mut cpus[c].reclaim);
+        for dead in queued {
+            assert!(
+                !cpus.iter().any(|cpu| cpu.may_be_on(dead)),
+                "seed {} step {}: reaped {dead:?} while a CPU is on its stack",
+                at.0,
+                at.1,
+            );
+            assert!(
+                cpus[c].sched.reap_slot(dead),
+                "seed {} step {}: {dead:?} was not on its own CPU to reap",
+                at.0,
+                at.1,
+            );
+        }
+    }
+
+    /// The running task blocks (its yield follows), or dies the way
+    /// `reap::reap_process` does: Terminated and purged under the lock,
+    /// the earlier deaths here drained, its own item queued, and the CPU
+    /// still on its stack until some entry switches away.
+    fn model_block_or_exit(cpus: &mut [ModelCpu], c: usize, rng: &mut ModelRng, at: (u64, usize)) {
+        let Some(task) = cpus[c].running_current() else { return };
+        if rng.below(3) == 0 {
+            cpus[c].sched.get_task_mut(task).unwrap().state = TaskState::Terminated;
+            cpus[c].sched.purge_task(task);
+            model_drain(cpus, c, at);
+            cpus[c].reclaim.push(task);
+        } else {
+            cpus[c].sched.block_task(task, BlockReason::MessageWait(1)).unwrap();
+            cpus[c].must_yield = true;
+        }
+    }
+
+    /// A wake from anywhere: the task's scheduler, under its lock.
+    fn model_wake(cpus: &mut [ModelCpu], rng: &mut ModelRng) {
+        let slot = 1 + rng.below(MODEL_TASKS);
+        for cpu in cpus.iter_mut() {
+            if let Some(id) = cpu.sched.tasks[slot].as_ref().map(|t| t.id) {
+                let _ = cpu.sched.wake_task(id);
+            }
+        }
+    }
+
+    /// A migration off CPU `from`: the balancer's pick, or any task the
+    /// source holds (any future caller of `migrate_task`).
+    fn model_migrate(cpus: &mut [ModelCpu], from: usize, rng: &mut ModelRng, at: (u64, usize)) {
+        let to = (from + 1 + rng.below(MODEL_CPUS - 1)) % MODEL_CPUS;
+        let picked = rng.below(2) == 0;
+        let candidate = if picked {
+            cpus[from].sched.pick_migratable_task()
+        } else {
+            let slot = 1 + rng.below(MODEL_TASKS);
+            cpus[from].sched.tasks[slot].as_ref().map(|t| t.id)
+        };
+        let Some(task) = candidate else { return };
+        let occupied = cpus.iter().any(|cpu| cpu.may_be_on(task));
+        let (src, dst) = model_two_mut(cpus, from, to);
+        let moved = migrate_task_between(&mut src.sched, &mut dst.sched, task, to as u16);
+        if moved.is_ok() {
+            assert!(
+                !occupied,
+                "seed {} step {}: migrated {task:?} off CPU {from} while a CPU may be on its stack",
+                at.0,
+                at.1,
+            );
+        } else {
+            // In the model nothing runs between the pick and the migration.
+            assert!(!picked, "seed {} step {}: picked {task:?}, then {moved:?}", at.0, at.1);
+        }
+    }
+
+    /// ADR-001 § Task Migration against a shadow model. Random
+    /// interleavings of entries, stack switches, blocks, wakes, deaths,
+    /// reaps and migrations on two CPUs; the model tracks which kernel
+    /// stack each CPU is physically on, updated only at the events that
+    /// move it. Checked: no migration succeeds on a task whose stack a CPU
+    /// may be on, no two CPUs are ever on one task's stack, and every reap
+    /// finds its task unoccupied and still on its own CPU. The model's one
+    /// assumption is the hardware's: no entry on a CPU between a switch
+    /// decision and its stack switch (interrupts masked).
+    #[test]
+    fn test_model_migration_never_takes_a_stack_in_use() {
+        const SEEDS: u64 = 300;
+        const STEPS: usize = 400;
+        for seed in 1..=SEEDS {
+            let mut rng = ModelRng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut cpus: Vec<ModelCpu> = (0..MODEL_CPUS)
+                .map(|_| {
+                    let mut sched = Scheduler::new();
+                    sched.init().unwrap();
+                    sched.get_task_mut(TaskId::IDLE).unwrap().saved_rsp = 0x10;
+                    ModelCpu {
+                        sched,
+                        on_stack: TaskId::IDLE,
+                        switching_to: None,
+                        must_yield: false,
+                        reclaim: Vec::new(),
+                    }
+                })
+                .collect();
+            // Slots are global, as `claim_task_slot` makes them.
+            for slot in 1..=MODEL_TASKS {
+                let saved_rsp = 0x100 * slot as u64 + 0x10;
+                cpus[slot % MODEL_CPUS]
+                    .sched
+                    .create_isr_task(slot, 0x1000, saved_rsp, 0x1_0000, Priority::NORMAL)
+                    .unwrap();
+            }
+            for step in 0..STEPS {
+                let at = (seed, step);
+                let c = rng.below(MODEL_CPUS);
+                match rng.below(6) {
+                    0 => model_entry(&mut cpus[c], &mut rng),
+                    1 => model_complete_switch(&mut cpus[c]),
+                    2 => model_block_or_exit(&mut cpus, c, &mut rng, at),
+                    3 => model_wake(&mut cpus, &mut rng),
+                    4 => model_migrate(&mut cpus, c, &mut rng, at),
+                    _ => {
+                        // The idle loop's reaper pass.
+                        let cpu = &cpus[c];
+                        let idle_loop = cpu.switching_to.is_none()
+                            && cpu.on_stack.is_idle()
+                            && cpu.sched.current_task == Some(TaskId::IDLE);
+                        if idle_loop {
+                            model_drain(&mut cpus, c, at);
+                        }
+                    }
+                }
+                for a in 0..MODEL_CPUS {
+                    for b in (a + 1)..MODEL_CPUS {
+                        for task in [Some(cpus[a].on_stack), cpus[a].switching_to].into_iter().flatten() {
+                            assert!(
+                                task.is_idle() || !cpus[b].may_be_on(task),
+                                "seed {seed} step {step}: CPUs {a} and {b} both on {task:?}'s stack",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ========================================================================
     // ADR-027 Phase 1: per-channel quiesce protocol
     //
     // arm_quiesce sets a per-task hint when the peer is Running, parks
@@ -2382,7 +2829,8 @@ mod tests {
         sched.init().unwrap();
         let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
         // Drive task to Running.
-        sched.schedule().unwrap();
+        let e = sched.note_entry();
+        sched.schedule(e).unwrap();
         assert_eq!(sched.current_task, Some(tid));
         assert_eq!(sched.get_task_pub(tid).unwrap().state, TaskState::Running);
 
@@ -2466,7 +2914,8 @@ mod tests {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
         let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        sched.schedule().unwrap();
+        let e = sched.note_entry();
+        sched.schedule(e).unwrap();
         assert_eq!(sched.current_task, Some(tid));
 
         // Arm quiesce on Running task → hint set, state still Running.
@@ -2478,7 +2927,8 @@ mod tests {
         sched.get_task_mut(TaskId::new(0, 0)).unwrap().saved_rsp = 0x1D1E;
 
         // Voluntary yield → hook parks the task; idle is all that is left.
-        assert_eq!(sched.voluntary_yield(0xDEAD_BEEF), Ok(0x1D1E));
+        let e = sched.note_entry();
+        assert_eq!(sched.voluntary_yield(e, 0xDEAD_BEEF), Ok(0x1D1E));
 
         let task = sched.get_task_pub(tid).unwrap();
         assert_eq!(task.state, TaskState::Blocked);
@@ -2499,7 +2949,8 @@ mod tests {
         // Give the new task a context to resume, as the loader would.
         sched.get_task_mut(tid).unwrap().saved_rsp = 0xCAFE;
 
-        let rsp = sched.isr_kick(0xDEAD_BEEF);
+        let e = sched.note_entry();
+        let rsp = sched.isr_kick(e, 0xDEAD_BEEF);
         assert_eq!(rsp, Ok(0xCAFE));
         assert_eq!(sched.current_task, Some(tid));
         assert_eq!(sched.get_task_pub(tid).unwrap().state, TaskState::Running);
@@ -2513,12 +2964,14 @@ mod tests {
         sched.init().unwrap();
         let t1 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
         sched.get_task_mut(t1).unwrap().saved_rsp = 0x1111;
-        sched.schedule().unwrap();
+        let e = sched.note_entry();
+        sched.schedule(e).unwrap();
         assert_eq!(sched.current_task, Some(t1));
         let t2 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
         sched.get_task_mut(t2).unwrap().saved_rsp = 0x2222;
 
-        let rsp = sched.isr_kick(0xDEAD_BEEF);
+        let e = sched.note_entry();
+        let rsp = sched.isr_kick(e, 0xDEAD_BEEF);
         assert_eq!(rsp, Ok(0xDEAD_BEEF));
         assert_eq!(sched.current_task, Some(t1));
         assert_eq!(sched.get_task_pub(t1).unwrap().state, TaskState::Running);
@@ -2558,8 +3011,9 @@ mod tests {
         // Idle is current; the new task has no frame to resume.
         let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
 
+        let e = sched.note_entry();
         assert_eq!(
-            sched.isr_kick(0xDEAD_BEEF),
+            sched.isr_kick(e, 0xDEAD_BEEF),
             Err(BrokenSwitch::NoSavedFrame { slot: tid.slot() })
         );
         assert_eq!(sched.current_task, Some(tid));
@@ -2570,7 +3024,8 @@ mod tests {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
         let t1 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        sched.schedule().unwrap();
+        let e = sched.note_entry();
+        sched.schedule(e).unwrap();
         assert_eq!(sched.current_task, Some(t1));
         let t2 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
 
@@ -2579,7 +3034,8 @@ mod tests {
         let slice = sched.get_task_pub(t1).unwrap().time_remaining;
         let mut outcome = Ok(0xDEAD_BEEF);
         for _ in 0..=slice {
-            outcome = sched.isr_tick_and_schedule(0xDEAD_BEEF);
+            let e = sched.note_entry();
+            outcome = sched.isr_tick_and_schedule(e, 0xDEAD_BEEF);
             if outcome.is_err() {
                 break;
             }
@@ -2593,15 +3049,17 @@ mod tests {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
         let t1 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        sched.schedule().unwrap();
+        let e = sched.note_entry();
+        sched.schedule(e).unwrap();
         assert_eq!(sched.current_task, Some(t1));
         let t2 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
         // t1 blocks (the Blocking pattern) and yields; schedule() picks
         // t2, which has no frame.
         sched.block_task(t1, BlockReason::MessageWait(5)).unwrap();
 
+        let e = sched.note_entry();
         assert_eq!(
-            sched.voluntary_yield(0xDEAD_BEEF),
+            sched.voluntary_yield(e, 0xDEAD_BEEF),
             Err(BrokenSwitch::NoSavedFrame { slot: t2.slot() })
         );
         assert_eq!(sched.current_task, Some(t2));
@@ -2614,7 +3072,8 @@ mod tests {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
         let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        sched.schedule().unwrap();
+        let e = sched.note_entry();
+        sched.schedule(e).unwrap();
         assert_eq!(sched.current_task, Some(tid));
 
         // Fresh time slice — slice not expired.
@@ -2624,7 +3083,8 @@ mod tests {
         // Idle has a frame to resume, as after a real switch away from it.
         sched.get_task_mut(TaskId::new(0, 0)).unwrap().saved_rsp = 0x1D1E;
 
-        assert_eq!(sched.isr_tick_and_schedule(0xDEAD_BEEF), Ok(0x1D1E));
+        let e = sched.note_entry();
+        assert_eq!(sched.isr_tick_and_schedule(e, 0xDEAD_BEEF), Ok(0x1D1E));
 
         let task = sched.get_task_pub(tid).unwrap();
         assert_eq!(task.state, TaskState::Blocked);
@@ -2640,12 +3100,14 @@ mod tests {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
         let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        sched.schedule().unwrap();
+        let e = sched.note_entry();
+        sched.schedule(e).unwrap();
         assert_eq!(sched.current_task, Some(tid));
 
         // No arm_quiesce — voluntary_yield must not park.
         sched.get_task_mut(TaskId::new(0, 0)).unwrap().saved_rsp = 0x1D1E;
-        assert!(sched.voluntary_yield(0xDEAD_BEEF).is_ok());
+        let e = sched.note_entry();
+        assert!(sched.voluntary_yield(e, 0xDEAD_BEEF).is_ok());
 
         let task = sched.get_task_pub(tid).unwrap();
         assert_eq!(task.block_reason, None);
@@ -2666,7 +3128,8 @@ mod tests {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
         let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        sched.schedule().unwrap();
+        let e = sched.note_entry();
+        sched.schedule(e).unwrap();
         assert_eq!(sched.current_task, Some(tid));
 
         sched.arm_quiesce(tid, QUIESCE_TEST_CHANNEL_ID).unwrap();
@@ -2681,7 +3144,8 @@ mod tests {
         // Hook fires (e.g. via the next ISR tick on this CPU): clears
         // the hint, leaves block_reason = MessageWait intact.
         sched.get_task_mut(TaskId::new(0, 0)).unwrap().saved_rsp = 0x1D1E;
-        assert!(sched.isr_tick_and_schedule(0xDEAD_BEEF).is_ok());
+        let e = sched.note_entry();
+        assert!(sched.isr_tick_and_schedule(e, 0xDEAD_BEEF).is_ok());
 
         let task = sched.get_task_pub(tid).unwrap();
         assert_eq!(task.state, TaskState::Blocked);
@@ -2697,7 +3161,8 @@ mod tests {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
         let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        sched.schedule().unwrap();
+        let e = sched.note_entry();
+        sched.schedule(e).unwrap();
         sched.arm_quiesce(tid, QUIESCE_TEST_CHANNEL_ID).unwrap();
         sched.block_task(tid, BlockReason::MessageWait(7)).unwrap();
         // Hint still set on the Blocked task.
@@ -2718,7 +3183,8 @@ mod tests {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
         let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        sched.schedule().unwrap();
+        let e = sched.note_entry();
+        sched.schedule(e).unwrap();
         sched.arm_quiesce(tid, QUIESCE_TEST_CHANNEL_ID).unwrap();
         sched.block_task(tid, BlockReason::MessageWait(11)).unwrap();
         assert_eq!(
@@ -2739,7 +3205,8 @@ mod tests {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
         let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        sched.schedule().unwrap();
+        let e = sched.note_entry();
+        sched.schedule(e).unwrap();
         sched.arm_quiesce(tid, QUIESCE_TEST_CHANNEL_ID).unwrap();
         sched.block_task(tid, BlockReason::IoWait(3)).unwrap();
         assert_eq!(

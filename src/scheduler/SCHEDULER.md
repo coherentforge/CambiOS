@@ -2,7 +2,7 @@
 doc_type: implementation_reference
 owns: src/scheduler/
 auto_refresh: required
-last_synced_to_code: 2026-11-29
+last_synced_to_code: 2026-11-30
 authoritative_for: scheduler internals, task lifecycle, time slicing, priority bands, blocking primitives, IPC integration with the scheduler
 -->
 
@@ -63,6 +63,7 @@ pub struct Scheduler {
     task_count: usize,
     runnable_count: usize,                              // Ready + Running, excluding idle
     current_task: Option<TaskId>,
+    leaving: Option<TaskId>,                            // the task the last switch decision left
     total_ticks: u64,
     state: SchedulerState,
 }
@@ -124,8 +125,9 @@ arch-specific ASM stub: save all registers into SavedContext on the kernel stack
 on_timer_isr(current_rsp) → (new_rsp, Option<ContextSwitchHint>)
     ├── local_timer().try_lock() → tick global TICK_COUNT
     ├── local_scheduler().try_lock()
+    │       ├── note_entry() → SchedulerEntry: clear `leaving` (Task Migration, below)
     │       ├── wake_irq_waiters(0) → wake any IoWait(0) tasks (timer-blocked)
-    │       ├── isr_tick_and_schedule(current_rsp) → Result<rsp, BrokenSwitch>
+    │       ├── isr_tick_and_schedule(entry, current_rsp) → Result<rsp, BrokenSwitch>
     │       │       ├── decrement current task's time_remaining
     │       │       ├── if time_slice_expired: schedule()
     │       │       └── return either current_rsp (no switch) or next task's saved_rsp,
@@ -244,6 +246,8 @@ The task-slot namespace is shared across every CPU's scheduler (`TASK_CPU_MAP`, 
 
 The idle task (slot 0) is never migrated — every CPU must keep its own fallback.
 
+**No task leaves a CPU that may still be on its kernel stack.** A switch decision is made under the scheduler lock, but the CPU moves its stack pointer to the next task's frame only after the lock drops, at the `eret` / `iretq` / `sret`. For that stretch the old task is Ready (or Blocked) and its CPU is still on its stack; a balancer on another CPU that took both locks then could resume it elsewhere on the same stack. So `schedule()` records the task it leaves in `Scheduler::leaving`, and `note_entry()` clears it first thing under the lock at the CPU's next scheduler entry, which runs on the resumed task's stack: interrupts are masked from the decision to the stack switch (the trap's own masking on the interrupt paths, the trampoline's explicit mask on the yield path, which `on_voluntary_yield` debug-asserts; the scheduler guard restores the state it found and does not provide it). `note_entry` returns the `SchedulerEntry` that `schedule()` consumes, so a decision without a preceding clear, or two decisions on one clear, does not compile. `migration_refusal`, behind both `remove_task` and `pick_migratable_task`, refuses the idle task, `current_task`, `leaving` (`ScheduleError::StillOnCpu`) and a Terminated task: a dying task runs its death path on its own stack after `purge_task` cleared `current_task`, so `leaving` never names it, and its slot is its own CPU's reaper's to free. `remove_task`'s lookup is generation-checked, so a stale id never removes a slot's new occupant. The cost is liveness, not correctness: two tasks that switch at every entry (two yield-polling services on one CPU) are always one current and one `leaving` whenever the lock is free, so that CPU cannot shed either while it holds only those two. `test_model_migration_never_takes_a_stack_in_use` checks the invariant against a model of which stack each CPU is physically on.
+
 For the full migration design rationale, see [ADR-001](../../docs/adr/001-smp-scheduling-and-lock-hierarchy.md) § "Task Migration" and § "Load Balancing".
 
 ## Verification Invariants
@@ -263,9 +267,9 @@ These are the verification targets the scheduler is designed for. Several are ch
 
 ## Tests
 
-44 unit tests cover the scheduler:
+84 unit tests cover the scheduler (2026-11-30):
 
-- 38 tests in `mod.rs`: scheduler creation, init, task lifecycle, schedule selection, time slice expiration, block/wake, IRQ wake, message wake, idle task immutability, remove/accept/migrate primitives, `active_runnable_count`, `pick_migratable_task`, invariants, IPC integration, the ADR-034 Phase B slot reclaim / selective child-wake / exit-ring (`reap_slot`, `wake_child_waiter`, `TaskExitRing`), and the ADR-034 global-allocator defensive refusal (`create_isr_task` → `SlotOccupied` on an occupied slot)
+- 78 tests in `mod.rs`: scheduler creation, init, task lifecycle, schedule selection, time slice expiration, block/wake, IRQ wake, message wake, idle task immutability, remove/accept/migrate primitives, `active_runnable_count`, `pick_migratable_task`, invariants, IPC integration, the ADR-034 Phase B slot reclaim / selective child-wake / exit-ring (`reap_slot`, `wake_child_waiter`, `TaskExitRing`), the ADR-034 global-allocator defensive refusal (`create_isr_task` → `SlotOccupied` on an occupied slot), the `BrokenSwitch` arms, the ADR-027 quiesce hooks, and the migration refusals of § Task Migration with the shadow model `test_model_migration_never_takes_a_stack_in_use`
 - 6 tests in `timer.rs`: timer creation, init, configuration verification, frequency presets, tick counting, `ticks_to_ms` conversion
 
 Test layer sits on the host (`x86_64-apple-darwin`) — no QEMU dependency, no x86 hardware features. Run with:

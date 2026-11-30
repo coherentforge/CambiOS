@@ -107,8 +107,8 @@ src/reaper.rs:4:deferred
 src/reaper.rs:9:deferred
 src/reaper.rs:45:deferred
 src/reaper.rs:67:deferred
-src/scheduler/mod.rs:485:placeholder
-src/scheduler/mod.rs:486:placeholder
+src/scheduler/mod.rs:530:placeholder
+src/scheduler/mod.rs:531:placeholder
 src/syscalls/dispatcher.rs:4559:for-now
 src/syscalls/userspace.rs:31:for-now
 src/syscalls/userspace.rs:53:TODO

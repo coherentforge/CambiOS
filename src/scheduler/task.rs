@@ -734,6 +734,12 @@ pub enum ScheduleError {
     /// use and its bit must stay set to match the occupant. Releasing it would
     /// hand a live slot to another CPU (duplicate `(slot, generation)`).
     SlotOccupied,
+    /// The task is the one its CPU switched away from at its last switch
+    /// decision (`Scheduler::leaving`): that CPU may still be running on the
+    /// task's kernel stack, and leaves it only after the scheduler lock
+    /// drops. Migration refuses it until that CPU next enters the scheduler
+    /// (ADR-001 § Task Migration). A caller may try again later.
+    StillOnCpu,
 }
 
 impl fmt::Display for ScheduleError {
@@ -744,6 +750,7 @@ impl fmt::Display for ScheduleError {
             ScheduleError::TaskNotFound => write!(f, "Task not found"),
             ScheduleError::InvalidTransition => write!(f, "Invalid state transition"),
             ScheduleError::SlotOccupied => write!(f, "Task slot already occupied"),
+            ScheduleError::StillOnCpu => write!(f, "Task's kernel stack may still be in use by its CPU"),
         }
     }
 }
