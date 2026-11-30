@@ -13,6 +13,14 @@
 //! 2. Add a `#[cfg(target_arch = "<target>")]` block below
 //! 3. Implement: SavedContext, context_save/restore/switch, timer_isr_stub,
 //!    GDT/privilege setup, syscall entry
+//! 4. Keep the scheduler's masking precondition (ADR-001 § Task Migration):
+//!    interrupts stay masked from each call to `on_timer_isr`,
+//!    `on_resched_ipi` or `on_voluntary_yield` until the stack switch onto
+//!    the frame it returns, and no trap that ignores the mask (NMI, machine
+//!    check, double fault, a kernel-mode synchronous exception) calls the
+//!    scheduler. No check proves this; `make check-sched-entries` fails on
+//!    each new caller until its mask is checked and it is added by hand to
+//!    `tools/sched-entry-sites.txt`.
 
 // Portable modules (no architecture-specific code)
 pub mod mmio;
