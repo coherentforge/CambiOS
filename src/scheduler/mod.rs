@@ -38,13 +38,13 @@ pub struct ContextSwitchHint {
 /// decision, so it is no longer on the kernel stack of the task that
 /// decision left (ADR-001 § Task Migration).
 ///
-/// Only [`Scheduler::note_entry`] makes one, and [`Scheduler::schedule`]
-/// consumes one, so every switch decision follows a clear of
-/// `Scheduler::leaving` and no two decisions share one: an entry point
-/// that forgot the clear, or decided twice, does not compile. What the
-/// type cannot see, and the three entry points (`on_timer_isr`,
-/// `on_resched_ipi`, `on_voluntary_yield`) are written to keep: one
-/// `note_entry` per entry, first under the lock.
+/// Only [`Scheduler::note_entry`] makes one (private field, neither Clone
+/// nor Copy) and each switch decision consumes one: no decision without a
+/// clear of `Scheduler::leaving` before it, no clear spent on two. Not in
+/// the type, and kept by how the three entry points (`on_timer_isr`,
+/// `on_resched_ipi`, `on_voluntary_yield`) are written: one `note_entry`
+/// per entry, first under the lock of the CPU's own scheduler, spent
+/// before that hold ends. A second `note_entry` in one entry compiles.
 pub struct SchedulerEntry {
     _private: (),
 }
@@ -776,7 +776,7 @@ impl Scheduler {
     /// made with interrupts masked, they stay masked until the
     /// `eret` / `iretq` / `sret` onto the next frame (by the trap's own
     /// masking on the interrupt paths, by the trampoline's explicit mask
-    /// on the yield path, which `on_voluntary_yield` asserts), and no
+    /// on the yield path, which `on_voluntary_yield` debug-asserts), and no
     /// trap that ignores the mask calls the scheduler. So no entry on this
     /// CPU can run between a decision and its stack switch.
     pub fn note_entry(&mut self) -> SchedulerEntry {
@@ -1540,20 +1540,27 @@ impl Scheduler {
     /// Why `task` cannot leave this scheduler now, or `None` if it can.
     ///
     /// The one predicate behind [`Scheduler::remove_task`] and
-    /// [`Scheduler::pick_migratable_task`]. It refuses every task whose
-    /// kernel stack this CPU may be executing on (ADR-001 § Task
-    /// Migration): the idle task (the boot stack), `current_task`, the task
-    /// `leaving` names, and a Terminated task, which runs its death path
-    /// on its own stack after `purge_task` has cleared `current_task` and
-    /// so is never recorded in `leaving`; its slot is released by its own
-    /// CPU's reaper. A Running task is refused too: it is some CPU's
-    /// current task.
+    /// [`Scheduler::pick_migratable_task`] (ADR-001 § Task Migration). It
+    /// refuses every task whose kernel stack this CPU may be executing on:
+    /// the idle task (this CPU's boot stack), `current_task`, the task
+    /// `leaving` names (`StillOnCpu`, lifted at this CPU's next entry), and
+    /// a Terminated task, which runs its death path on its own stack after
+    /// `purge_task` has cleared `current_task` and so is never recorded in
+    /// `leaving`; its slot is released by its own CPU's reaper. A Running
+    /// task is refused too: it is some CPU's current task. So is a pinned
+    /// task. `handle_wait_irq` pins a task while it is current and it then
+    /// blocks, so a task can become pinned between the balancer's pick and
+    /// its migration, and only this check, made again under both locks,
+    /// sees that.
     fn migration_refusal(&self, task: &Task) -> Option<ScheduleError> {
         if task.id.is_idle() || self.current_task == Some(task.id) {
             return Some(ScheduleError::InvalidTaskState);
         }
         if self.leaving == Some(task.id) {
             return Some(ScheduleError::StillOnCpu);
+        }
+        if task.pinned {
+            return Some(ScheduleError::InvalidTaskState);
         }
         match task.state {
             TaskState::Running | TaskState::Terminated => Some(ScheduleError::InvalidTaskState),
@@ -1566,7 +1573,9 @@ impl Scheduler {
     ///
     /// Refuses what [`Scheduler::migration_refusal`] refuses. The lookup is
     /// generation-checked, so a stale id whose slot now holds another task
-    /// is `TaskNotFound`, never that task.
+    /// is `TaskNotFound`, never that task: between the balancer's pick and
+    /// this call the picked task can exit and be reaped, and its global
+    /// slot be claimed for a new task on this CPU.
     pub fn remove_task(&mut self, task_id: TaskId) -> Result<Task, ScheduleError> {
         let task = self.get_task(task_id).ok_or(ScheduleError::TaskNotFound)?;
         if let Some(refusal) = self.migration_refusal(task) {
@@ -1670,20 +1679,18 @@ impl Scheduler {
 
     /// Pick a Ready non-idle task suitable for migration.
     ///
-    /// Peeks into ready queues (highest band first) for a non-pinned task
-    /// that [`Scheduler::migration_refusal`] accepts. Does not dequeue — the
-    /// load balancer will remove via `remove_task()`, which applies the
-    /// same predicate again under both locks: the pick and the migration
-    /// are separate lock holds, so this view can be stale by then. Skipping
-    /// here only spares the balancer a round spent on a refusal.
+    /// Peeks into ready queues (highest band first) for a Ready task that
+    /// [`Scheduler::migration_refusal`] accepts (pinned tasks included in
+    /// what it refuses). Does not dequeue — the load balancer will remove
+    /// via `remove_task()`, which applies the same predicate again under
+    /// both locks: the pick and the migration are separate lock holds, so
+    /// this view can be stale by then. Skipping here only spares the
+    /// balancer a round spent on a refusal.
     pub fn pick_migratable_task(&self) -> Option<TaskId> {
         for band in (0..NUM_PRIORITY_BANDS).rev() {
             for tid in self.ready_queues[band].iter() {
                 if let Some(task) = self.get_task(*tid) {
-                    if task.state == TaskState::Ready
-                        && !task.pinned
-                        && self.migration_refusal(task).is_none()
-                    {
+                    if task.state == TaskState::Ready && self.migration_refusal(task).is_none() {
                         return Some(*tid);
                     }
                 }
@@ -2512,6 +2519,28 @@ mod tests {
         let stale = TaskId::new(tid.slot(), tid.generation().wrapping_add(1));
         assert_eq!(sched.remove_task(stale).err(), Some(ScheduleError::TaskNotFound));
         assert!(sched.get_task_pub(tid).is_some());
+    }
+
+    #[test]
+    fn test_remove_task_refuses_a_task_pinned_after_the_pick() {
+        // The balancer's pick and its migration are separate lock holds.
+        // Between them the picked task can run, pin itself in
+        // `handle_wait_irq` and block: Blocked, not current, not `leaving`
+        // once its CPU enters again, and pinned, which the pick did not see.
+        let mut sched = Scheduler::new();
+        sched.init().unwrap();
+        let t = sched.create_isr_task(1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL).unwrap();
+        assert_eq!(sched.pick_migratable_task(), Some(t));
+        let e = sched.note_entry();
+        assert_eq!(sched.schedule(e), Ok(t));
+        sched.get_task_mut_pub(t).unwrap().pinned = true;
+        sched.block_task(t, BlockReason::IoWait(0)).unwrap();
+        let e = sched.note_entry();
+        assert_eq!(sched.schedule(e), Ok(TaskId::IDLE));
+        let _entry = sched.note_entry();
+        assert_eq!(sched.leaving, None);
+        assert_eq!(sched.remove_task(t).err(), Some(ScheduleError::InvalidTaskState));
+        assert!(sched.get_task_pub(t).is_some());
     }
 
     #[test]
