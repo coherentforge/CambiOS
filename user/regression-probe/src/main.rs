@@ -34,8 +34,8 @@
 //!   `[sched]` line at tick 2000 (x86_64) shows whether the reaper kept up
 //!   (pending and high-water at most 1 per CPU), and `make run-regress`
 //!   requires that line.
-//! - **Trap stages** (x86_64 and riscv64; they run before the reaper
-//!   stage): spawn `regress-victim`, wait for it to report that it is
+//! - **Trap stages** (they run before the reaper stage): spawn
+//!   `regress-victim`, wait for it to report that it is
 //!   listening on its endpoint, send it one mode byte, and wait for it. It
 //!   executes the sequence the byte names; `TRAP_STAGES` lists each stage
 //!   with the result a correct kernel gives. On x86_64 these are the ADR-040
@@ -49,7 +49,13 @@
 //!   still running. `SYS_WAIT_TASK` does not yet say which fault (ADR-019's
 //!   `ExitInfo`); the kernel's `[Fault]` line in the log does. riscv64's
 //!   second stage executes one floating-point instruction, which
-//!   `sstatus.FS` = Off must trap (ADR-041 § 4).
+//!   `sstatus.FS` = Off must trap (ADR-041 § 4). `trap-exec-ro`, on all
+//!   three architectures (it is aarch64's whole table): the child branches
+//!   to a complete `exit(0)` sequence held in its `.rodata`, which its ELF
+//!   marks readable and not executable. The loader used to map every
+//!   non-writable segment with the code-page flags, so the sequence ran
+//!   and the child exited 0 (the memory core review's M9, 2026-11-24); a
+//!   correct kernel reaps it on the instruction fetch.
 //! - **FP/SIMD stages** (aarch64, ADR-041 § 2 and § 3; they run before the
 //!   reaper stage). `fp-switch`: the probe starts several `regress-victim`
 //!   fillers, which keep writing their own pattern into v0-v31, FPCR and
@@ -160,7 +166,6 @@ const FP_PATTERN_FPSR: u64 = 0x0800_009F;
 
 /// What `SYS_WAIT_TASK` returns for a child the kernel reaped for a fault:
 /// the kernel's `reap::FAULTED_EXIT_CODE` (`i32::MIN`), sign-extended.
-#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 const FAULTED: i64 = i32::MIN as i64;
 
 /// The 528-byte register image the fp-switch stage loads and reads back.
@@ -212,7 +217,7 @@ impl FpImage {
 /// UMIP on only where the CPU reports it (ADR-040 § 6), so trap-UMIP is
 /// skipped, not counted, on a CPU without it.
 #[cfg(target_arch = "x86_64")]
-const TRAP_STAGES: [(u8, &[u8], &[u8], i64, Requires); 10] = [
+const TRAP_STAGES: [(u8, &[u8], &[u8], i64, Requires); 11] = [
     (1, b"trap-UD", b"a ring-3 ud2 (invalid opcode) reaps the program and the kernel runs on", FAULTED, Requires::Nothing),
     (2, b"trap-badstack", b"a ring-3 push through a non-canonical stack pointer reaps the program and the kernel runs on", FAULTED, Requires::Nothing),
     (3, b"trap-ICEBP", b"a ring-3 int1 (#DB) reaps the program and the kernel runs on", FAULTED, Requires::Nothing),
@@ -223,6 +228,7 @@ const TRAP_STAGES: [(u8, &[u8], &[u8], i64, Requires); 10] = [
     (8, b"trap-x87", b"an x87 instruction in ring 3 reaps the program: no FP register state exists while none is saved across a switch", FAULTED, Requires::Nothing),
     (9, b"trap-rdtsc", b"rdtsc in ring 3 reaps the program: a program's time comes from the kernel", FAULTED, Requires::Nothing),
     (10, b"trap-UMIP", b"sidt in ring 3 reaps the program: the IDT's kernel address stays in ring 0", FAULTED, Requires::Umip),
+    (MODE_EXEC_RO, b"trap-exec-ro", EXEC_RO_WHAT, FAULTED, Requires::Nothing),
 ];
 
 /// The riscv64 trap stage: regress-victim's mode byte, the stage id, what
@@ -232,13 +238,29 @@ const TRAP_STAGES: [(u8, &[u8], &[u8], i64, Requires); 10] = [
 /// after mapping enough memory that its reap spans timer ticks with
 /// interrupts on (ADR-040 § 9).
 #[cfg(target_arch = "riscv64")]
-const TRAP_STAGES: [(u8, &[u8], &[u8], i64, Requires); 2] = [
+const TRAP_STAGES: [(u8, &[u8], &[u8], i64, Requires); 3] = [
     (11, b"trap-tp-reap", b"a fault with tp set reaps the program; the ticks during the reap do not take the program's tp as the per-CPU pointer", FAULTED, Requires::Nothing),
     (14, b"trap-fp-off", b"a floating-point instruction in U-mode reaps the program: sstatus.FS is Off and no FP state exists while none is saved across a switch", FAULTED, Requires::Nothing),
+    (MODE_EXEC_RO, b"trap-exec-ro", EXEC_RO_WHAT, FAULTED, Requires::Nothing),
 ];
 
+/// The aarch64 trap stage, in the shape of the other two tables. The
+/// FP/SIMD stages are not in it: they need more than one child and a
+/// register hold in the probe itself (`stage_fp`).
+#[cfg(target_arch = "aarch64")]
+const TRAP_STAGES: [(u8, &[u8], &[u8], i64, Requires); 1] = [
+    (MODE_EXEC_RO, b"trap-exec-ro", EXEC_RO_WHAT, FAULTED, Requires::Nothing),
+];
+
+/// regress-victim's `exec-ro` mode byte, the same on every architecture
+/// (shared with `user/regress-victim`; keep the two in step).
+const MODE_EXEC_RO: u8 = 15;
+
+/// What a correct kernel does in `trap-exec-ro`.
+const EXEC_RO_WHAT: &[u8] =
+    b"a branch into the program's own read-only data reaps it: read-only user pages are not executable";
+
 /// A CPU feature a trap stage needs before its expectation holds.
-#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 #[derive(Clone, Copy)]
 enum Requires {
     Nothing,
@@ -247,7 +269,6 @@ enum Requires {
     Umip,
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 impl Requires {
     /// Whether this CPU has the feature. CPUID is unprivileged: ring 3
     /// reads the same leaf the kernel decided from. Leaf 0 first, because
@@ -774,7 +795,6 @@ fn run() -> ! {
     // well past the boot wave and then spawns children back to back: they
     // do not depend on it, and a stage that runs first still reports if a
     // later one stops the run.
-    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     for (mode, id, what, expect, requires) in TRAP_STAGES {
         if !requires.met() {
             Line::new().text(b"[REGRESS] SKIP ").text(id)

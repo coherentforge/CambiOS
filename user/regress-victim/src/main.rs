@@ -25,6 +25,14 @@
 //! and exit (0, or the count for `fp-fresh`). The probe checks which
 //! happened and that the kernel kept running.
 //!
+//! One mode is the same on all three architectures: `exec-ro` branches to
+//! [`exec_ro_stub`], a complete `exit(0)` sequence that the assembler
+//! places in `.rodata`, the segment the link scripts keep apart from
+//! `.text` and the ELF marks readable only. A kernel that maps read-only
+//! data without execute permission reaps this program on the instruction
+//! fetch; one that maps it executable runs the stub and the program exits
+//! 0 (the memory core review's M9, 2026-11-24).
+//!
 //! The mode arrives over IPC because `SYS_SPAWN` carries only a name: one
 //! program can then serve every hostile stage instead of one crate per
 //! instruction.
@@ -52,7 +60,7 @@ const READY: &[u8] = b"victim-ready";
 
 /// Mode bytes, shared with `user/regression-probe` (keep the two in step).
 /// 1-10 are x86_64 instruction sequences, 11 and 14 riscv64's, 12 and 13
-/// aarch64's.
+/// aarch64's; 15 is the same on all three.
 #[cfg(target_arch = "x86_64")]
 const MODE_UD: u8 = 1;
 #[cfg(target_arch = "x86_64")]
@@ -81,6 +89,64 @@ const MODE_FP_FILL: u8 = 12;
 const MODE_FP_FRESH: u8 = 13;
 #[cfg(target_arch = "riscv64")]
 const MODE_FP_OFF: u8 = 14;
+const MODE_EXEC_RO: u8 = 15;
+
+// `exec_ro_stub`: the instructions of `exit(0)` in libsys's syscall
+// convention, then a branch to itself, assembled into `.rodata.exec_ro_stub`
+// with the flags of read-only data ("a": allocated, neither writable nor
+// executable). The link scripts fold `.rodata.*` into `.rodata`, which
+// starts on its own page and which the linker puts in a PT_LOAD segment
+// without PF_X (`readelf -lW`), so the loader is told these bytes are not
+// code. Nothing calls the symbol; the `exec-ro` mode branches to its
+// address. `.balign 4`: aarch64 and riscv64 fetch from aligned addresses.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".pushsection .rodata.exec_ro_stub, \"a\", @progbits",
+    ".balign 4",
+    ".global exec_ro_stub",
+    "exec_ro_stub:",
+    "mov eax, {exit}",
+    "xor edi, edi",
+    "syscall",
+    "2:",
+    "jmp 2b",
+    ".popsection",
+    exit = const sys::SyscallNumber::Exit as u64,
+);
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".pushsection .rodata.exec_ro_stub, \"a\", %progbits",
+    ".balign 4",
+    ".global exec_ro_stub",
+    "exec_ro_stub:",
+    "mov x8, #{exit}",
+    "mov x0, #0",
+    "svc #0",
+    "2:",
+    "b 2b",
+    ".popsection",
+    exit = const sys::SyscallNumber::Exit as u64,
+);
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    ".pushsection .rodata.exec_ro_stub, \"a\", @progbits",
+    ".balign 4",
+    ".global exec_ro_stub",
+    "exec_ro_stub:",
+    "li a7, {exit}",
+    "li a0, 0",
+    "ecall",
+    "2:",
+    "j 2b",
+    ".popsection",
+    exit = const sys::SyscallNumber::Exit as u64,
+);
+
+extern "C" {
+    /// First byte of the stub above. Declared as data: this program never
+    /// calls it, it takes its address.
+    static exec_ro_stub: u8;
+}
 
 /// TUNING: ticks (10 ms each) the aarch64 `fp-fill` mode keeps rewriting
 /// the FP/SIMD registers while yielding. Longer than the probe's own
@@ -356,6 +422,7 @@ fn execute(mode: u8) {
             };
             core::hint::black_box(&idtr);
         }
+        MODE_EXEC_RO => exec_ro(),
         _ => unknown_mode(),
     }
 }
@@ -398,13 +465,14 @@ fn execute(mode: u8) {
                 core::arch::asm!("fmv.d.x ft0, zero", out("ft0") _, options(nomem, nostack, preserves_flags))
             };
         }
+        MODE_EXEC_RO => exec_ro(),
         _ => unknown_mode(),
     }
 }
 
-/// Run the aarch64 sequence `mode` names. Both modes end in `exit`; the
-/// function returns only for an unknown mode's `unknown_mode`, which does
-/// not return either.
+/// Run the aarch64 sequence `mode` names. Every mode ends in `exit` or in
+/// the fault it is reaped for; the function returns only for an unknown
+/// mode's `unknown_mode`, which does not return either.
 #[cfg(target_arch = "aarch64")]
 fn execute(mode: u8) {
     match mode {
@@ -428,6 +496,7 @@ fn execute(mode: u8) {
             sys::print(b"\r\n");
             sys::exit(nonzero);
         }
+        MODE_EXEC_RO => exec_ro(),
         _ => unknown_mode(),
     }
 }
@@ -517,6 +586,28 @@ fn print_ticks(prefix: &[u8], ticks: u64) {
     sys::print(prefix);
     sys::print(&digits[i..]);
     sys::print(b" tick(s)\r\n");
+}
+
+/// The `exec-ro` mode: branch to [`exec_ro_stub`] in read-only data. On a
+/// correct kernel the instruction fetch faults and the program is reaped;
+/// on one that maps read-only data executable the stub runs and the
+/// program exits 0.
+fn exec_ro() -> ! {
+    sys::print(b"[REGRESS-VICTIM] branch into read-only data\r\n");
+    let stub = core::ptr::addr_of!(exec_ro_stub);
+    // SAFETY: deliberately faults: the target page is mapped without
+    // execute permission on a correct kernel. If it is executable, the
+    // bytes there are a complete `exit(0)` in libsys's syscall convention
+    // followed by a branch to itself, so control never comes back and no
+    // register or stack state of this function is used again (`noreturn`).
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("jmp {stub}", stub = in(reg) stub, options(noreturn, nostack));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("br {stub}", stub = in(reg) stub, options(noreturn, nostack));
+        #[cfg(target_arch = "riscv64")]
+        core::arch::asm!("jr {stub}", stub = in(reg) stub, options(noreturn, nostack));
+    }
 }
 
 fn unknown_mode() -> ! {
