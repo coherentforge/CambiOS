@@ -45,6 +45,14 @@ pub use riscv64::*;
 #[path = "riscv64/entry_branch.rs"]
 pub mod riscv64_entry_branch;
 
+/// The aarch64 interrupt classifier `timer_isr_inner` acts on: pure logic
+/// with no backend dependency, declared here for the same reason as
+/// `riscv64_entry_branch` (CI's test host is x86_64). The aarch64 backend
+/// reaches it through this path.
+#[cfg(any(target_arch = "aarch64", test))]
+#[path = "aarch64/irq_class.rs"]
+pub mod aarch64_irq_class;
+
 // ============================================================================
 // Portable TLB shootdown wrapper
 // ============================================================================

@@ -61,10 +61,16 @@ fn current_cpu_index() -> usize {
     cpu_id as usize
 }
 
+/// HARDWARE: `ICC_IAR1_EL1.INTID` is bits [23:0]. Bits [63:24] are RES0,
+/// and a CPU interface that implements 16-bit IDs reads bits [23:16] as
+/// RES0 too (Arm IHI 0069H.b, `ICC_IAR1_EL1`, p. 12-255).
+const IAR_INTID_MASK: u64 = 0x00FF_FFFF;
+
 /// Acknowledge the highest-priority pending interrupt.
 ///
-/// Returns the INTID (0-1019 for valid interrupts, 1023 = spurious).
-/// Saves the INTID per-CPU for the subsequent `write_eoi()` call.
+/// Returns the INTID, masked to its field (0-1019 for valid interrupts,
+/// 1020-1023 special, 1023 = spurious). Saves it per-CPU for the
+/// subsequent `write_eoi()` call.
 ///
 /// # Safety
 /// Must be called from an interrupt handler context at EL1.
@@ -79,7 +85,8 @@ pub unsafe fn acknowledge_irq() -> u32 {
             options(nostack, nomem),
         );
     }
-    let id = intid as u32;
+    // The mask leaves at most 24 bits, so the narrowing loses nothing.
+    let id = (intid & IAR_INTID_MASK) as u32;
     let cpu = current_cpu_index();
     LAST_IAR[cpu].store(id, Ordering::Relaxed);
     id
@@ -365,7 +372,11 @@ struct GicrSgiFrame {
     _reserved_084_100: [u8; 0x0100 - 0x0084],
     /// 0x0100 - SGI/PPI Interrupt Set-Enable (one bit per INTID 0..31).
     isenabler0: ReadWrite<u32>,
-    _reserved_104_400: [u8; 0x0400 - 0x0104],
+    _reserved_104_180: [u8; 0x0180 - 0x0104],
+    /// 0x0180 - SGI/PPI Interrupt Clear-Enable (one bit per INTID 0..31;
+    /// write 1 to disable). Arm IHI 0069H.b § 12.11.5.
+    icenabler0: ReadWrite<u32>,
+    _reserved_184_400: [u8; 0x0400 - 0x0184],
     /// 0x0400 - SGI/PPI Interrupt Priority (one byte per INTID 0..31).
     ipriorityr: [ReadWrite<u8>; 32],
     _reserved_420_d00: [u8; 0x0D00 - 0x0420],
@@ -376,6 +387,7 @@ struct GicrSgiFrame {
 
 const _: () = assert!(core::mem::offset_of!(GicrSgiFrame, igroupr0) == 0x0080);
 const _: () = assert!(core::mem::offset_of!(GicrSgiFrame, isenabler0) == 0x0100);
+const _: () = assert!(core::mem::offset_of!(GicrSgiFrame, icenabler0) == 0x0180);
 const _: () = assert!(core::mem::offset_of!(GicrSgiFrame, ipriorityr) == 0x0400);
 const _: () = assert!(core::mem::offset_of!(GicrSgiFrame, igrpmodr0) == 0x0D00);
 const _: () = assert!(core::mem::size_of::<GicrSgiFrame>() == 0x10000);
@@ -396,6 +408,7 @@ const _: () = assert!(core::mem::size_of::<GicrFrame>() == 0x20000);
 const _: () = assert!(core::mem::offset_of!(GicrFrame, rd.waker) == 0x00014);
 const _: () = assert!(core::mem::offset_of!(GicrFrame, sgi.igroupr0) == 0x10080);
 const _: () = assert!(core::mem::offset_of!(GicrFrame, sgi.isenabler0) == 0x10100);
+const _: () = assert!(core::mem::offset_of!(GicrFrame, sgi.icenabler0) == 0x10180);
 const _: () = assert!(core::mem::offset_of!(GicrFrame, sgi.ipriorityr) == 0x10400);
 const _: () = assert!(core::mem::offset_of!(GicrFrame, sgi.igrpmodr0) == 0x10D00);
 
@@ -624,6 +637,48 @@ pub unsafe fn disable_spi(intid: u32) {
     // SAFETY: the GICD was initialized (ADR-036 § 3). One construction.
     let regs = unsafe { gicd() };
     regs.icenabler[reg_idx].write(bit);
+}
+
+/// Disable `intid` for this CPU wherever it is enabled: an SGI or PPI
+/// (0..32) in this CPU's redistributor, an SPI (32..1020) in the
+/// distributor. Returns whether a register covers the ID; a special INTID
+/// or an LPI, which this kernel never enables, returns false.
+///
+/// Nothing here waits for the write to take effect (`RWP`), so a
+/// level-triggered source may be signalled once more; it arrives at the
+/// same handler arm and is disabled again.
+///
+/// # Safety
+/// Must be called from an interrupt handler at EL1, on the CPU whose
+/// redistributor is meant, after the GICD was initialized.
+pub unsafe fn disable_irq(intid: u32) -> bool {
+    match intid {
+        0..=31 => {
+            let cpu = current_cpu_index() as u32;
+            if cpu >= GICR_MAPPED_CPUS.load(Ordering::Acquire) {
+                return false;
+            }
+            // SAFETY: `cpu` is below the mapped count just loaded with
+            // Acquire, so `map_redistributors` mapped its frame (the
+            // `init_redistributor` argument, ADR-036 § 3). One construction.
+            let frame = unsafe { gicr(cpu) };
+            frame.sgi.icenabler0.write(1u32 << intid);
+            true
+        }
+        32..=1019 => {
+            // SAFETY: the caller upholds that the GICD was initialized
+            // (ADR-036 § 3). One construction.
+            let regs = unsafe { gicd() };
+            match regs.icenabler.get((intid / 32) as usize) {
+                Some(reg) => {
+                    reg.write(1u32 << (intid % 32));
+                    true
+                }
+                None => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Set the trigger mode for an SPI (level or edge).

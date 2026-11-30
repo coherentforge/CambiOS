@@ -116,6 +116,9 @@ Timer interrupt fires (vector 32 on x86_64, PPI 30 on AArch64)
     │
     ▼
 arch-specific ASM stub: save all registers into SavedContext on the kernel stack
+    │   (aarch64: every IRQ arrives here; timer_isr_inner acknowledges first and classifies
+    │    the INTID: only PPI 30 continues below, a spurious ID returns at once, any other
+    │    ID is disabled and completed)
     │
     ▼
 on_timer_isr(current_rsp) → (new_rsp, Option<ContextSwitchHint>)

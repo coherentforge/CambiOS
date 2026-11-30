@@ -229,6 +229,7 @@ pub mod gdt {
     }
 }
 
+use crate::arch::aarch64_irq_class::IrqKind;
 use crate::scheduler::CpuContext;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -1043,10 +1044,36 @@ fn debug_log_context_switch(current_sp: u64, new_sp: u64) {
 /// Returns the SP to restore from — same value if no switch, or a different
 /// task's SavedContext SP if a context switch is needed.
 ///
-/// Delegates portable tick/schedule logic to `scheduler::on_timer_isr()`,
-/// then performs AArch64-specific post-switch work (SP_EL1, TTBR0_EL1, GIC EOI).
+/// Every IRQ vector entry reaches this function through `timer_isr_stub`.
+/// It acknowledges the interrupt first and acts on what it is
+/// (`irq_class::classify`): only the timer's interrupt runs the scheduler,
+/// so only that arm can return another task's frame, and it returns the
+/// frame its switch hint names. A spurious ID returns the interrupted
+/// frame having done nothing; any other ID is disabled and completed.
 #[unsafe(no_mangle)]
 extern "C" fn timer_isr_inner(current_sp: u64) -> u64 {
+    // Acknowledge first (ICC_IAR1_EL1, masked to the INTID field): what
+    // the interrupt is decides whether the scheduler runs at all.
+    // SAFETY: We are in an IRQ handler at EL1.
+    let intid = unsafe { gic::acknowledge_irq() };
+    match crate::arch::aarch64_irq_class::classify(intid, timer::TIMER_PPI_INTID) {
+        IrqKind::Timer => timer_tick(current_sp),
+        IrqKind::Spurious => {
+            note_spurious_irq();
+            current_sp
+        }
+        IrqKind::Other(id) => {
+            quiesce_unexpected_irq(id);
+            current_sp
+        }
+    }
+}
+
+/// The timer's interrupt, acknowledged: tick and schedule, apply the
+/// switch hint if there is one, count the tick, rearm the timer, complete
+/// the interrupt. One exit, which returns the frame of the task the
+/// scheduler made current (the interrupted one when there was no switch).
+fn timer_tick(current_sp: u64) -> u64 {
     let (new_sp, hint) = crate::scheduler::on_timer_isr(current_sp);
 
     // Debug diagnostic: log first few context switches (debug builds only).
@@ -1097,25 +1124,17 @@ extern "C" fn timer_isr_inner(current_sp: u64) -> u64 {
         }
     }
 
-    // Acknowledge the interrupt (read ICC_IAR1_EL1 to get INTID).
-    // GICv3 requires acknowledge before EOI — without this, the interrupt
-    // stays active and the GIC won't deliver the next one.
-    // SAFETY: We are in an IRQ handler at EL1.
-    let intid = unsafe { gic::acknowledge_irq() };
-
     // Per-CPU timer-ISR tick bump. The counter is a portable SMP
     // diagnostic — zero entries at cpu > 0 after BSP has dispatched
-    // APs indicate PPI 30 is not being delivered to that CPU. Only
-    // count real timer firings (PPI 30), not spurious reads.
-    if intid == timer::TIMER_PPI_INTID {
-        // SAFETY: we are in the timer ISR at EL1 with TPIDR_EL1 set to
-        // this CPU's PerCpu block (init_bsp / init_ap ran before IRQs
-        // unmasked). Reading cpu_id is a volatile load from that block.
-        let cpu = unsafe { percpu::current_percpu().cpu_id() } as usize;
-        if cpu < crate::MAX_CPUS {
-            crate::PER_CPU_TIMER_TICKS[cpu]
-                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        }
+    // APs indicate PPI 30 is not being delivered to that CPU. This arm
+    // runs only for PPI 30, so every count is a real timer firing.
+    // SAFETY: we are in the timer ISR at EL1 with TPIDR_EL1 set to
+    // this CPU's PerCpu block (init_bsp / init_ap ran before IRQs
+    // unmasked). Reading cpu_id is a volatile load from that block.
+    let cpu = unsafe { percpu::current_percpu().cpu_id() } as usize;
+    if cpu < crate::MAX_CPUS {
+        crate::PER_CPU_TIMER_TICKS[cpu]
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 
     // Rearm the timer for the next period (ARM Generic Timer is one-shot countdown)
@@ -1130,12 +1149,62 @@ extern "C" fn timer_isr_inner(current_sp: u64) -> u64 {
         gic::write_eoi();
     }
 
-    // Spurious interrupt (INTID 1023): return without context switch
-    if intid >= 1020 {
-        return current_sp;
-    }
-
     new_sp
+}
+
+/// Spurious acknowledges seen by each CPU: a diagnostic count. The first
+/// one on a CPU prints a line, so the path the spurious-interrupt return
+/// bug hid in is never silent again.
+static SPURIOUS_IRQS: [AtomicU64; crate::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::MAX_CPUS];
+
+/// A special INTID was acknowledged: nothing is pending, so there is
+/// nothing to complete (a write of a special INTID to `ICC_EOIR1_EL1` is
+/// ignored, Arm IHI 0069H.b § 12.2.10), no tick to count and no timer to
+/// rearm. Count it.
+fn note_spurious_irq() {
+    // SAFETY: IRQ handler at EL1; TPIDR_EL1 is this CPU's PerCpu block
+    // (init_bsp / init_ap ran before IRQs were unmasked).
+    let cpu = unsafe { percpu::current_percpu().cpu_id() } as usize;
+    if let Some(count) = SPURIOUS_IRQS.get(cpu) {
+        if count.fetch_add(1, Ordering::Relaxed) == 0 {
+            crate::io::try_print(format_args!(
+                "[IRQ] spurious interrupt ID on CPU {}: nothing acknowledged, no EOI, no tick (counted; first on this CPU)\n",
+                cpu
+            ));
+        }
+    }
+}
+
+/// An interrupt ID nothing on aarch64 handles at interrupt level: disable
+/// it, complete it, report it. Disabling before the EOI is what stops a
+/// level-triggered source from re-pending the moment it is completed (the
+/// x86_64 stray-line rule, platform-gotchas). A disabled source arrives
+/// again only after something enables it (`SYS_WAIT_IRQ`'s `enable_spi`),
+/// or once more if it was signalled before the disable took effect, so
+/// each report line is bounded by one enable.
+///
+/// Deferred: a device arm that wakes a `SYS_WAIT_IRQ` waiter; an SPI a
+/// driver enabled that way is disabled here on first delivery, waking no one.
+/// Why: no aarch64 driver waits that way; an unwoken source must not re-pend.
+/// Revisit when: an aarch64 driver registers an interrupt through
+/// `SYS_WAIT_IRQ`; the arm then wakes its `IoWait` waiter (ADR-041 Open Problems).
+fn quiesce_unexpected_irq(intid: u32) {
+    // SAFETY: IRQ handler at EL1 on this CPU; the GICD and this CPU's
+    // redistributor were initialized before IRQs were unmasked.
+    let disabled = unsafe { gic::disable_irq(intid) };
+    // SAFETY: We are in an IRQ handler after acknowledge_irq().
+    unsafe {
+        gic::write_eoi();
+    }
+    // SAFETY: as above; TPIDR_EL1 is this CPU's PerCpu block.
+    let cpu = unsafe { percpu::current_percpu().cpu_id() };
+    crate::io::try_print(format_args!(
+        "[IRQ] unexpected INTID {} on CPU {}: {}, EOI'd, no tick\n",
+        intid,
+        cpu,
+        if disabled { "disabled" } else { "no enable register covers it" }
+    ));
 }
 
 /// The frame check at a return to EL0 failed: the frame about to be
