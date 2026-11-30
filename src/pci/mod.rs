@@ -552,12 +552,15 @@ pub unsafe fn init_ecam(phys_base: u64, size: u64) -> Result<(), &'static str> {
             // Idempotent: if a prior call already mapped this page, map_page
             // reports AlreadyMapped — tolerate it; any other error is fatal.
             // map_page (a safe fn) walks/installs intermediate tables via the
-            // frame allocator and writes one device-memory leaf descriptor.
+            // frame allocator and writes one device-memory leaf descriptor:
+            // `kernel_mmio()` selects Device-nGnRnE. Configuration space is
+            // device registers, and a normal (cacheable) mapping of them is
+            // one QEMU tolerates and real hardware does not.
             match crate::memory::paging::map_page(
                 &mut pt,
                 virt_base + off,
                 phys_base + off,
-                crate::memory::paging::flags::kernel_rw(),
+                crate::memory::paging::flags::kernel_mmio(),
                 &mut fa,
             ) {
                 Ok(()) => {}
