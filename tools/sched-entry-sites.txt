@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2024-2026 Jason Ricca and CambiOS contributors
+#
+# The sites ADR-001 § Task Migration relies on, checked by
+# `make check-sched-entries` (tools/check-sched-entries.py, whose
+# docstring says what counts as a site). One line per site:
+# <file>:<enclosing function>:<name>.
+#
+# Edited by hand only, after re-reading that section and confirming the
+# site keeps the constraint its name carries:
+#   note_entry: one per scheduler entry, first under the CPU's own
+#     scheduler lock, at most one switch decision after it.
+#   on_timer_isr / on_resched_ipi / on_voluntary_yield: named only by a
+#     path that keeps interrupts masked from the call to the stack switch
+#     onto the frame it returns, never by a trap that ignores the mask.
+
+# The clears: one in each entry point.
+src/scheduler/mod.rs:on_timer_isr:note_entry
+src/scheduler/mod.rs:on_resched_ipi:note_entry
+src/scheduler/mod.rs:on_voluntary_yield:note_entry
+
+# The callers: the timer and reschedule interrupts (masked by the trap
+# entry) and the yield trampolines' inner halves (masked by `cli` /
+# `msr daifset, #2` / `csrci sstatus, 2` before the call).
+src/arch/aarch64/mod.rs:timer_tick:on_timer_isr
+src/arch/aarch64/mod.rs:yield_inner:on_voluntary_yield
+src/arch/riscv64/mod.rs:timer_isr_inner:on_timer_isr
+src/arch/riscv64/mod.rs:yield_inner:on_voluntary_yield
+src/arch/x86_64/mod.rs:resched_isr_inner:on_resched_ipi
+src/arch/x86_64/mod.rs:timer_isr_inner:on_timer_isr
+src/arch/x86_64/mod.rs:yield_inner:on_voluntary_yield

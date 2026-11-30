@@ -41,10 +41,10 @@ pub struct ContextSwitchHint {
 /// Only [`Scheduler::note_entry`] makes one (private field, neither Clone
 /// nor Copy) and each switch decision consumes one: no decision without a
 /// clear of `Scheduler::leaving` before it, no clear spent on two. Not in
-/// the type, and kept by how the three entry points (`on_timer_isr`,
-/// `on_resched_ipi`, `on_voluntary_yield`) are written: one `note_entry`
-/// per entry, first under the lock of the CPU's own scheduler, spent
-/// before that hold ends. A second `note_entry` in one entry compiles.
+/// the type: one `note_entry` per entry, first under the lock of the CPU's
+/// own scheduler, spent before that hold ends. The three entry points
+/// (`on_timer_isr`, `on_resched_ipi`, `on_voluntary_yield`) are written
+/// so; a second call compiles, and `make check-sched-entries` fails on it.
 pub struct SchedulerEntry {
     _private: (),
 }

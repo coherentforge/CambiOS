@@ -168,6 +168,8 @@ jobs:
         run: make check-boot-panics
       - name: check-fail-open (enforcement fails closed, ADR-006)
         run: make check-fail-open
+      - name: check-sched-entries (scheduler entry sites, ADR-001 § Task Migration)
+        run: make check-sched-entries
       - name: check-doc-refs (ASSUMPTIONS.md source line refs)
         run: make check-doc-refs
       - name: check-lists (build lists agree across files)
