@@ -515,9 +515,10 @@ pub mod flags {
     /// Kernel code: present, readable (no writable, no user)
     pub const KERNEL_RO: PageTableFlags = PageTableFlags::PRESENT;
 
-    /// Kernel data: present, writable
+    /// Kernel data: present, writable, never executable. aarch64 sets
+    /// PXN and riscv64 leaves X clear for the same constructor.
     pub fn kernel_rw() -> PageTableFlags {
-        PageTableFlags::PRESENT | PageTableFlags::WRITABLE
+        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE
     }
 
     /// User code: present, user-accessible, readable and executable, not
@@ -646,6 +647,15 @@ mod tests {
         for f in [flags::KERNEL_RO, flags::kernel_rw(), flags::kernel_mmio()] {
             assert!(!entry_permits_user(f, Read));
             assert!(!entry_permits_user(f, Write));
+        }
+    }
+
+    #[test]
+    fn writable_kernel_entries_are_never_executable() {
+        // W^X in ring 0: kernel data and device registers are not code.
+        for f in [flags::kernel_rw(), flags::kernel_mmio()] {
+            assert!(f.contains(PageTableFlags::WRITABLE));
+            assert!(f.contains(PageTableFlags::NO_EXECUTE));
         }
     }
 
