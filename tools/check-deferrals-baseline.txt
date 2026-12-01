@@ -70,12 +70,12 @@ docs/manuals/03-signature-chain.md:67:placeholder
 docs/review-protocol.md:77:deferred
 docs/storage-planning.md:42:deferred
 src/arch/aarch64/gic.rs:138:deferred
-src/arch/aarch64/mod.rs:170:placeholder
-src/arch/aarch64/mod.rs:172:placeholder
-src/arch/aarch64/mod.rs:174:placeholder
-src/arch/aarch64/mod.rs:176:placeholder
-src/arch/aarch64/mod.rs:535:placeholder
-src/arch/aarch64/mod.rs:1343:eventually
+src/arch/aarch64/mod.rs:219:placeholder
+src/arch/aarch64/mod.rs:221:placeholder
+src/arch/aarch64/mod.rs:223:placeholder
+src/arch/aarch64/mod.rs:225:placeholder
+src/arch/aarch64/mod.rs:584:placeholder
+src/arch/aarch64/mod.rs:1396:eventually
 src/arch/riscv64/mod.rs:119:placeholder
 src/arch/riscv64/mod.rs:121:placeholder
 src/arch/riscv64/mod.rs:123:placeholder
@@ -99,7 +99,7 @@ src/microkernel/main.rs:1065:for-now
 src/microkernel/main.rs:1171:for-now
 src/microkernel/main.rs:2208:deferred
 src/microkernel/main.rs:2237:deferred
-src/microkernel/main.rs:2610:for-now
+src/microkernel/main.rs:2616:for-now
 src/platform/mod.rs:334:for-now
 src/process.rs:1327:deferred
 src/process.rs:1328:deferred

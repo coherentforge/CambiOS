@@ -2485,17 +2485,21 @@ unsafe extern "C" fn ap_entry(cpu: &limine::mp::Cpu) -> ! {
     AP_READY_COUNT.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     cambios_core::ONLINE_CPU_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
 
-    // Step 9: Set SP_EL1 and enable IRQs
-    // Set SP_EL1 = current AP stack for exception entry
-    // SAFETY: the SPSel toggle is valid at EL1, the current SP is this
-    // AP's Limine-provided stack (valid kernel memory), and IRQs are
-    // still masked, so no exception can enter on a half-set SP_EL1.
+    // Step 9: move onto SP_EL1 and enable IRQs.
+    // From here on this AP runs on SP_EL1, at the current SP, so each
+    // interrupt frame lands below the live frames of whatever the idle
+    // loop is calling (the reasoning is at the same toggle in
+    // `microkernel_loop`).
+    // SAFETY: the SPSel toggle is valid at EL1; the current SP is this
+    // AP's Limine-provided stack (valid kernel memory) and stays the stack
+    // in use, with the same value, so every SP-relative address the
+    // compiler holds is unchanged; IRQs are still masked, so no exception
+    // can enter on a half-set SP_EL1.
     unsafe {
         core::arch::asm!(
             "mov {tmp}, sp",
             "msr spsel, #1",
             "mov sp, {tmp}",
-            "msr spsel, #0",
             tmp = out(reg) _,
             options(nostack),
         );
@@ -2509,6 +2513,8 @@ unsafe extern "C" fn ap_entry(cpu: &limine::mp::Cpu) -> ! {
     }
 
     loop {
+        // Every resume of this loop must still be on SP_EL1 (step 9).
+        cambios_core::arch::aarch64::halt_unless_on_sp_el1();
         // ADR-034 §3: drain this CPU's deferred-reclaim queue.
         cambios_core::reaper::drain_local();
         cambios_core::wfi();
@@ -2826,17 +2832,25 @@ fn microkernel_loop() -> ! {
         // Rearm the timer so the first tick fires cleanly.
         // SAFETY: Timer is initialized; writing CNTP_TVAL_EL0 is valid at EL1.
         unsafe { cambios_core::arch::aarch64::timer::rearm(); }
-        // Set SP_EL1 = current kernel stack so the first timer ISR has a
-        // valid stack. Exception entry forces SPSel=1 → SP = SP_EL1.
-        // Uses SPSel toggle because QEMU traps `msr sp_el1`.
+        // From here on this loop runs on SP_EL1, at the current SP. An
+        // exception taken at EL1 builds its frame on SP_EL1, below the value
+        // SP_EL1 holds when it is taken; only for code on SP_EL1 itself is
+        // that value its own SP, so the frame lands below the live frames
+        // of whatever this loop is calling. Left on SP_EL0, every interrupt
+        // frame went at this loop-entry SP, over the frame of the callee in
+        // progress (an EL1 data abort under a probe, 2026-11-30). SP_EL1 is
+        // set through the SPSel toggle because `msr sp_el1` is not
+        // available at EL1.
         // SAFETY: SPSel toggle is valid at EL1. The current SP (boot stack)
-        // is valid kernel memory. No interrupts are active yet.
+        // is valid kernel memory and stays the stack in use, with the same
+        // value, so every SP-relative address the compiler holds is
+        // unchanged. IRQs are still masked, so no exception enters while
+        // SPSel changes.
         unsafe {
             core::arch::asm!(
                 "mov {tmp}, sp",         // tmp = current SP (SP_EL0 = boot stack)
-                "msr spsel, #1",         // SP = SP_EL1
-                "mov sp, {tmp}",         // SP_EL1 = boot stack
-                "msr spsel, #0",         // SP = SP_EL0 (back)
+                "msr spsel, #1",         // SP = SP_EL1 ...
+                "mov sp, {tmp}",         // ... = the boot stack, from here on
                 tmp = out(reg) _,
                 options(nostack),
             );
@@ -2858,6 +2872,11 @@ fn microkernel_loop() -> ! {
     let mut smp_diag_printed: bool = false;
 
     loop {
+        // Every resume of this loop must still be on SP_EL1 (the SPSel
+        // toggle above).
+        #[cfg(target_arch = "aarch64")]
+        cambios_core::arch::aarch64::halt_unless_on_sp_el1();
+
         let ticks = Timer::get_ticks();
 
         // Periodic invariant verification (every ~60 seconds)

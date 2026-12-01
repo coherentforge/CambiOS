@@ -72,6 +72,55 @@ pub fn interrupts_enabled() -> bool {
     false
 }
 
+/// Halt this CPU with a report unless it runs on SP_EL1 (SPSel = 1).
+///
+/// An exception taken at EL1 builds its frame on SP_EL1, below the value
+/// SP_EL1 holds when the exception is taken. Only for code that runs on
+/// SP_EL1 is that value its own stack pointer, so the frame lands below
+/// the code's live frames; code on SP_EL0 has every interrupt frame
+/// written wherever SP_EL1 was last left, over whatever lives there. The
+/// idle loops call this at each wakeup. A kernel invariant broken is a
+/// decision, not a continue (ADR-040 § 4 shape): report and halt.
+#[cfg(target_os = "none")]
+pub fn halt_unless_on_sp_el1() {
+    let spsel: u64;
+    // SAFETY: mrs is a pure read of SPSel, valid at EL1; no memory
+    // operands, NZCV untouched.
+    unsafe {
+        core::arch::asm!(
+            "mrs {0}, spsel",
+            out(reg) spsel,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    if spsel & 1 != 0 {
+        return;
+    }
+    // SAFETY: daifset #2 masks IRQ at EL1, so no interrupt frame is written
+    // over this report's own frames while it prints. Never unmasked again:
+    // `halt` follows.
+    unsafe { core::arch::asm!("msr daifset, #2", options(nomem, nostack)); }
+    // SAFETY: TPIDR_EL1 is set on every CPU before it reaches an idle loop.
+    let cpu = unsafe { percpu::current_percpu().cpu_id() };
+    let sp: u64;
+    // SAFETY: a pure read of the stack pointer in use (SP_EL0 here).
+    unsafe {
+        core::arch::asm!(
+            "mov {0}, sp",
+            out(reg) sp,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    // Called from an idle loop, never from a handler, so any console
+    // holder runs on another CPU and makes progress: a blocking print,
+    // so the report is not dropped on contention.
+    crate::println!(
+        "\n!!! KERNEL FAULT !!!\n  Type: idle loop on SP_EL0 (SPSel = 0): interrupt frames land wherever SP_EL1 was left\n  CPU: {}\n  SP: {:#x}\n",
+        cpu, sp
+    );
+    crate::halt()
+}
+
 /// Save the current interrupt state and mask IRQs (DAIF.I set).
 ///
 /// Returns an opaque token (the pre-mask DAIF) to pass to [`irq_restore`].
@@ -810,8 +859,12 @@ core::arch::global_asm!(
     // =================================================================
     ".global sync_el1_stub",
     "sync_el1_stub:",
-    // Exception entry forces SPSel=1. Switch back to SPSel=0 to use
-    // SP_EL0 (the kernel stack that was active before the fault).
+    // Exception entry forces SPSel=1. Switch to SPSel=0 to use SP_EL0,
+    // the stack that was active for a fault taken from EL1t: boot code,
+    // which runs on SP_EL0 until each CPU's idle loop moves to SP_EL1.
+    // A fault taken from EL1h (the idle loops, syscall handlers) is also
+    // routed here, and its report runs on SP_EL0 as well, a stack that
+    // context does not use; fault_el1_inner does not return.
     "msr spsel, #0",
     // Save a few registers for the Rust handler arguments
     "stp x29, x30, [sp, #-16]!",
