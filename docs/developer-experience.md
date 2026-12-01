@@ -1,5 +1,7 @@
 # CambiOS Developer Experience
 
+> **Read this as the April 2026 design, not as current state.** [ADR-037](adr/037-native-app-framework.md) is the decision that replaced Layers 1 and 2 below, and it is built. The names here predate it: `archos-sys` and `cambios-sys` became [`user/libsys/`](../user/libsys/) (with `user/libsys-rt/`), and `cambios-service` became `user/libipc/` with the `service_main!` macro; the shapes differ in places, and where they do the ADR and the code are right. The "What Exists Today" table is from April and is not maintained; [STATUS.md](../STATUS.md) is. Read Layers 3 to 5 against ADR-037 before building on them.
+
 ## Thesis
 
 CambiOS's strength is architectural: services communicate via IPC, capabilities express permissions, everything is content-addressed and signed. But architecture alone doesn't attract developers. *Experience* does.

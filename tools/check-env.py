@@ -10,7 +10,10 @@ Three tiers, each named by the make targets it gates:
           commit hooks. A missing item here is the exit code.
   image   building boot images and booting them under QEMU
           (`make iso`, `make run-quiet`, `make run-aarch64`, ...).
-  extra   proofs (`make verify-all`) and fuzzing (`make fuzz-build`).
+  extra   proofs (`make verify-all`), fuzzing (`make fuzz-build`), and
+          the code-navigation aids an agent uses: the rust-analyzer
+          MCP (Model Context Protocol) server `.mcp.json` configures,
+          and the gitignored `.symbols` index `make symbols` writes.
 
 Nothing here installs anything, and nothing here starts a toolchain
 download: the pinned toolchain is looked up with `rustup toolchain list`,
@@ -41,6 +44,7 @@ if sys.version_info < (3, 11):
     sys.exit(1)
 
 import tomllib  # noqa: E402
+from datetime import date  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _lists  # noqa: E402
@@ -267,6 +271,27 @@ def main():
             x86_runner("extra", fuzz_target, host, "`make fuzz-syscall-dispatcher`")
     tool("extra", "c++", "`make fuzz-build` (libfuzzer-sys compiles libFuzzer from C++ source)",
          "xcode-select --install" if IS_MAC else "install the `g++` package (Debian/Ubuntu name)")
+
+    print("\nnavigation: the rust-analyzer MCP server in .mcp.json, and `make symbols`")
+    # rustup installs a `rust-analyzer` proxy that fails when the
+    # component is absent, so presence on PATH is not enough: run it.
+    status, v = run("rust-analyzer", "--version")
+    if status == 0 and v:
+        ok("rust-analyzer", v.splitlines()[0][:70])
+    else:
+        missing("extra", "rust-analyzer", "the MCP server .mcp.json configures runs it",
+                "rustup component add rust-analyzer")
+    if shutil.which("mcp-rust-analyzer"):
+        ok("mcp-rust-analyzer")
+    else:
+        missing("extra", "mcp-rust-analyzer", "the code-navigation tools .mcp.json configures",
+                "install it once per machine: CLAUDE.md § Code Navigation")
+    symbols = ROOT / ".symbols"
+    if symbols.is_file():
+        ok(".symbols", f"written {date.fromtimestamp(symbols.stat().st_mtime)}; `make symbols` refreshes it")
+    else:
+        missing("extra", ".symbols", "the symbol index (gitignored, so a fresh clone has none)",
+                "make symbols")
 
     print()
     if missing_needed:

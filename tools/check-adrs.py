@@ -8,16 +8,25 @@ Walks docs/adr/*.md, extracts every "ADR-NNN" reference from ADR
 content, verifies the referenced file exists, and flags references to
 ADRs marked as Superseded. Also detects duplicate ADR numbers.
 
+Also checks CLAUDE.md's "Required Reading by Subsystem" section names
+every ADR whose status is not Superseded or Stale. The Stop-and-Ask
+Gate's "unread subsystem" bullet is checked against that map, so an
+ADR the map never names is a subsystem with nothing to check: ten ADRs
+and the whole network stack were missing from it before this check
+(2026-12-01). A missing section is an error, not a pass.
+
 Regenerates docs/adr/INDEX.md from scanned metadata on every run.
 
 Exit status:
-  0 — all references resolve cleanly
-  1 — one or more stale or invalid references found
+  0 — all references resolve cleanly and the reading map is complete
+  1 — one or more stale or invalid references found, or an ADR the
+      reading map does not name
   2 — ADR directory missing or unreadable
 
-Scope: this lint covers ADR-to-ADR references only. References from
-CLAUDE.md, STATUS.md, or other project docs are out of scope; if they
-develop drift problems, extend this tool rather than adding a second.
+Scope: ADR-to-ADR references, and the reading map's coverage of the
+ADR set. Other references from CLAUDE.md, STATUS.md or other project
+docs are out of scope; if they develop drift problems, extend this
+tool rather than adding a second.
 """
 
 import re
@@ -27,6 +36,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 ADR_DIR = ROOT / "docs" / "adr"
 INDEX_PATH = ADR_DIR / "INDEX.md"
+CLAUDE_MD = ROOT / "CLAUDE.md"
+READING_MAP_HEADING = "## Required Reading by Subsystem"
 
 ADR_FILE_RE = re.compile(r"^(\d{3})-.*\.md$")
 REF_RE = re.compile(r"ADR-(\d{3})")
@@ -94,6 +105,39 @@ def check_refs(adrs):
     return errors
 
 
+def reading_map_section(claude_md_text):
+    """Return the text of the reading-map section (its heading up to the
+    next `## ` heading), or None when the heading is absent."""
+    start = claude_md_text.find("\n" + READING_MAP_HEADING + "\n")
+    if start < 0:
+        return None
+    body_start = start + len(READING_MAP_HEADING) + 2
+    end = claude_md_text.find("\n## ", body_start)
+    return claude_md_text[body_start:] if end < 0 else claude_md_text[body_start:end]
+
+
+def check_reading_map(adrs, claude_md_text):
+    """Flag every ADR, other than a Superseded or Stale one, that the
+    reading map does not name. Pure: returns a list of error strings."""
+    section = reading_map_section(claude_md_text)
+    if section is None:
+        return [f"CLAUDE.md: no '{READING_MAP_HEADING}' section; "
+                f"the reading-map check cannot run"]
+    named = set(REF_RE.findall(section))
+    errors = []
+    for a in adrs:
+        status = a["status"].lower()
+        if status.startswith("superseded") or status.startswith("stale"):
+            continue
+        if a["num"] not in named:
+            errors.append(
+                f"CLAUDE.md {READING_MAP_HEADING[3:]}: ADR-{a['num']} "
+                f"({a['path'].name}) is not named; add it to the row for "
+                f"its subsystem, or to the list below the table"
+            )
+    return errors
+
+
 def regenerate_index(adrs):
     """Rewrite docs/adr/INDEX.md from scanned metadata."""
     lines = [
@@ -127,6 +171,12 @@ def main():
         return 2
     adrs = scan()
     errors = check_refs(adrs)
+    try:
+        claude_md_text = CLAUDE_MD.read_text(encoding="utf-8")
+    except OSError as e:
+        errors.append(f"CLAUDE.md unreadable ({e}); the reading-map check cannot run")
+    else:
+        errors.extend(check_reading_map(adrs, claude_md_text))
     regenerate_index(adrs)
     if errors:
         print(f"ADR check found {len(errors)} issue(s):", file=sys.stderr)

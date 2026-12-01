@@ -57,7 +57,7 @@ Never suggest adding telemetry, analytics, or any form of phone-home behavior.
 - **AArch64 QEMU MUST use** `-machine virt,gic-version=3` (GICv3 required for ICC system registers).
 - **RISC-V QEMU MUST use** `-machine virt -bios default` (loads OpenSBI as M-mode firmware; the kernel is the S-mode payload). No vendor-specific machine types — generic-first per [ADR-013](docs/adr/013-riscv64-architecture-support.md).
 - **Tri-arch regression gate is mandatory before commits** ([ADR-013](docs/adr/013-riscv64-architecture-support.md) § Tri-Architecture Regression Discipline). Use `make check-all` (x86_64 + aarch64 + riscv64) as the permanent gate — R-6 landed 2026-04-19 so all three arches are now buildable at every commit boundary. `make check-stable` (x86_64 + aarch64 only) remains available as an escape hatch for future temporary backend breakage; the discipline is identical either way — no commits regress any *currently buildable* arch.
-- **ALWAYS** all new files get an SPDX license header + copyright at the top. Default: `// SPDX-License-Identifier: AGPL-3.0-or-later` then `// Copyright (C) 2024-2026 Jason Ricca and CambiOS contributors` on the next line. A file that already carries the earlier `Copyright (C) 2024-2026 Jason Ricca` line keeps it; headers are not rewritten in passing. Files under `user/libsys/` use `// SPDX-License-Identifier: MPL-2.0` instead. Adapt the comment syntax to file type (`#` for .toml/.py/.sh/Makefile; `/* ... */` for .ld/.S linker scripts and assembly). Do NOT use "All rights reserved" — a license grant supersedes reserved rights, and the SPDX header is the load-bearing declaration.
+- **ALWAYS** all new files get an SPDX license header + copyright at the top. Default: `// SPDX-License-Identifier: AGPL-3.0-or-later` then `// Copyright (C) 2024-2026 Jason Ricca and CambiOS contributors` on the next line. A file that already carries the earlier `Copyright (C) 2024-2026 Jason Ricca` line keeps it; headers are not rewritten in passing. A file in a crate whose `Cargo.toml` says `license = "MPL-2.0"` uses `// SPDX-License-Identifier: MPL-2.0` instead: the crates programs outside the tree link or build against (`user/libsys/`, `user/libsys-rt/`, `user/libipc/`, `cambios-abi/`, `cambios-manifest/`, the `cambios-*-proto` wire crates). Adapt the comment syntax to file type (`#` for .toml/.py/.sh/Makefile; `/* ... */` for .ld/.S linker scripts and assembly). Do NOT use "All rights reserved" — a license grant supersedes reserved rights, and the SPDX header is the load-bearing declaration.
 - **FUTURE VERIFICATION** every part of the microkernel will be formally verified at a later date.
 - **Design documents come first.** Any work on identity, storage, filesystem, IPC architecture, capabilities, policy, or telemetry must be consistent with the design documents and ADRs in [Required Reading by Subsystem](#required-reading-by-subsystem). If implementation reveals a design problem, update the design doc *first* — don't silently diverge.
 - **Path-scoped reference lives in `.claude/rules/`.** Claude Code loads each file there when a file matching its `paths:` list is read or edited. Other agents read the file that [Where things live](#where-things-live) names before working on those paths. The rules in this file outrank them when they conflict. Claude Code loads a rules file only when a matching file is read or edited. When the work concerns those paths with no such file open (a plan, an ADR draft, a review read from `git diff`, a new file written before any neighbour is read) or the block is no longer in context after a compaction, read the rules file named in Where things live first.
@@ -243,7 +243,7 @@ make stats
 # CI = run on every push; hook = run by pre-commit.
 make check-lists             # every copy of a build list matches the Makefile's (CI, hook)
 make check-proof-codegen     # every Kani proof crate compiles (CI's kani-codegen; hook: the crates whose inputs are staged)
-make check-adrs              # ADR cross-refs; regenerates docs/adr/INDEX.md (CI)
+make check-adrs              # ADR cross-refs, and every live ADR named in Required Reading; regenerates docs/adr/INDEX.md (CI)
 make audit-taxonomy          # regenerates docs/generated/audit-taxonomy.md from cambios-abi
 make check-audit-taxonomy    # that generated doc is in sync (CI)
 make check-assumptions       # Convention 8 tags on numeric consts (CI)
@@ -257,7 +257,7 @@ make check-banned-paths      # tools/banned-paths.txt entries absent (CI, hook)
 make check-index-isolation   # no STATUS.md diff >20 lines with .rs staged (hook)
 make check-lockfile          # lists Cargo.lock crate changes (hook, advisory)
 make check-unsafe-coverage   # Convention 1: every unsafe block has SAFETY (CI, hook)
-make check-status-freshness  # STATUS.md sync date within 7 days (hook, advisory); CI runs --strict for Kani-total drift
+make check-status-freshness  # STATUS.md sync date within 7 days (hook, advisory); a field that is more than one date fails (hook, CI); CI runs --strict for Kani-total drift
 make check-clippy            # Convention 1 clippy denies and -D warnings, library + kernel binary, all three arches (CI)
 # check-doc-refs is line-keyed: any edit that moves a const in a cited file trips it. Run it with the other
 # line-keyed gates after the last edit; `python3 tools/check-doc-refs.py --fix` re-anchors drifted refs.
@@ -279,7 +279,8 @@ make img-aarch64                 # AArch64 FAT image only
 make disk-img                    # 64 MiB raw backing for the block driver (idempotent; `make run` depends on it)
 make run-quiet DISK_BUS=nvme     # same disk image behind a QEMU NVMe controller instead of virtio-blk-pci
 
-# Symbol index for AI-assisted navigation (read .symbols at session start)
+# Symbol index for AI-assisted navigation. .symbols is gitignored: a fresh clone has none until this
+# runs, and an old one is stale (`make check-env` reports its date). Run it, then read .symbols.
 make symbols
 
 # Bare-metal USB images and the fbcon-hold diagnostic stick: .claude/rules/platform-gotchas.md.
@@ -295,26 +296,30 @@ make symbols
 
 ## Required Reading by Subsystem
 
-When working on a subsystem, read its design documents and ADRs *before* writing code; the "Unread subsystem" Stop-and-Ask bullet is checked against this map. Source files are not listed: open the subsystem's directory. A subsystem with no row is small enough that the code is the documentation. Pure intent lives in the design documents and ADRs, current status in [STATUS.md](STATUS.md). The full ADR set is [docs/adr/](docs/adr/) (run `ls docs/adr/`; do not cite a range here, it drifts).
+When working on a subsystem, read its design documents and ADRs *before* writing code; the "Unread subsystem" Stop-and-Ask bullet is checked against this map. Source files are not listed: open the subsystem's directory. A subsystem with no row is small enough that the code is the documentation. Pure intent lives in the design documents and ADRs, current status in [STATUS.md](STATUS.md). The full ADR set is [docs/adr/](docs/adr/) (run `ls docs/adr/`; do not cite a range here, it drifts). Every ADR is named in this section, in a row or in the list below the table; `make check-adrs` fails when one is not, so a new ADR lands with its row.
 
 | Working on... | Read first |
 |---|---|
-| **Scheduler / context switch / preemption** | [SCHEDULER.md](src/scheduler/SCHEDULER.md), [ADR-001](docs/adr/001-smp-scheduling-and-lock-hierarchy.md) |
+| **Scheduler / context switch / preemption** | [SCHEDULER.md](src/scheduler/SCHEDULER.md), [ADR-001](docs/adr/001-smp-scheduling-and-lock-hierarchy.md), [ADR-041](docs/adr/041-user-fp-simd-register-state.md) (the per-task FP/SIMD area saved at the task switch) |
+| **Trap, exception and syscall entry / per-CPU anchor / control registers** | [ADR-040](docs/adr/040-trap-entry-discipline.md), [ADR-001](docs/adr/001-smp-scheduling-and-lock-hierarchy.md) (per-CPU data and the context-switch paths the entry feeds) |
 | **IPC control path (256-byte messages)** | [ADR-005](docs/adr/005-ipc-primitives-control-and-bulk.md), [ADR-002](docs/adr/002-three-layer-enforcement-pipeline.md) |
-| **IPC bulk path (channels)** | [ADR-005](docs/adr/005-ipc-primitives-control-and-bulk.md), [ADR-007](docs/adr/007-capability-revocation-and-telemetry.md) (channels are the audit transport) |
+| **IPC bulk path (channels)** | [ADR-005](docs/adr/005-ipc-primitives-control-and-bulk.md), [ADR-007](docs/adr/007-capability-revocation-and-telemetry.md) (channels are the audit transport), [ADR-030](docs/adr/030-stream-cap-variant.md) (Stream as a cap variant on channels) |
+| **Networking / NIC drivers / `net-stack` / `libchan` / `cambios-netcore`** | [ADR-039](docs/adr/039-network-stack-architecture.md) (§ 5 defines clean-room: whoever writes engine code does not read smoltcp's source), [ADR-005](docs/adr/005-ipc-primitives-control-and-bulk.md) (channels), [ADR-007](docs/adr/007-capability-revocation-and-telemetry.md) § Divergence 8 (the scratch frame a surviving ring peer lands on), [ADR-038](docs/adr/038-sandboxed-guest-processes.md) (the sandbox workload the bounds are sized for) |
 | **Service clusters / cluster-shaped revoke / boot-time mesh setup** | [ADR-027](docs/adr/027-service-clusters.md), [ADR-005](docs/adr/005-ipc-primitives-control-and-bulk.md) (channel substrate), [ADR-018](docs/adr/018-init-process-and-boot-manifest.md) (manifest-driven boot) |
 | **Capabilities, grant/revoke, delegation** | [ADR-000](docs/adr/000-zta-and-cap.md), [ADR-007](docs/adr/007-capability-revocation-and-telemetry.md) |
 | **Process tables / tier configuration / boot-time object sizing** | [ADR-008](docs/adr/008-boot-time-sized-object-tables.md), [ADR-009](docs/adr/009-purpose-tiers-scope.md), [ASSUMPTIONS.md § Tier policies](docs/ASSUMPTIONS.md) |
 | **Policy / `on_syscall` / interceptor decisions** | [ADR-006](docs/adr/006-policy-service.md), [ADR-002](docs/adr/002-three-layer-enforcement-pipeline.md) and its [§ Divergence](docs/adr/002-three-layer-enforcement-pipeline.md#divergence) (the interceptor is an enum, `IpcInterceptorBackend`, not a trait object) |
 | **Audit infrastructure / observability** | [ADR-007](docs/adr/007-capability-revocation-and-telemetry.md), [PHILOSOPHY.md](docs/PHILOSOPHY.md) |
 | **Audit consumer capability / `audit-tail`** | [ADR-023](docs/adr/023-audit-consumer-capability.md), [ADR-007](docs/adr/007-capability-revocation-and-telemetry.md) (the bootstrap-only check ADR-023 supersedes) |
-| **Identity / Principal / sender_principal / vault** | [identity.md](docs/identity.md), [ADR-025](docs/adr/025-principal-as-aid.md) (supersedes [ADR-003](docs/adr/003-content-addressed-storage-and-identity.md)'s implementation contract), [ADR-026](docs/adr/026-identity-transcription-at-the-kernel-ring.md), [ADR-033](docs/adr/033-multi-principal-vault.md); [FS-and-ID-design-plan.md](docs/FS-and-ID-design-plan.md) (intent only) |
-| **ObjectStore / CambiObject / fs-service** | [ADR-003](docs/adr/003-content-addressed-storage-and-identity.md), [ADR-004](docs/adr/004-cryptographic-integrity.md) |
-| **Persistent ObjectStore / on-disk format / BlockDevice** | [ADR-010](docs/adr/010-persistent-object-store-on-disk-format.md) and its § Divergence 3, [ADR-029 § Decision 5](docs/adr/029-posix-file-storage-model.md) (shared bitmap and journal), [ADR-003](docs/adr/003-content-addressed-storage-and-identity.md) (the `CambiObject` model the format serializes) |
+| **Identity / Principal / sender_principal / vault** | [identity.md](docs/identity.md), [ADR-025](docs/adr/025-principal-as-aid.md) (supersedes [ADR-003](docs/adr/003-content-addressed-storage-and-identity.md)'s implementation contract), [ADR-026](docs/adr/026-identity-transcription-at-the-kernel-ring.md), [ADR-033](docs/adr/033-multi-principal-vault.md), [ADR-035](docs/adr/035-translation-layer-compatibility.md) (interop with KERI, ToIP and FPP through the vault); [FS-and-ID-design-plan.md](docs/FS-and-ID-design-plan.md) (intent only) |
+| **Sandboxed guests / unsigned code / derived Principals** | [ADR-038](docs/adr/038-sandboxed-guest-processes.md), [ADR-025](docs/adr/025-principal-as-aid.md) (the Principal a guest's identity derives from) |
+| **ObjectStore / CambiObject / fs-service** | [ADR-003](docs/adr/003-content-addressed-storage-and-identity.md), [ADR-004](docs/adr/004-cryptographic-integrity.md), [ADR-028](docs/adr/028-three-storage-models.md) (the three storage models and the kernel API's type discipline between them) |
+| **Persistent ObjectStore / on-disk format / BlockDevice** | [ADR-010](docs/adr/010-persistent-object-store-on-disk-format.md) and its § Divergence 3, [ADR-031](docs/adr/031-unified-storage-substrate.md) (the unified substrate), [ADR-029 § Decision 5](docs/adr/029-posix-file-storage-model.md) (shared bitmap and journal), [ADR-032](docs/adr/032-full-disk-encryption-below-substrate.md) (full-disk encryption below the substrate), [ADR-003](docs/adr/003-content-addressed-storage-and-identity.md) (the `CambiObject` model the format serializes) |
 | **Signed ELF loading / cryptographic integrity** | [ADR-004](docs/adr/004-cryptographic-integrity.md) |
-| **User-space services (any new boot module)** | [ADR-002](docs/adr/002-three-layer-enforcement-pipeline.md), [ADR-005](docs/adr/005-ipc-primitives-control-and-bulk.md) |
+| **User-space services (any new boot module)** | [ADR-002](docs/adr/002-three-layer-enforcement-pipeline.md), [ADR-005](docs/adr/005-ipc-primitives-control-and-bulk.md), [ADR-037](docs/adr/037-native-app-framework.md) (`service_main!`, `libipc`, the service shape) |
 | **Init / boot manifest / service lifecycle** | [ADR-018](docs/adr/018-init-process-and-boot-manifest.md), [ADR-019](docs/adr/019-process-fault-reaping-and-peer-generation.md) (restart substrate) |
-| **Architecture port (a new backend)** | [ADR-013](docs/adr/013-riscv64-architecture-support.md), the Multi-Platform Strategy section of [.claude/rules/kernel.md](.claude/rules/kernel.md); `make check-lists` names each file a new architecture has to be added to |
+| **Device drivers' MMIO register access** | [ADR-036](docs/adr/036-typed-mmio-register-blocks.md) (typed register blocks) |
+| **Architecture port (a new backend)** | [ADR-013](docs/adr/013-riscv64-architecture-support.md), [ADR-040](docs/adr/040-trap-entry-discipline.md) (what every backend's trap entry must do), [ADR-041](docs/adr/041-user-fp-simd-register-state.md) (soft-float kernels, user FP/SIMD state), the Multi-Platform Strategy section of [.claude/rules/kernel.md](.claude/rules/kernel.md); `make check-lists` names each file a new architecture has to be added to |
 | **Graphics / compositor / GPU driver** | [ADR-011](docs/adr/011-graphics-architecture-and-scaling.md), [ADR-014](docs/adr/014-compositor-scanout-driver-protocol.md) and its § Divergence 2026-04-20 (scanout transport) and 2026-05-08 (client-compositor protocol), [ADR-005](docs/adr/005-ipc-primitives-control-and-bulk.md) (channel transport); [.claude/rules/gui.md](.claude/rules/gui.md) |
 | **GUI client library (`user/libgui`)** | [ADR-011](docs/adr/011-graphics-architecture-and-scaling.md), [ADR-014](docs/adr/014-compositor-scanout-driver-protocol.md) § Divergence 2026-05-08; [.claude/rules/gui.md](.claude/rules/gui.md) |
 | **Input drivers / Input Hub / event wire format / trust tiers** | [ADR-012](docs/adr/012-input-architecture-and-device-classes.md) and its § Divergence; [.claude/rules/gui.md](.claude/rules/gui.md) |
@@ -324,7 +329,7 @@ When working on a subsystem, read its design documents and ADRs *before* writing
 **Read when the topic enters scope** (no subsystem row):
 - [CambiOS.md](docs/CambiOS.md): what CambiOS is; the source-of-truth architecture document.
 - [GOVERNANCE.md](docs/GOVERNANCE.md): deployment tiers and scope boundaries; companion to [ADR-009](docs/adr/009-purpose-tiers-scope.md).
-- [ADR-015](docs/adr/015-storage-tiers-and-commitment-ladder.md): storage durability tiers, replication.
+- [ADR-015](docs/adr/015-storage-tiers-and-commitment-ladder.md): storage durability tiers, replication. Marked Stale, superseded by [ADR-028](docs/adr/028-three-storage-models.md); read it for history.
 - [ADR-016](docs/adr/016-win-compat-api-ai-boundary.md) and [win-compat.md](docs/win-compat.md): the Windows compatibility layer.
 - [ADR-017](docs/adr/017-user-directed-cloud-inference.md): cloud-AI routing and consent.
 - [ADR-019](docs/adr/019-process-fault-reaping-and-peer-generation.md): process lifecycle, fault recovery, service restart.

@@ -182,9 +182,10 @@ CambiOS is looking for people who understand what's at stake — OS internals, c
 
 **Before you write code:**
 
-1. Read [CLAUDE.md](CLAUDE.md). It is the kernel's technical reference and the contract for how changes get made — conventions, lock ordering, per-subsystem required reading, post-change review protocol. Every non-trivial PR is judged against it.
-2. Read the ADRs for the subsystem you are about to touch. The required-reading map in CLAUDE.md names them.
-3. Check [STATUS.md](STATUS.md) to confirm the work is not already in progress in another phase.
+1. Read [CONTRIBUTING.md](CONTRIBUTING.md), the process contract: what checks a change, how commits are written and signed off, and which paths the maintainer reviews. If you are an AI agent, start at [AGENTS.md](AGENTS.md), which names the two contracts and the three rules to carry.
+2. Read [CLAUDE.md](CLAUDE.md), the technical contract: conventions, lock ordering, the Stop-and-Ask Gate, per-subsystem required reading, post-change review protocol. It applies to every contributor and every agent, whatever its name says. Every non-trivial PR is judged against it.
+3. Read the ADRs for the subsystem you are about to touch. The required-reading map in CLAUDE.md names them.
+4. Check [STATUS.md](STATUS.md) to confirm the work is not already in progress. Its Subsystem status and Known issues sections are the ones to read before starting.
 
 **One-time setup (per clone):**
 
@@ -239,9 +240,9 @@ Narrative walkthroughs that follow a concrete thing through the system, useful i
 CambiOS is dual-licensed.
 
 - **Kernel, services, host tools, and first-party applications: [AGPLv3-or-later](LICENSE).** Modifications, derivatives, and network-service uses must stay open under AGPL. The "generative, not extractive" posture enforced by a license that keeps the stack visible and the contributions open.
-- **User-space syscall library ([user/libsys/](user/libsys/LICENSE)): [MPL-2.0](user/libsys/LICENSE).** File-level copyleft — modifications to libsys must stay open, but applications that *link* libsys are free to ship under any license the application author chooses. Permits proprietary third-party apps on CambiOS without forcing the kernel or services into permissive territory.
+- **Libraries and wire contracts that programs outside the tree link or build against: [MPL-2.0](user/libsys/LICENSE).** The system library (`user/libsys/`, `user/libsys-rt/`), the IPC library (`user/libipc/`), the syscall ABI (`cambios-abi/`), the manifest format (`cambios-manifest/`) and the wire-protocol crates (`cambios-blk-proto/`, `cambios-ccid-proto/`, `cambios-fde-proto/`). File-level copyleft — modifications to these crates must stay open, but applications that *link* them are free to ship under any license the application author chooses. Permits proprietary third-party apps on CambiOS without forcing the kernel or services into permissive territory.
 
-Every source file carries an `SPDX-License-Identifier:` header. Per-crate `license` fields are set in each `Cargo.toml`. The bucketing is mechanical: files under `user/libsys/` are MPL-2.0; everything else is AGPL-3.0-or-later.
+Every source file carries an `SPDX-License-Identifier:` header, and that header governs the file. Each crate's `Cargo.toml` `license` field names the crate's license; a crate marked `MPL-2.0` is in the second group, and everything else is AGPL-3.0-or-later.
 
 The kernel only loads signed modules. Users control their own trust chain: add signing keys, remove the default, replace it entirely. It's their machine.
 

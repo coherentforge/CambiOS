@@ -4,8 +4,12 @@ Copyright (C) 2024-2026 Jason Ricca and CambiOS contributors.
 
 CambiOS is free software, licensed under the GNU Affero General Public
 License, version 3 or (at your option) any later version. The full text
-is in LICENSE. Files under user/libsys/ are licensed under the Mozilla
-Public License, version 2.0; the full text is in user/libsys/LICENSE.
+is in LICENSE. The crates that programs outside the tree link or build
+against are licensed under the Mozilla Public License, version 2.0:
+user/libsys/, user/libsys-rt/, user/libipc/, cambios-abi/,
+cambios-manifest/, cambios-blk-proto/, cambios-ccid-proto/ and
+cambios-fde-proto/. Each such crate says so in its Cargo.toml license
+field; the full text is in user/libsys/LICENSE.
 
 Each source file names its license in an SPDX-License-Identifier header,
 and that header governs the file. Contributors keep the copyright in

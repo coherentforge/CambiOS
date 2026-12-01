@@ -11,7 +11,7 @@ body:
     id: area
     attributes:
       label: Area
-      description: Kernel work (`src/`) is reviewed by the maintainer and starts with agreement on the shape. User crates, tools and docs merge on green checks.
+      description: Every path is reviewed by the maintainer unless .github/CODEOWNERS names it hands-off (user crates other than libsys, the status index, the bounds catalogue, generated documents, working notes, the manuals and five reference documents). Tools, hooks, the Makefile, proofs, fuzz targets, ADRs and top-level crates such as the network engine are reviewed. Kernel work (`src/`) also starts with agreement on the shape.
       options:
         - kernel (src/)
         - userspace (user/)

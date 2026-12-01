@@ -53,7 +53,7 @@ A pull request is judged by the checks as they stand on `main` when it is opened
 
 ### Review
 
-Every path needs the maintainer's review before a merge unless [.github/CODEOWNERS](.github/CODEOWNERS) names it a hands-off lane. The hands-off lanes are the user crates under `user/`, the status index, the bounds catalogue, generated documents and working notes. Inside `user/`, two things are still reviewed: the system library `user/libsys/`, which is the user-space half of the syscall ABI (application binary interface), and any `Cargo.lock`, because a lockfile change is a dependency change. A change that touches a reviewed path waits for that review however green its checks are.
+Every path needs the maintainer's review before a merge unless [.github/CODEOWNERS](.github/CODEOWNERS) names it a hands-off lane. The hands-off lanes are the user crates under `user/`, the status index, the bounds catalogue, generated documents, working notes, the manuals under `docs/manuals/`, and five reference documents under `docs/` that carry no decision (CODEOWNERS names them). Everything else is reviewed, including `tools/`, `.githooks/`, the Makefile, `verification/`, `fuzz/`, the ADRs, and every top-level crate: the network engine `cambios-netcore` and the `verification/CLAIMS.md` rows for its proofs ([ADR-039](docs/adr/039-network-stack-architecture.md) § 5 and § 6) are in a reviewed lane. Inside `user/`, two things are still reviewed: the system library `user/libsys/`, which is the user-space half of the syscall ABI (application binary interface), and any `Cargo.lock`, because a lockfile change is a dependency change. A change that touches a reviewed path waits for that review however green its checks are.
 
 ## Commits
 
@@ -61,7 +61,7 @@ Every path needs the maintainer's review before a merge unless [.github/CODEOWNE
 - **Subject line** `area: what is now true`. The body says what changed, why, what was left out, and how it was verified.
 - **Sign off every commit**: `git commit -s`. The `Signed-off-by:` line certifies the [Developer Certificate of Origin](https://developercertificate.org): that you wrote the change or otherwise have the right to submit it under the project's license. The sign-off is yours even when an agent wrote the change; you are the one certifying where it came from. The commit-msg hook rejects a commit without it.
 - **Sign your commits cryptographically if you can** (GPG or SSH). The maintainer's commits are signed. GitHub does not currently reject an unsigned commit on a pull request.
-- **Agent-authored commits say so.** A commit an AI agent wrote, or co-wrote, carries a `Co-Authored-By:` trailer naming the agent. Such a commit must also carry a `Staged files:` block that lists exactly the files in the commit, one per line, indented; the commit-msg hook compares the block with the index and rejects a mismatch. The rule exists because agents working in parallel have swept each other's files into commits.
+- **Agent-authored commits say so.** A commit an AI agent wrote, or co-wrote, carries a `Co-Authored-By:` trailer naming the agent. Such a commit must also carry a `Staged files:` block that lists exactly the files in the commit, one per line, indented; the commit-msg hook compares the block with the index and rejects a mismatch. The rule exists because agents working in parallel have swept each other's files into commits. The hook applies it to every commit with a `Co-Authored-By:` trailer, whatever the trailer names, so an agent the hook has never heard of is checked too; a person's co-authored commit adds the same block.
 
 ```
 Staged files:
@@ -106,6 +106,6 @@ Every boot module is signed, and the kernel verifies the signature before it loa
 
 ## License and copyright
 
-CambiOS is licensed under AGPL-3.0-or-later (the GNU Affero General Public License, [LICENSE](LICENSE)). Files under `user/libsys/` are licensed under MPL-2.0 (the Mozilla Public License, [user/libsys/LICENSE](user/libsys/LICENSE)) so that applications can link the system library without taking on the AGPL.
+CambiOS is licensed under AGPL-3.0-or-later (the GNU Affero General Public License, [LICENSE](LICENSE)). The crates that programs outside the tree link or build against are licensed under MPL-2.0 (the Mozilla Public License, [user/libsys/LICENSE](user/libsys/LICENSE)) so that applications can use them without taking on the AGPL: `user/libsys/`, `user/libsys-rt/`, `user/libipc/`, `cambios-abi/`, `cambios-manifest/` and the `cambios-*-proto` wire-protocol crates. A crate's `Cargo.toml` `license` field names its license; each file's SPDX header governs the file, and a new file in an MPL-2.0 crate takes the MPL-2.0 header.
 
 You keep the copyright in what you contribute. There is no contributor license agreement; the sign-off on each commit is the whole of the paperwork. New files carry the collective line `Copyright (C) 2024-2026 Jason Ricca and CambiOS contributors`.
