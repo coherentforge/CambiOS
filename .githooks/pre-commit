@@ -60,6 +60,8 @@
 #                              proves it does not change behavior.
 #                              Misfire-fix follow-up to the 2026-04-22
 #                              → 2026-05-04 12-day drift window.
+#                              A field holding more than one date
+#                              rejects the commit (2026-12-01).
 #
 # Bypass: `git commit --no-verify` (discouraged; use for emergencies only).
 

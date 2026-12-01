@@ -26,7 +26,14 @@ the same don't-grow-the-baseline family as the other tools/check-*.py gates.
 
 Posture: advisory, exit 0. `--strict` makes objective Kani-harness drift
 exit 1 (for CI); the date heuristic always stays advisory. Only config-level
-errors (STATUS.md missing, unparseable date) exit 1 unconditionally.
+errors (STATUS.md missing, a field that is not exactly one date) exit 1
+unconditionally.
+
+The field holds a date and nothing else. It accepted a parenthetical
+after the date until 2026-12-01, and every sync appended to it: the
+field reached 6,671 bytes, longer than most sections, and a reader
+arriving cold stopped in it before Subsystem status. What changed goes
+in Recent landings; the field says only when.
 
 Usage:
   python3 tools/check-status-freshness.py            # date + Kani-harness checks
@@ -43,9 +50,8 @@ THRESHOLD_DAYS = 7
 STATUS_FILE = Path("STATUS.md")
 VERIFICATION_DIR = Path("verification")
 
-DATE_RE = re.compile(
-    r"last_synced_to_code:\s*(\d{4}-\d{2}-\d{2})(?:\s*\(([^)]*)\))?"
-)
+FIELD_RE = re.compile(r"^last_synced_to_code:[ \t]*(.*?)[ \t]*$", re.MULTILINE)
+DATE_ONLY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 # Total-harness mentions only. Per-crate notes in the Recent-landings
 # narrative ("(5 harnesses)", "12 harnesses on src/ipc/...") are
 # deliberately NOT matched — only the "N harnesses across M proof crates"
@@ -66,7 +72,7 @@ def warn(msg: str) -> None:
 
 def check_date(text: str) -> int:
     """Date-drift check. Returns 1 only on config error; else 0 (advisory)."""
-    match = DATE_RE.search(text)
+    match = FIELD_RE.search(text)
     if not match:
         print(
             "check-status-freshness: ERROR: `last_synced_to_code: "
@@ -74,7 +80,15 @@ def check_date(text: str) -> int:
             file=sys.stderr,
         )
         return 1
-    raw_date, annotation = match.group(1), match.group(2)
+    raw_date = match.group(1)
+    if not DATE_ONLY_RE.fullmatch(raw_date):
+        print(
+            "check-status-freshness: ERROR: `last_synced_to_code:` holds "
+            f"{len(raw_date)} characters; it must be one date (YYYY-MM-DD) "
+            "and nothing else. Move the narrative into a Recent landings entry.",
+            file=sys.stderr,
+        )
+        return 1
     try:
         synced = datetime.date.fromisoformat(raw_date)
     except ValueError:
@@ -86,9 +100,8 @@ def check_date(text: str) -> int:
         return 1
     drift = (datetime.date.today() - synced).days
     if drift > THRESHOLD_DAYS:
-        annot = f" ({annotation})" if annotation else ""
         warn(
-            f"STATUS.md last_synced_to_code is {synced.isoformat()}{annot} "
+            f"STATUS.md last_synced_to_code is {synced.isoformat()} "
             f"— {drift} days behind today (threshold {THRESHOLD_DAYS}). "
             "Consider a Recent-landings entry, a subsystem-row update, or a "
             "date bump before this commit lands."
