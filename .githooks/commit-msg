@@ -11,8 +11,8 @@
 #      Applies to every commit, by a person or an agent: the line
 #      certifies the Developer Certificate of Origin (CONTRIBUTING.md).
 #   1. tools/check-claude-staged-files.py (H1, 2026-04-23)
-#      Rejects commits that bear a "Co-Authored-By:" trailer naming an
-#      agent (tools/_agent.py) without a matching "Staged files:"
+#      Rejects commits that bear a "Co-Authored-By:" trailer, whatever
+#      it names (tools/_agent.py), without a matching "Staged files:"
 #      section. Catches file-list sweeps where the body drifted from
 #      `git diff --cached`.
 #   2. tools/check-preflight-discipline.py (sticky preflight, 2026-04-25)
@@ -22,8 +22,8 @@
 #      because H1 only checks file-list correspondence, not per-hunk
 #      authorship — the 6th-recurrence shape (commit 4d4a4ab).
 #
-# A person's manual commits (no agent trailer) pass through checks 1
-# and 2 untouched. Check 2 reads Claude Code's session state and stays
+# A person's own commits (no Co-Authored-By trailer) pass through
+# checks 1 and 2 untouched. Check 2 reads Claude Code's session state and stays
 # Claude-only. Sticky-preflight gate is also bypassed when
 # CLAUDE_PREFLIGHT_SESSION is unset (gradual rollout).
 #

@@ -17,12 +17,12 @@
 #   4. c9e8e86 — 5th recurrence, auto-attribution swept foreign file
 #   5. this lint                        (2026-04-23)
 #
-# Agent-authored is detected by a "Co-Authored-By:" trailer naming an
-# agent (tools/_agent.py holds the names: Claude, Codex, Copilot, ...).
-# The rule began as a Claude rule and the file keeps its name; the
-# failure it prevents does not depend on which agent staged the files.
-# Commits without such a trailer pass through untouched; a person's
-# manual commits do not need a Staged files block.
+# The check applies to any commit with a "Co-Authored-By:" trailer,
+# whatever the trailer names (tools/_agent.py says why it is not a list
+# of agent names). The rule began as a Claude rule and the file keeps
+# its name; the failure it prevents does not depend on which agent
+# staged the files. Commits without such a trailer pass through
+# untouched; a person's own commits do not need a Staged files block.
 #
 # Parse rule: the first line matching /^\s*-?\s*Staged files\s*:\s*$/
 # (case-insensitive) begins the block. The trailing `:\s*$` means a
@@ -110,10 +110,10 @@ def main():
 
     claimed, found_header = extract_claimed_paths(msg)
     if not found_header:
-        print("ERROR: agent-authored commit missing 'Staged files:' section.",
-              file=sys.stderr)
+        print("ERROR: commit with a Co-Authored-By trailer is missing its "
+              "'Staged files:' section.", file=sys.stderr)
         print("", file=sys.stderr)
-        print("  Every agent-authored commit body must list its staged files in a",
+        print("  Every co-authored commit body must list its staged files in a",
               file=sys.stderr)
         print("  block like:", file=sys.stderr)
         print("", file=sys.stderr)

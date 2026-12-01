@@ -22,10 +22,15 @@ paths:
 What the hooks require of a commit is stated in the root [CLAUDE.md](../../CLAUDE.md) Commit Cadence, because it binds every Claude-authored commit whichever files it touches. The mechanics:
 
 ```bash
-# Commit-msg hooks (Claude-authored commits only):
+# Commit-msg hooks:
 # 1. H1 (2026-04-23): `Staged files:` block must match `git diff --cached
-#    --name-only`. Script: tools/check-claude-staged-files.py.
-# 2. Sticky preflight (2026-04-25): rejects commits that stage a file
+#    --name-only`. Applies to any commit with a Co-Authored-By trailer,
+#    whatever it names (2026-12-01; it matched a list of agent names
+#    before, and an unlisted agent skipped it). Script:
+#    tools/check-claude-staged-files.py; the trailer rule is
+#    tools/_agent.py, tests tools/test_agent.py.
+# 2. Sticky preflight (2026-04-25; Claude-authored commits only, because
+#    it reads Claude Code's session state): rejects commits that stage a file
 #    which was already dirty at the start of the current Claude session
 #    AND was never preflighted. Catches the 6th-recurrence shape that H1
 #    misses (within-file sweeps). State is keyed by the conversation's
@@ -38,7 +43,8 @@ What the hooks require of a commit is stated in the root [CLAUDE.md](../../CLAUD
 #    worktree (2026-11-29). Only a preflight given a relative path
 #    counts; the PreToolUse hook's absolute-path calls do not.
 #    Script: tools/check-preflight-discipline.py.
-# Pre-push hook (Claude-authored commits only):
+# Pre-push hook (Claude-authored commits only: it reads the edit log
+# Claude Code's PostToolUse hook writes, which no other agent writes):
 # 3. Edit-window gate (2026-04-25): rejects pushes whose Claude-authored
 #    commits modify files no Claude session ever touched via Edit/Write/
 #    NotebookEdit. Defense-in-depth on top of (2); catches anything that
