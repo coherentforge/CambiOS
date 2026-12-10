@@ -328,7 +328,7 @@ Describe every runnable program in the signed manifest. **Rejected.** The manife
 Dependency-ordered; each step builds and passes the tri-arch gate on its own.
 
 1. **ABI.** `SyscallNumber::{SpawnGuest = 76, KillTask = 77}`, both `requires_identity`; `GuestSpawnDescriptor`, `GuestGrant`, `GUEST_GRANTS_MAX`, `GUEST_ARGS_MAX` in `cambios-abi`; `GUEST_AID_DOMAIN_TAG` and `system_caps::CREATE_GUEST = 11` in `cambios-manifest`; the two taxonomy rows; identity-gate tests updated. `CapabilityKind::CreateGuest` and its manifest mapping in `src/manifest.rs`.
-2. **Loader.** `GuestVerifier`; `load_elf_process` gains an image source that reads through a `UserReadSlice` page by page; the initial-stack builder (§ 6) behind an `Option<&ArgsBlob>` so existing callers pass `None`.
+2. **Loader.** `GuestVerifier`; `loader::verify_image` and `build_process` gain an image source that reads through a `UserReadSlice` page by page; the initial-stack builder (§ 6) behind an `Option<&ArgsBlob>` so existing callers pass `None`.
 3. **Spawn.** `handle_spawn_guest`: descriptor read, `CreateGuest` check, subset pre-check, mask-subset check, budget check, AID derivation, load, install with re-validation, `GuestSpawned` audit. `ProcessDescriptor` gains `syscall_ceiling`, `alloc_budget_pages`, `alloc_used_pages`, `guest_depth`.
 4. **Envelope.** Ceiling bit test in the dispatcher after the identity gate; budget accounting in `handle_allocate` / `handle_free`.
 5. **Kill.** `TaskState::KillPending`, `handle_kill_task`, `ExitReason::Killed`, `ExitInfo` wire tag, `ProcessKilled` audit. ADR-019 body amended with the shown diff.
@@ -356,3 +356,15 @@ The libc port and the agent sandbox host proper are consumers that start at step
 - [ADR-033](033-multi-principal-vault.md): § 4 trust boundary is what makes guest AIDs unable to sign; no change needed there.
 - [STATUS.md](../../STATUS.md): the headless agent sandbox track lists this ADR as its first kernel step.
 - Stage note (working doc, not checked in): `notes/stage-f-cross-platform-hardware.md` § 11 and § 13 record the decision chain that led here.
+
+## Divergence
+
+The body above reflects the current plan. Wordings it replaced are preserved here, with the date and the commit that made them stale.
+
+### 2026-12-10 — Migration step 2 names the loader's two functions (commit 4682219)
+
+**What changed.** § Migration Path, step 2 said the guest image source would be added to `load_elf_process`. That function was split into `loader::verify_image`, `build_process` and `place_task` ([ADR-001](001-smp-scheduling-and-lock-hierarchy.md) § Divergence 2026-12-09) before this ADR's implementation began, so the step now names the two of them that read the image: `verify_image`, which parses and checks it, and `build_process`, which copies its segments into the new address space. The split suits the step: an image read page by page through a `UserReadSlice` is read with no lock held in `verify_image`, where the old function would have read it under a scheduler lock.
+
+**Unchanged.** The decision, the verifier (`GuestVerifier`), the initial-stack builder, and every other step.
+
+**Prior wording (for the record).** "2. **Loader.** `GuestVerifier`; `load_elf_process` gains an image source that reads through a `UserReadSlice` page by page; the initial-stack builder (§ 6) behind an `Option<&ArgsBlob>` so existing callers pass `None`."

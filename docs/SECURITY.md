@@ -151,7 +151,7 @@ Parse ELF header + collect LOAD segments
 
 ### Can a Binary Bypass the Verifier?
 
-No. `load_elf_process()` takes `verifier: &dyn BinaryVerifier` as a required parameter. The verify call is unconditional — there is no code path that skips it. The only way to load a binary without verification is to write a new loader that doesn't call the verifier, which requires modifying kernel code.
+No. The loader is three functions and the types chain them. `loader::build_process()`, the only function that creates a process from a binary, takes a `VerifiedImage`. That type's fields are private and `loader::verify_image()` is its only constructor; `verify_image()` takes the verifier as a required parameter (`V: BinaryVerifier`, a concrete type at each call site, not a trait object), calls it unconditionally and applies the loader's own W^X check to the answer. `loader::place_task()`, the only function that gives a loaded process a task, takes the `BuiltProcess` that only `build_process()` returns. A caller that skips verification has nothing to pass to `build_process()`, so the omission does not compile. The only way to load a binary without verification is to change the loader itself, which requires modifying kernel code.
 
 ---
 

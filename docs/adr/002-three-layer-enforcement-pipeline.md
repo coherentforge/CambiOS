@@ -111,7 +111,7 @@ The pipeline is not optional. There is no `send_message_unchecked()` or `bypass_
 - `send_message_with_capability()` is the only send path. It calls `verify_access()` and `on_send()`.
 - `recv_message_with_capability()` is the only recv path. It calls `verify_access()` and `on_recv()`.
 - `SyscallDispatcher::dispatch()` is the only syscall entry. It calls `on_syscall()`.
-- `load_elf_process()` is the only binary load path. It calls `BinaryVerifier::verify()`.
+- `loader::build_process()` is the only binary load path. It takes a `VerifiedImage`, which only `loader::verify_image()` constructs, and `verify_image()` calls `BinaryVerifier::verify()`.
 
 Adding a "fast path" that skips enforcement requires deliberate modification to kernel code. This is by design — the enforcement is structural, not configurable.
 
@@ -291,3 +291,21 @@ The conceptual cost is that the "pre-dispatch hook" in the diagram is no longer 
 - `make check-all`: x86_64 + aarch64 + riscv64 build cleanly with the trait method removed.
 - `cargo test --lib`: 638 passed.
 - ADR-006's "How a policy decision happens" section and `docs/SECURITY.md`'s enforcement pipeline diagram are updated in the same docs commit to match the actual transport.
+
+### 2026-12-10 — The binary load path is `build_process`, reached only through `verify_image`
+
+- **Date:** 2026-12-10
+- **Implementation:** commit `4682219` (`loader: verify, build and place are three steps under three lock scopes`)
+- **Trigger:** `load_elf_process()` was split into `loader::verify_image()`, `build_process()` and `place_task()` so the signature check runs with no lock held and a failed load frees what it built ([ADR-001](001-smp-scheduling-and-lock-hierarchy.md) § Divergence 2026-12-09).
+
+#### What changed
+
+§ "Mandatory Enforcement" named `load_elf_process()` as the only binary load path. That function no longer exists. The bullet now names `loader::build_process()`, the only function that creates a process from a binary, and says how the verifier is reached: `build_process()` takes a `VerifiedImage`, whose fields are private and which only `verify_image()` constructs, and `verify_image()` calls `BinaryVerifier::verify()` unconditionally and applies the loader's own W^X check to the answer. The property the bullet states is the same and is held more tightly: the old function called the verifier as its first step, and the new one cannot be called without the value the verifier's step returns.
+
+#### What did *not* change
+
+The `BinaryVerifier` trait, the two verifiers, the deny reasons, and the rule that a refused binary causes no allocation. The verifier is passed as a type parameter (`V: BinaryVerifier`) where it was `&dyn BinaryVerifier`; every call site already named a concrete type.
+
+#### Prior wording (for the record)
+
+"`load_elf_process()` is the only binary load path. It calls `BinaryVerifier::verify()`."
