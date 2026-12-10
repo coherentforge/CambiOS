@@ -49,7 +49,7 @@
 //! [ADR-004]: ../../docs/adr/004-cryptographic-integrity.md
 
 use crate::boot::error::BootError;
-use crate::ipc::capability::{CapabilityError, CapabilityKind, CapabilityManager};
+use crate::ipc::capability::{CapabilityError, CapabilityKind, CapabilityManager, IdentityBound};
 use crate::ipc::endpoint_reservation::EndpointReservationTable;
 use crate::ipc::{CapabilityRights, EndpointId, Principal, ProcessId, MAX_ENDPOINTS};
 use cambios_manifest::{
@@ -415,11 +415,15 @@ pub static SPAWN_GRANTS: SpawnGrants = SpawnGrants::new();
 /// path in `grant()` is capacity-exempt; a fresh process has no bound
 /// Principal), so an `Err` return means a kernel invariant broke —
 /// the caller reports it loudly rather than swallowing it.
+///
+/// The bind is the last step, and its [`IdentityBound`] witness is this
+/// function's `Ok` value: a caller that holds one knows every grant
+/// above went in first.
 pub fn install_manifest_row(
     cap_mgr: &mut CapabilityManager,
     process_id: ProcessId,
     row: &SpawnGrantEntry,
-) -> Result<(), CapabilityError> {
+) -> Result<IdentityBound, CapabilityError> {
     for grant in row.grants() {
         if let TranscribedGrant::AllEndpoints { rights } = grant {
             for ep in 0..MAX_ENDPOINTS as u32 {
@@ -439,6 +443,36 @@ pub fn install_manifest_row(
         }
     }
     cap_mgr.bind_principal(process_id, Principal::from_aid(*row.aid()))
+}
+
+/// Register a newly created process in the capability table and apply
+/// its spawn-table row: the whole of "identity before first run"
+/// (ADR-018 § 5) that happens under `CAPABILITY_MANAGER`. The `Ok` value
+/// is the witness `Scheduler::admit` requires.
+///
+/// On an `Err` the process has no entry of its own in the table: a
+/// failed install removes the entry this call registered. A failed
+/// registration removes nothing, because the entry it found in the slot
+/// is not this process's.
+///
+/// Caller holds `CAPABILITY_MANAGER` (level 4) and nothing else.
+pub fn register_and_install_row(
+    cap_mgr: &mut CapabilityManager,
+    process_id: ProcessId,
+    row: &SpawnGrantEntry,
+) -> Result<IdentityBound, CapabilityError> {
+    cap_mgr.register_process(process_id)?;
+    match install_manifest_row(cap_mgr, process_id, row) {
+        Ok(bound) => Ok(bound),
+        Err(e) => {
+            // The entry was registered three lines up under this same
+            // lock hold, so the removal cannot miss; were it to, there
+            // is nothing left to remove and the install error is still
+            // the one to report.
+            let _ = cap_mgr.unregister_process(process_id);
+            Err(e)
+        }
+    }
 }
 
 // ============================================================================
@@ -1002,7 +1036,7 @@ mod tests {
         let mut cap_mgr = CapabilityManager::new_for_test();
         let pid = ProcessId::new(3, 0);
         cap_mgr.register_process(pid).unwrap();
-        install_manifest_row(&mut cap_mgr, pid, row).unwrap();
+        let _bound = install_manifest_row(&mut cap_mgr, pid, row).unwrap();
 
         // Own endpoint: receive (narrow) AND send (wide, unioned) —
         // the replace-on-regrant hazard this exists to prevent.
@@ -1048,10 +1082,95 @@ mod tests {
         let mut cap_mgr = CapabilityManager::new_for_test();
         let pid = ProcessId::new(4, 1);
         cap_mgr.register_process(pid).unwrap();
-        install_manifest_row(&mut cap_mgr, pid, row).unwrap();
+        let _bound = install_manifest_row(&mut cap_mgr, pid, row).unwrap();
 
         let receive = CapabilityRights { send: false, receive: true, delegate: false, revoke: false };
         assert!(cap_mgr.verify_access(pid, EndpointId(40), receive).is_ok());
+    }
+
+    /// One row granting receive on endpoint 40, bound to `row_aid`.
+    /// `SpawnGrantTable::install` takes any AID (the reserved values are
+    /// refused upstream, in `validate_payload`), which is what lets a
+    /// test hand `install_manifest_row` a row whose bind must fail.
+    fn one_row_table(row_aid: [u8; 32]) -> SpawnGrantTable {
+        let mut t = SpawnGrantTable::new();
+        t.install(
+            b"svc",
+            row_aid,
+            SpawnAuthority::InitOnly,
+            [CapabilityGrant::Endpoint { endpoint: 40, rights: Rights::RECEIVE }].into_iter(),
+        )
+        .unwrap();
+        t
+    }
+
+    #[test]
+    fn register_and_install_row_returns_the_witness_for_its_process() {
+        use crate::ipc::capability::CapabilityManager;
+
+        let t = one_row_table(aid(9));
+        let row = t.lookup(b"svc").unwrap();
+        let mut cap_mgr = CapabilityManager::new_for_test();
+        let pid = ProcessId::new(4, 1);
+
+        let bound = register_and_install_row(&mut cap_mgr, pid, row).unwrap();
+
+        assert_eq!(bound.process_id(), pid);
+        assert_eq!(cap_mgr.get_principal(pid).unwrap(), Principal::from_aid(aid(9)));
+        let receive = CapabilityRights { send: false, receive: true, delegate: false, revoke: false };
+        assert!(cap_mgr.verify_access(pid, EndpointId(40), receive).is_ok());
+    }
+
+    #[test]
+    fn register_and_install_row_failed_install_leaves_no_entry() {
+        use crate::ipc::capability::{CapabilityError, CapabilityManager};
+
+        // The grant goes in, then the bind refuses the reserved AID: the
+        // failure lands after the process is registered and holds a
+        // capability, which is the state the rollback has to undo.
+        let t = one_row_table(cambios_abi::KERNEL_ORIGIN_SENDER);
+        let row = t.lookup(b"svc").unwrap();
+        let mut cap_mgr = CapabilityManager::new_for_test();
+        let pid = ProcessId::new(4, 1);
+        let before = cap_mgr.process_count();
+
+        assert_eq!(
+            register_and_install_row(&mut cap_mgr, pid, row),
+            Err(CapabilityError::ReservedPrincipal)
+        );
+
+        assert_eq!(cap_mgr.process_count(), before);
+        let receive = CapabilityRights { send: false, receive: true, delegate: false, revoke: false };
+        assert!(cap_mgr.verify_access(pid, EndpointId(40), receive).is_err());
+        assert!(cap_mgr.get_principal(pid).is_err());
+        // The slot is free again, for this id or the next generation.
+        assert!(cap_mgr.register_process(pid).is_ok());
+    }
+
+    #[test]
+    fn register_and_install_row_failed_registration_leaves_the_occupant() {
+        use crate::ipc::capability::{CapabilityError, CapabilityManager};
+
+        let t = one_row_table(aid(9));
+        let row = t.lookup(b"svc").unwrap();
+        let mut cap_mgr = CapabilityManager::new_for_test();
+
+        // Slot 4 is still registered to an earlier generation.
+        let occupant = ProcessId::new(4, 1);
+        cap_mgr.register_process(occupant).unwrap();
+        let _bound = cap_mgr.bind_principal(occupant, Principal::from_aid(aid(7))).unwrap();
+        let before = cap_mgr.process_count();
+
+        let newcomer = ProcessId::new(4, 2);
+        assert_eq!(
+            register_and_install_row(&mut cap_mgr, newcomer, row),
+            Err(CapabilityError::InvalidOperation)
+        );
+
+        // The error path removed nothing: the entry it found was not its own.
+        assert_eq!(cap_mgr.process_count(), before);
+        assert_eq!(cap_mgr.get_principal(occupant).unwrap(), Principal::from_aid(aid(7)));
+        assert!(cap_mgr.get_principal(newcomer).is_err());
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub mod timer;
 pub use task::{Task, TaskId, TaskState, Priority, CpuContext, ScheduleError, BlockReason};
 pub use task::{TaskExitRing, TASK_EXIT_RING_SIZE};
 pub use timer::{Timer, TimerConfig, AdaptiveTickMode};
+use crate::ipc::capability::IdentityBound;
 use core::fmt;
 use alloc::vec::Vec;
 use alloc::collections::VecDeque;
@@ -580,6 +581,13 @@ impl Scheduler {
     /// The caller must allocate a kernel stack, set up an initial SavedContext
     /// on it, and pass the resulting saved_rsp. On first dispatch via iretq,
     /// the task starts at entry_point with RSP = stack_top.
+    ///
+    /// The task is placed in its slot in `TaskState::Created`: in no ready
+    /// queue and not counted runnable, so no scheduling decision on this
+    /// CPU can select it. It runs only after [`Scheduler::admit`], which
+    /// takes the witness that its process has its Principal and grants
+    /// (ADR-018 § 5). A caller that cannot admit it calls
+    /// [`Scheduler::discard_created`].
     pub fn create_isr_task(
         &mut self,
         slot: usize,
@@ -612,16 +620,78 @@ impl Scheduler {
         }
 
         let task_id = TaskId::new(slot as u32, crate::task_generation(slot as u32));
-        let mut task = Task::new_with_stack(task_id, entry_point, saved_rsp, stack_top, priority);
-        task.in_ready_queue = true;
+        let task = Task::new_with_stack(task_id, entry_point, saved_rsp, stack_top, priority);
 
-        let band = priority_to_band(priority);
+        // Created: the slot is occupied and counted, and that is all. No
+        // ready-queue entry and no `runnable_count`: `admit` adds both.
         self.tasks[slot] = Some(task);
         self.task_count += 1;
-        self.runnable_count += 1;
-        self.ready_queues[band].push_back(task_id);
 
         Ok(task_id)
+    }
+
+    /// Admit a `Created` task: make it `Ready` and enqueue it (ADR-018 § 5).
+    ///
+    /// `bound` is the witness that the task's process has its Principal
+    /// bound, which `CapabilityManager::bind_principal` returns and which
+    /// the spawn paths reach only after the process is registered and its
+    /// grants are installed. The witness is consumed: one bind admits one
+    /// task. It must name the task's own process, so a witness obtained
+    /// for one process cannot admit another's task.
+    ///
+    /// Errors, each leaving the task exactly as it was:
+    /// - `TaskNotFound`: no task with this id (generation-checked).
+    /// - `InvalidTaskState`: the task is not `Created`, or the witness is
+    ///   for a different process.
+    ///
+    /// This is the only transition out of `Created` that leaves a task in
+    /// the scheduler, and the only place a spawned task enters a ready
+    /// queue for the first time. The caller holds this scheduler's lock and
+    /// kicks the CPU after dropping it, as for any wake.
+    pub fn admit(&mut self, task_id: TaskId, bound: IdentityBound) -> Result<(), ScheduleError> {
+        let band = {
+            let task = self.get_task_mut(task_id).ok_or(ScheduleError::TaskNotFound)?;
+            if task.state != TaskState::Created {
+                return Err(ScheduleError::InvalidTaskState);
+            }
+            if task.process_id != Some(bound.process_id()) {
+                return Err(ScheduleError::InvalidTaskState);
+            }
+            task.state = TaskState::Ready;
+            task.in_ready_queue = true;
+            priority_to_band(task.priority)
+        };
+        self.runnable_count += 1;
+        self.ready_queues[band].push_back(task_id);
+        Ok(())
+    }
+
+    /// Remove a `Created` task that will not be admitted, returning it so
+    /// the caller can free its kernel stack and its process.
+    ///
+    /// A `Created` task was never selected by any scheduling decision, so
+    /// no CPU is on its kernel stack, its page-table root or its slot, and
+    /// it is in no ready queue: removal is the whole of its scheduler-side
+    /// teardown, with nothing deferred to the reaper (ADR-034 § 3). The
+    /// lookup is generation-checked and the task must be `Created`; any
+    /// other task is refused and left untouched, so this can never take a
+    /// task that has run.
+    ///
+    /// The caller bumps the slot's generation under this same lock hold and
+    /// releases the global slot bit after dropping it, the order
+    /// [`Scheduler::reap_slot`]'s caller follows.
+    pub fn discard_created(&mut self, task_id: TaskId) -> Result<Task, ScheduleError> {
+        let task = self.get_task(task_id).ok_or(ScheduleError::TaskNotFound)?;
+        if task.state != TaskState::Created {
+            return Err(ScheduleError::InvalidTaskState);
+        }
+        let task = self
+            .tasks
+            .get_mut(task_id.slot() as usize)
+            .and_then(Option::take)
+            .ok_or(ScheduleError::TaskNotFound)?;
+        self.task_count = self.task_count.saturating_sub(1);
+        Ok(task)
     }
 
     /// Handle a timer tick - check if current task's time slice expired
@@ -1077,7 +1147,10 @@ impl Scheduler {
                 self.runnable_count = self.runnable_count.saturating_sub(1);
                 Ok(QuiesceArmResult::ParkedNow)
             }
-            TaskState::Blocked | TaskState::Terminated => {
+            // A Created task has never been on a CPU and stays off one
+            // until `admit`; it cannot be a channel peer, having made no
+            // syscall, so this arm is the total answer, not a reachable one.
+            TaskState::Created | TaskState::Blocked | TaskState::Terminated => {
                 Ok(QuiesceArmResult::AlreadyOffCpu)
             }
         }
@@ -1564,6 +1637,11 @@ impl Scheduler {
         }
         match task.state {
             TaskState::Running | TaskState::Terminated => Some(ScheduleError::InvalidTaskState),
+            // A Created task stays on the CPU spawn placed it on: the
+            // spawner admits or discards it under that one scheduler
+            // lock, found by the CPU index it chose, not through
+            // `TASK_CPU_MAP`. The refusal lifts at admission.
+            TaskState::Created => Some(ScheduleError::InvalidTaskState),
             TaskState::Ready | TaskState::Blocked => None,
         }
     }
@@ -1807,6 +1885,228 @@ mod tests {
         let task_id = scheduler.create_task(0x100000, 0x200000, Priority::NORMAL);
         assert!(task_id.is_ok());
         assert_eq!(scheduler.task_count, 2);
+    }
+
+    // ========================================================================
+    // ADR-018 § 5: identity before first run. A spawned task is `Created`
+    // until `admit`, and nothing selects, wakes, blocks or moves it.
+    // ========================================================================
+
+    /// The process a test task at `slot` stands for: one per slot.
+    fn test_process(slot: usize) -> crate::ipc::ProcessId {
+        crate::ipc::ProcessId::new(slot as u32, 0)
+    }
+
+    /// Place a task at `slot` the way the loader does: `Created`, with its
+    /// process recorded on it.
+    fn create_unadmitted(sched: &mut Scheduler, slot: usize, priority: Priority) -> TaskId {
+        let tid = sched
+            .create_isr_task(slot, 0x1000, 0x100 * slot as u64 + 0x10, 0x1_0000, priority)
+            .unwrap();
+        sched.get_task_mut(tid).unwrap().process_id = Some(test_process(slot));
+        tid
+    }
+
+    /// Spawn's two scheduler steps as one, for tests that want a runnable
+    /// task from the production constructor: create it at `slot`, give it
+    /// a process, admit it.
+    fn create_admitted(
+        sched: &mut Scheduler,
+        slot: usize,
+        entry: u64,
+        saved_rsp: u64,
+        stack_top: u64,
+        priority: Priority,
+    ) -> TaskId {
+        let tid = sched.create_isr_task(slot, entry, saved_rsp, stack_top, priority).unwrap();
+        sched.get_task_mut(tid).unwrap().process_id = Some(test_process(slot));
+        sched.admit(tid, IdentityBound::for_test(test_process(slot))).unwrap();
+        tid
+    }
+
+    /// Whether any ready queue holds `tid`.
+    fn queued(sched: &Scheduler, tid: TaskId) -> bool {
+        sched.ready_queues.iter().any(|q| q.contains(&tid))
+    }
+
+    #[test]
+    fn test_created_task_is_in_no_queue_and_not_runnable() {
+        let mut sched = Scheduler::new();
+        sched.init().unwrap();
+        let tid = create_unadmitted(&mut sched, 1, Priority::CRITICAL);
+
+        let task = sched.get_task(tid).unwrap();
+        assert_eq!(task.state, TaskState::Created);
+        assert!(!task.in_ready_queue);
+        assert!(!queued(&sched, tid));
+        assert_eq!(sched.task_count, 2, "the slot is occupied");
+        assert_eq!(sched.runnable_count, 0);
+        assert_eq!(sched.active_runnable_count(), 0, "the balancer does not count it");
+    }
+
+    #[test]
+    fn test_created_task_is_never_scheduled() {
+        // The highest band there is, and the only task besides idle: if
+        // any entry point could select a Created task, one of these would.
+        let mut sched = Scheduler::new();
+        sched.init().unwrap();
+        let tid = create_unadmitted(&mut sched, 1, Priority::CRITICAL);
+
+        for round in 0..64u64 {
+            let rsp = 0x10 + round;
+            let e = sched.note_entry();
+            match round % 4 {
+                0 => assert_eq!(sched.schedule(e), Ok(TaskId::IDLE)),
+                1 => assert!(sched.isr_tick_and_schedule(e, rsp).is_ok()),
+                2 => assert!(sched.isr_kick(e, rsp).is_ok()),
+                _ => assert!(sched.voluntary_yield(e, rsp).is_ok()),
+            }
+            assert_eq!(sched.current_task, Some(TaskId::IDLE), "round {round}");
+            assert_eq!(sched.get_task(tid).unwrap().state, TaskState::Created);
+        }
+        assert_eq!(sched.get_task(tid).unwrap().schedule_count, 0);
+    }
+
+    #[test]
+    fn test_created_task_cannot_be_woken_blocked_or_moved() {
+        let mut sched = Scheduler::new();
+        sched.init().unwrap();
+        let tid = create_unadmitted(&mut sched, 1, Priority::NORMAL);
+
+        assert_eq!(sched.wake_task(tid), Err(ScheduleError::InvalidTaskState));
+        assert_eq!(
+            sched.block_task(tid, BlockReason::MessageWait(1)),
+            Err(ScheduleError::InvalidTaskState)
+        );
+        assert_eq!(sched.wake_irq_waiters(5), 0);
+        assert_eq!(sched.pick_migratable_task(), None);
+        assert_eq!(sched.remove_task(tid).err(), Some(ScheduleError::InvalidTaskState));
+        assert_eq!(sched.arm_quiesce(tid, 7), Ok(QuiesceArmResult::AlreadyOffCpu));
+        assert!(!sched.reap_slot(tid), "the reaper frees only Terminated tasks");
+
+        let task = sched.get_task(tid).unwrap();
+        assert_eq!(task.state, TaskState::Created);
+        assert_eq!(task.block_reason, None);
+        assert_eq!(task.pending_quiesce_channel, None);
+        assert!(!queued(&sched, tid));
+        assert_eq!(sched.runnable_count, 0);
+    }
+
+    #[test]
+    fn test_admit_makes_a_created_task_ready_once() {
+        let mut sched = Scheduler::new();
+        sched.init().unwrap();
+        let tid = create_unadmitted(&mut sched, 1, Priority::NORMAL);
+
+        assert_eq!(sched.admit(tid, IdentityBound::for_test(test_process(1))), Ok(()));
+        let task = sched.get_task(tid).unwrap();
+        assert_eq!(task.state, TaskState::Ready);
+        assert!(task.in_ready_queue);
+        assert!(queued(&sched, tid));
+        assert_eq!(sched.runnable_count, 1);
+
+        // A second witness does not enqueue it again.
+        assert_eq!(
+            sched.admit(tid, IdentityBound::for_test(test_process(1))),
+            Err(ScheduleError::InvalidTaskState)
+        );
+        assert_eq!(sched.runnable_count, 1);
+        assert_eq!(sched.ready_queues.iter().map(|q| q.len()).sum::<usize>(), 1);
+
+        // And now the scheduler selects it.
+        let e = sched.note_entry();
+        assert_eq!(sched.schedule(e), Ok(tid));
+    }
+
+    #[test]
+    fn test_admit_refuses_a_witness_for_another_process() {
+        let mut sched = Scheduler::new();
+        sched.init().unwrap();
+        let tid = create_unadmitted(&mut sched, 1, Priority::NORMAL);
+
+        // Another process's bind.
+        assert_eq!(
+            sched.admit(tid, IdentityBound::for_test(test_process(2))),
+            Err(ScheduleError::InvalidTaskState)
+        );
+        // The same slot's earlier occupant: the generation differs.
+        assert_eq!(
+            sched.admit(tid, IdentityBound::for_test(crate::ipc::ProcessId::new(1, 1))),
+            Err(ScheduleError::InvalidTaskState)
+        );
+        // A task the loader never gave a process.
+        let bare = sched.create_isr_task(2, 0x1000, 0x210, 0x1_0000, Priority::NORMAL).unwrap();
+        assert_eq!(
+            sched.admit(bare, IdentityBound::for_test(test_process(2))),
+            Err(ScheduleError::InvalidTaskState)
+        );
+
+        for id in [tid, bare] {
+            assert_eq!(sched.get_task(id).unwrap().state, TaskState::Created);
+            assert!(!queued(&sched, id));
+        }
+        assert_eq!(sched.runnable_count, 0);
+    }
+
+    #[test]
+    fn test_admit_refuses_a_stale_task_id() {
+        let mut sched = Scheduler::new();
+        sched.init().unwrap();
+        let tid = create_unadmitted(&mut sched, 1, Priority::NORMAL);
+        let stale = TaskId::new(tid.slot(), tid.generation().wrapping_add(1));
+        assert_eq!(
+            sched.admit(stale, IdentityBound::for_test(test_process(1))),
+            Err(ScheduleError::TaskNotFound)
+        );
+        assert_eq!(sched.get_task(tid).unwrap().state, TaskState::Created);
+    }
+
+    #[test]
+    fn test_discard_created_removes_only_a_created_task() {
+        let mut sched = Scheduler::new();
+        sched.init().unwrap();
+        let created = create_unadmitted(&mut sched, 1, Priority::NORMAL);
+        let ready = create_admitted(&mut sched, 2, 0x1000, 0x210, 0x2_0000, Priority::NORMAL);
+
+        // A task that has been admitted may have run: never discarded.
+        assert_eq!(
+            sched.discard_created(ready).err(),
+            Some(ScheduleError::InvalidTaskState)
+        );
+        assert_eq!(sched.discard_created(TaskId::IDLE).err(), Some(ScheduleError::InvalidTaskState));
+        let stale = TaskId::new(created.slot(), created.generation().wrapping_add(1));
+        assert_eq!(sched.discard_created(stale).err(), Some(ScheduleError::TaskNotFound));
+        assert_eq!(sched.task_count, 3);
+
+        // The Created one goes, with what its teardown needs.
+        let task = sched.discard_created(created).unwrap();
+        assert_eq!(task.id, created);
+        assert_eq!(task.kernel_stack_top, 0x1_0000);
+        assert_eq!(task.process_id, Some(test_process(1)));
+        assert!(sched.tasks[1].is_none());
+        assert_eq!(sched.task_count, 2);
+        assert_eq!(sched.runnable_count, 1, "the Ready task's count is untouched");
+
+        // Gone: a second discard, or an admit with its witness, finds nothing.
+        assert_eq!(sched.discard_created(created).err(), Some(ScheduleError::TaskNotFound));
+        assert_eq!(
+            sched.admit(created, IdentityBound::for_test(test_process(1))),
+            Err(ScheduleError::TaskNotFound)
+        );
+        // The slot can be placed again.
+        assert!(sched.create_isr_task(1, 0x1000, 0x110, 0x1_0000, Priority::NORMAL).is_ok());
+    }
+
+    #[test]
+    fn test_task_state_transitions_out_of_and_into_created() {
+        use TaskState::*;
+        assert!(Created.can_transition_to(Ready));
+        for next in [Created, Running, Blocked, Terminated] {
+            assert!(!Created.can_transition_to(next), "Created -> {next}");
+        }
+        for from in [Ready, Running, Blocked, Terminated] {
+            assert!(!from.can_transition_to(Created), "{from} -> Created");
+        }
     }
 
     #[test]
@@ -2262,7 +2562,7 @@ mod tests {
     fn test_migrate_preserves_task_properties() {
         let mut src = Scheduler::new();
         src.init().unwrap();
-        let tid = src.create_isr_task(1, 0xDEAD, 0xBEEF, 0xCAFE, Priority::HIGH).unwrap();
+        let tid = create_admitted(&mut src, 1, 0xDEAD, 0xBEEF, 0xCAFE, Priority::HIGH);
 
         let mut dst = Scheduler::new();
         dst.init().unwrap();
@@ -2447,8 +2747,8 @@ mod tests {
     fn sched_switched_from_first_to_second() -> (Scheduler, TaskId, TaskId) {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let first = sched.create_isr_task(1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL).unwrap();
-        let second = sched.create_isr_task(2, 0x2000, 0x2222, 0x2_0000, Priority::NORMAL).unwrap();
+        let first = create_admitted(&mut sched, 1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL);
+        let second = create_admitted(&mut sched, 2, 0x2000, 0x2222, 0x2_0000, Priority::NORMAL);
         let e = sched.note_entry();
         assert_eq!(sched.schedule(e), Ok(first));
         let e = sched.note_entry();
@@ -2467,7 +2767,7 @@ mod tests {
     fn test_schedule_repick_leaves_leaving_clear() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let only = sched.create_isr_task(1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL).unwrap();
+        let only = create_admitted(&mut sched, 1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL);
         let e = sched.note_entry();
         assert_eq!(sched.schedule(e), Ok(only));
         // Re-picked over the idle task: it stays current, which protects it.
@@ -2494,7 +2794,7 @@ mod tests {
         // the Terminated refusal is the only thing protecting that stack.
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let dying = sched.create_isr_task(1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL).unwrap();
+        let dying = create_admitted(&mut sched, 1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL);
         let e = sched.note_entry();
         assert_eq!(sched.schedule(e), Ok(dying));
         sched.get_task_mut_pub(dying).unwrap().state = TaskState::Terminated;
@@ -2529,7 +2829,7 @@ mod tests {
         // once its CPU enters again, and pinned, which the pick did not see.
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let t = sched.create_isr_task(1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL).unwrap();
+        let t = create_admitted(&mut sched, 1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL);
         assert_eq!(sched.pick_migratable_task(), Some(t));
         let e = sched.note_entry();
         assert_eq!(sched.schedule(e), Ok(t));
@@ -2725,6 +3025,57 @@ mod tests {
         }
     }
 
+    /// Spawn, as `handle_spawn` does it in separate lock holds. A free slot
+    /// (one the reaper or a discard emptied) gets a new task, `Created`,
+    /// on CPU `c`. Otherwise one waiting task is admitted, as when its
+    /// process got its identity, or discarded, as when it could not. A
+    /// discard must find the task still `Created` and on no CPU's stack:
+    /// that is what lets the spawner free its stack and root inline.
+    fn model_spawn_step(
+        cpus: &mut [ModelCpu],
+        created: &mut Vec<(usize, TaskId)>,
+        c: usize,
+        rng: &mut ModelRng,
+        at: (u64, usize),
+    ) {
+        let free = (1..=MODEL_TASKS).find(|&slot| cpus.iter().all(|cpu| cpu.sched.tasks[slot].is_none()));
+        if let Some(slot) = free {
+            let tid = create_unadmitted(&mut cpus[c].sched, slot, Priority::NORMAL);
+            // The kernel bumps a slot's generation when it frees the slot,
+            // so the new task's id differs from its predecessor's and from
+            // any entry a migration left behind in a ready queue
+            // (`remove_task` cleans those lazily). The model keeps one
+            // generation per slot (the counter is a global the other tests
+            // share), so it drops those entries here, which is what a
+            // distinct id amounts to.
+            for cpu in cpus.iter_mut() {
+                for queue in cpu.sched.ready_queues.iter_mut() {
+                    queue.retain(|&queued_id| queued_id != tid);
+                }
+            }
+            created.push((c, tid));
+            return;
+        }
+        if created.is_empty() {
+            return;
+        }
+        let (home, tid) = created.swap_remove(rng.below(created.len()));
+        if rng.below(3) == 0 {
+            assert!(
+                !cpus.iter().any(|cpu| cpu.may_be_on(tid)),
+                "seed {} step {}: discarding {tid:?} while a CPU is on its stack",
+                at.0,
+                at.1,
+            );
+            let discarded = cpus[home].sched.discard_created(tid);
+            assert!(discarded.is_ok(), "seed {} step {}: discard {tid:?}: {:?}", at.0, at.1, discarded.err());
+        } else {
+            let witness = IdentityBound::for_test(test_process(tid.slot() as usize));
+            let admitted = cpus[home].sched.admit(tid, witness);
+            assert!(admitted.is_ok(), "seed {} step {}: admit {tid:?}: {admitted:?}", at.0, at.1);
+        }
+    }
+
     /// ADR-001 § Task Migration against a shadow model. Random
     /// interleavings of entries, stack switches, blocks, wakes, deaths,
     /// reaps and migrations on two CPUs; the model tracks which kernel
@@ -2734,6 +3085,13 @@ mod tests {
     /// finds its task unoccupied and still on its own CPU. The model's one
     /// assumption is the hardware's: no entry on a CPU between a switch
     /// decision and its stack switch (interrupts masked).
+    ///
+    /// The same run checks ADR-018 § 5. Tasks are created `Created`, and
+    /// spawn events create, admit and discard them among the other events
+    /// (wakes and migrations pick slots at random, so they land on
+    /// unadmitted tasks too). After every event, every task not yet
+    /// admitted is still `Created` on the scheduler it was placed on, in
+    /// no ready queue, and on no CPU.
     #[test]
     fn test_model_migration_never_takes_a_stack_in_use() {
         const SEEDS: u64 = 300;
@@ -2754,23 +3112,32 @@ mod tests {
                     }
                 })
                 .collect();
-            // Slots are global, as `claim_task_slot` makes them.
+            // Slots are global, as `claim_task_slot` makes them. Every task
+            // is placed `Created`, as the loader places it; the odd slots
+            // are admitted at once and the even ones wait for a spawn event.
+            let mut created: Vec<(usize, TaskId)> = Vec::new();
             for slot in 1..=MODEL_TASKS {
-                let saved_rsp = 0x100 * slot as u64 + 0x10;
-                cpus[slot % MODEL_CPUS]
-                    .sched
-                    .create_isr_task(slot, 0x1000, saved_rsp, 0x1_0000, Priority::NORMAL)
-                    .unwrap();
+                let home = slot % MODEL_CPUS;
+                let tid = create_unadmitted(&mut cpus[home].sched, slot, Priority::NORMAL);
+                if slot % 2 == 1 {
+                    cpus[home]
+                        .sched
+                        .admit(tid, IdentityBound::for_test(test_process(slot)))
+                        .unwrap();
+                } else {
+                    created.push((home, tid));
+                }
             }
             for step in 0..STEPS {
                 let at = (seed, step);
                 let c = rng.below(MODEL_CPUS);
-                match rng.below(6) {
+                match rng.below(7) {
                     0 => model_entry(&mut cpus[c], &mut rng),
                     1 => model_complete_switch(&mut cpus[c]),
                     2 => model_block_or_exit(&mut cpus, c, &mut rng, at),
                     3 => model_wake(&mut cpus, &mut rng),
                     4 => model_migrate(&mut cpus, c, &mut rng, at),
+                    5 => model_spawn_step(&mut cpus, &mut created, c, &mut rng, at),
                     _ => {
                         // The idle loop's reaper pass.
                         let cpu = &cpus[c];
@@ -2781,6 +3148,25 @@ mod tests {
                             model_drain(&mut cpus, c, at);
                         }
                     }
+                }
+                // ADR-018 § 5: a task that has not been admitted is still
+                // `Created` on the scheduler spawn placed it on, is in no
+                // ready queue, and no CPU has run it or is about to.
+                for &(home, tid) in &created {
+                    let state = cpus[home].sched.get_task(tid).map(|t| t.state);
+                    assert_eq!(
+                        state,
+                        Some(TaskState::Created),
+                        "seed {seed} step {step}: unadmitted {tid:?} left Created on CPU {home}",
+                    );
+                    assert!(
+                        !queued(&cpus[home].sched, tid),
+                        "seed {seed} step {step}: unadmitted {tid:?} is in a ready queue",
+                    );
+                    assert!(
+                        !cpus.iter().any(|cpu| cpu.may_be_on(tid) || cpu.sched.current_task == Some(tid)),
+                        "seed {seed} step {step}: a CPU runs unadmitted {tid:?}",
+                    );
                 }
                 for a in 0..MODEL_CPUS {
                     for b in (a + 1)..MODEL_CPUS {

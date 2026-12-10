@@ -489,7 +489,10 @@ pub struct LoadedProcess {
 /// 5. For each LOAD segment: allocate frames, map pages, copy data, zero BSS
 /// 6. Allocate and map user stack
 /// 7. Allocate kernel stack, set up SavedContext for iretq → ring 3
-/// 8. Register task in scheduler
+/// 8. Place the task in the scheduler, `Created`: it cannot run until the
+///    caller binds the process's identity and calls `Scheduler::admit`
+///    (ADR-018 § 5). A caller that cannot do so discards the task and the
+///    process (`reap::discard_created_process`).
 ///
 /// The caller is responsible for lock ordering if calling from a context
 /// where the global spinlocks are in play. During boot init (single-threaded),
@@ -768,7 +771,7 @@ pub fn load_elf_process(
         }
     }
 
-    // --- Step 8: Register task in scheduler ---
+    // --- Step 8: Place the task in the scheduler (Created, not runnable) ---
     // Claim a globally-arbitrated slot first. The slot namespace is shared
     // across all CPUs (TASK_CPU_MAP / TASK_GENERATION / ADR-034 (slot, gen)
     // identity), so only a global claim guarantees two concurrent spawns on

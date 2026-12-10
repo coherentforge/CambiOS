@@ -357,8 +357,12 @@ fn drain_one() -> bool {
 /// allocator with `Layout::from_size_align(KERNEL_STACK_SIZE, 16)`, and
 /// `kernel_stack_top == base + KERNEL_STACK_SIZE`, so the base pointer handed
 /// back to `dealloc` is exactly `kstack_top - KERNEL_STACK_SIZE`.
+///
+/// Two callers, each of which establishes that no CPU is on the stack and
+/// that it is freed once: [`drain_one`] for a task that ran and died, and
+/// `reap::discard_created_process` for a task that never ran.
 #[cfg(not(test))]
-fn free_kernel_stack(kstack_top: u64) {
+pub(crate) fn free_kernel_stack(kstack_top: u64) {
     let base = (kstack_top - crate::loader::KERNEL_STACK_SIZE as u64) as *mut u8;
     // `KERNEL_STACK_SIZE` is non-zero and `16` is a power of two, so this
     // never errors; match rather than `unwrap()` (banned in kernel code) and
@@ -366,11 +370,18 @@ fn free_kernel_stack(kstack_top: u64) {
     if let Ok(layout) = Layout::from_size_align(crate::loader::KERNEL_STACK_SIZE, 16) {
         // SAFETY: `base` is the exact pointer `alloc(layout)` returned in
         // `load_elf_process` (kstack_top = base + KERNEL_STACK_SIZE, same
-        // layout). The owning task is `Terminated` and has executed its
-        // terminal `yield_save_and_switch`, so no CPU's RSP/SP is within this
-        // region and the task is never rescheduled — no live reference
-        // remains. Freed exactly once: the item is enqueued only by the winner
-        // of the `Running -> Terminated` transition (ADR-034 §3 enqueue-once).
+        // layout). No CPU's RSP/SP is within the region and no live
+        // reference remains, by one of two routes. Reaper: the owning task
+        // is `Terminated` and has executed its terminal
+        // `yield_save_and_switch`, and is never rescheduled; freed exactly
+        // once because the item is enqueued only by the winner of the
+        // `Running -> Terminated` transition (ADR-034 §3 enqueue-once).
+        // Discard: `Scheduler::discard_created` returned the task, which it
+        // does only for a task still `Created`, a state no scheduling
+        // decision selects, so the task was never dispatched onto this
+        // stack; freed exactly once because the removal took the task out
+        // of its slot under the scheduler lock, so a second discard finds
+        // nothing.
         unsafe { alloc::alloc::dealloc(base, layout) };
     }
 }

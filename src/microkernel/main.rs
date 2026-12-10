@@ -1887,7 +1887,8 @@ fn create_init_process(
     // HHDM, and read-only for the duration of ELF loading.
     let binary = unsafe { core::slice::from_raw_parts(init_addr, init_size) };
 
-    // Load + schedule init. Same lock discipline as the module loop:
+    // Load init; its task is placed `Created` and admitted further down,
+    // once it has its identity. Same lock discipline as the module loop:
     // PROCESS_TABLE(7) → FRAME_ALLOCATOR(8) while the caller holds the
     // scheduler exclusively.
     let result = {
@@ -1938,7 +1939,7 @@ fn create_init_process(
     // caps, no grant authority of any kind — grants flow from the
     // kernel's transcribed table at spawn time, so init cannot widen,
     // forge, or reassign them.
-    {
+    let bound = {
         let mut cap_guard = cambios_core::CAPABILITY_MANAGER.lock();
         let cap_mgr = match cap_guard.as_mut() {
             Some(m) => m,
@@ -1947,7 +1948,7 @@ fn create_init_process(
                 return Err(BootError::InitCreationFailed);
             }
         };
-        let ok = cap_mgr.register_process(result.process_id).is_ok()
+        let granted = cap_mgr.register_process(result.process_id).is_ok()
             && cap_mgr
                 .grant_capability(
                     result.process_id,
@@ -1957,20 +1958,37 @@ fn create_init_process(
                 .is_ok()
             && cap_mgr
                 .grant_system_capability(result.process_id, CapabilityKind::CreateProcess)
-                .is_ok()
-            && cap_mgr
-                .bind_principal(result.process_id, Principal::from_aid(identity.aid))
                 .is_ok();
-        if !ok {
+        if !granted {
             println!("✗ init capability setup failed");
             return Err(BootError::InitCreationFailed);
         }
-    }
+        // The bind is last, after the grants: its witness is what admits
+        // init's task below.
+        match cap_mgr.bind_principal(result.process_id, Principal::from_aid(identity.aid)) {
+            Ok(bound) => bound,
+            Err(e) => {
+                println!("✗ init Principal bind failed: {}", e);
+                return Err(BootError::InitCreationFailed);
+            }
+        }
+    };
 
     // Record init's identity — this is what arms handle_spawn's
     // manifest branch (dormant since step 5).
     if cambios_core::manifest::set_init_process(result.process_id).is_err() {
         println!("✗ init identity already set (double init creation)");
+        return Err(BootError::InitCreationFailed);
+    }
+
+    // Created → Ready (ADR-018 § 5): the loader placed init's task
+    // `Created`, and it becomes runnable here, with its Principal bound
+    // and its grants installed. Boot is single-threaded and holds the CPU
+    // until hand-off, so nothing could have run it sooner; the same two
+    // steps as `handle_spawn` keep one rule for every task the loader
+    // creates.
+    if let Err(e) = scheduler.admit(result.task_id, bound) {
+        println!("✗ init could not be admitted: {}", e);
         return Err(BootError::InitCreationFailed);
     }
 

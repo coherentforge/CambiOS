@@ -2386,13 +2386,47 @@ impl SyscallDispatcher {
         }
     }
 
+    /// End a spawn whose task could not be given its identity or admitted
+    /// (ADR-018 § 5): discard the `Created` task and its process, audit the
+    /// refused syscall, and return the error `SYS_SPAWN` reports.
+    ///
+    /// Called with no hierarchy lock held; `discard_created_process` takes
+    /// SCHEDULER(1), CAPABILITY_MANAGER(4) and PROCESS_TABLE(7) →
+    /// FRAME_ALLOCATOR(8) in turn.
+    fn abandon_spawn(
+        ctx: &SyscallContext,
+        home_cpu: usize,
+        task_id: crate::scheduler::TaskId,
+        process_id: ProcessId,
+    ) -> SyscallError {
+        let outcome = crate::reap::discard_created_process(home_cpu, task_id, process_id);
+        crate::audit::emit(crate::audit::RawAuditEvent::syscall_denied(
+            ctx.process_id,
+            SyscallNumber::Spawn as u64,
+            crate::audit::now(),
+            0,
+        ));
+        crate::println!(
+            "  [Spawn] task {} process {} never ran: {:?}",
+            task_id.slot(), process_id.slot(), outcome
+        );
+        SyscallError::PermissionDenied
+    }
+
     /// SYS_SPAWN: Spawn a boot module by name.
     ///
     /// Args: arg1 = name_ptr (user), arg2 = name_len
     /// Returns: new task ID on success, negative error otherwise.
     ///
-    /// Lock ordering: PROCESS_TABLE(6) → FRAME_ALLOCATOR(7), then
-    /// CAPABILITY_MANAGER(4) separately after dropping the first two.
+    /// The new task is created `Created` and admitted only after its
+    /// process is registered with the manifest row's AID and grants; if
+    /// that fails the task and process are discarded and the call returns
+    /// `PermissionDenied` (ADR-018 § 5).
+    ///
+    /// Lock ordering, four holds in sequence, never nested across one
+    /// another: SCHEDULER(1) → PROCESS_TABLE(7) → FRAME_ALLOCATOR(8) to
+    /// build the process and place the task; CAPABILITY_MANAGER(4) to give
+    /// it its identity; SCHEDULER(1) to admit it.
     fn handle_spawn(args: SyscallArgs, ctx: &SyscallContext) -> SyscallResult {
         use crate::loader::{self, SignedBinaryVerifier};
         use crate::scheduler::Priority;
@@ -2492,101 +2526,109 @@ impl SyscallDispatcher {
             best
         };
 
-        // Lock ordering: SCHEDULER(1) → PROCESS_TABLE(6) → FRAME_ALLOCATOR(7)
-        let mut sched_guard = crate::PER_CPU_SCHEDULER[home_cpu].lock();
-        let mut pt_guard = crate::PROCESS_TABLE.lock();
-        let mut fa_guard = crate::FRAME_ALLOCATOR.lock();
+        // Lock ordering: SCHEDULER(1) → PROCESS_TABLE(7) → FRAME_ALLOCATOR(8).
+        //
+        // The task leaves this block `Created` (ADR-018 § 5): it holds its
+        // slot on `home_cpu`'s scheduler but is in no ready queue, so no
+        // scheduling decision can select it, and it does not migrate. It
+        // becomes runnable only at `admit` below, after its process has
+        // its Principal and grants.
+        let (process_id, new_task_id) = {
+            let mut sched_guard = crate::PER_CPU_SCHEDULER[home_cpu].lock();
+            let mut pt_guard = crate::PROCESS_TABLE.lock();
+            let mut fa_guard = crate::FRAME_ALLOCATOR.lock();
 
-        let sched = sched_guard.as_mut().ok_or(SyscallError::OutOfMemory)?;
-        let pt = pt_guard.as_mut().ok_or(SyscallError::OutOfMemory)?;
+            let sched = sched_guard.as_mut().ok_or(SyscallError::OutOfMemory)?;
+            let pt = pt_guard.as_mut().ok_or(SyscallError::OutOfMemory)?;
 
-        // Process table allocates the slot internally;
-        // ProcessId returned in the result.
-        let result = loader::load_elf_process(
-            binary,
-            Priority::NORMAL,
-            &verifier,
-            pt,
-            &mut fa_guard,
-            sched,
-        ).map_err(|_| SyscallError::OutOfMemory)?;
-        let process_id = result.process_id;
+            // Process table allocates the slot internally;
+            // ProcessId returned in the result.
+            let result = loader::load_elf_process(
+                binary,
+                Priority::NORMAL,
+                &verifier,
+                pt,
+                &mut fa_guard,
+                sched,
+            ).map_err(|_| SyscallError::OutOfMemory)?;
 
-        let new_task_id = result.task_id;
-
-        // Set parent on the new task so handle_exit can wake us
-        if let Some(task) = sched.get_task_mut_pub(new_task_id) {
-            task.parent_task = Some(ctx.task_id);
-        }
-
-        // Register task in CPU map
-        crate::set_task_cpu(new_task_id.slot(), home_cpu as u16);
-
-        // The policy service interprets the manifest's per-entry
-        // syscall sets (ADR-006): hand it the same signed blob init
-        // reads, at the same contract address, before the task can
-        // run. A failure here is printed, not fatal to the spawn — the
-        // service exits on the missing header, init's restart budget
-        // surfaces it, and every query meanwhile times out to Deny.
-        // Fail closed, loudly.
-        if name == b"policy-service" {
-            // SAFETY: result.cr3 is the fresh root load_elf_process
-            // just created; the task cannot be scheduled while
-            // `sched_guard` (its home CPU's scheduler) is held, and
-            // `fa_guard` is the held FRAME_ALLOCATOR the contract asks
-            // for.
-            let mapped = unsafe { crate::manifest::map_blob_into(result.cr3, &mut fa_guard) };
-            if let Err(e) = mapped {
-                crate::println!("  [Spawn] manifest mapping for policy-service FAILED: {:?}", e);
+            // Set parent on the new task so its exit can wake us
+            if let Some(task) = sched.get_task_mut_pub(result.task_id) {
+                task.parent_task = Some(ctx.task_id);
             }
-        }
 
-        // Drop all locks before acquiring CAPABILITY_MANAGER(4)
-        // Note: CAPABILITY_MANAGER is level 4, lower than SCHEDULER(1), but
-        // we already released SCHEDULER. The ordering constraint is about
-        // simultaneous holding, not sequential acquisition.
-        drop(sched_guard);
-        drop(fa_guard);
-        drop(pt_guard);
+            // Register task in CPU map
+            crate::set_task_cpu(result.task_id.slot(), home_cpu as u16);
 
-        // The task is Ready on a core that may be halted: kick it.
-        if crate::cpu_is_idle(home_cpu) {
-            crate::arch::kick_cpu(home_cpu);
-        }
-
-        // Register capabilities for the new process (CAPABILITY_MANAGER lock = level 4)
-        {
-            let mut cap_guard = crate::CAPABILITY_MANAGER.lock();
-            if let Some(cap_mgr) = cap_guard.as_mut() {
-                let _ = cap_mgr.register_process(process_id);
-                // Exactly the entry's grants + the entry's AID. Failure
-                // here means a kernel invariant broke (the row was
-                // validated at boot; the process is fresh) — report it
-                // loudly; the under-granted process is fail-safe (it can
-                // compute and exit, nothing else) and teardown policy is
-                // the spawner's (init's, via the restart machinery, for
-                // boot-wave rows).
-                // Revisit when: ADR-019 restart policy lands
-                // (migration step 10).
-                if let Err(e) =
-                    crate::manifest::install_manifest_row(cap_mgr, process_id, &manifest_row)
-                {
-                    crate::println!(
-                        "  [Spawn] manifest grant install FAILED for '{}': {}",
-                        core::str::from_utf8(name).unwrap_or("?"), e
-                    );
+            // The policy service interprets the manifest's per-entry
+            // syscall sets (ADR-006): hand it the same signed blob init
+            // reads, at the same contract address, before the task can
+            // run. A failure here is printed, not fatal to the spawn — the
+            // service exits on the missing header, init's restart budget
+            // surfaces it, and every query meanwhile times out to Deny.
+            // Fail closed, loudly.
+            if name == b"policy-service" {
+                // SAFETY: result.cr3 is the fresh root load_elf_process
+                // just created; its task is `Created`, which no CPU can
+                // run, so nothing else references the root; and
+                // `fa_guard` is the held FRAME_ALLOCATOR the contract
+                // asks for.
+                let mapped = unsafe { crate::manifest::map_blob_into(result.cr3, &mut fa_guard) };
+                if let Err(e) = mapped {
+                    crate::println!("  [Spawn] manifest mapping for policy-service FAILED: {:?}", e);
                 }
             }
-        }
+
+            (result.process_id, result.task_id)
+        };
+
+        // Identity before first run (ADR-018 § 5). CAPABILITY_MANAGER(4),
+        // taken with every lock above released: register the process,
+        // install exactly the row's grants, bind the row's AID. The witness
+        // of that bind is what `admit` takes. A failure here means a kernel
+        // invariant broke (the row was validated at boot; the process is
+        // fresh), and so does an absent manager: either way the task never
+        // becomes runnable.
+        let bound = {
+            let mut cap_guard = crate::CAPABILITY_MANAGER.lock();
+            match cap_guard.as_mut() {
+                Some(cap_mgr) => match crate::manifest::register_and_install_row(
+                    cap_mgr,
+                    process_id,
+                    &manifest_row,
+                ) {
+                    Ok(bound) => Some(bound),
+                    Err(e) => {
+                        crate::println!(
+                            "  [Spawn] manifest grant install FAILED for '{}': {}",
+                            core::str::from_utf8(name).unwrap_or("?"), e
+                        );
+                        None
+                    }
+                },
+                None => {
+                    crate::println!(
+                        "  [Spawn] no capability manager: '{}' cannot be given its identity",
+                        core::str::from_utf8(name).unwrap_or("?")
+                    );
+                    None
+                }
+            }
+        };
+        let Some(bound) = bound else {
+            return Err(Self::abandon_spawn(ctx, home_cpu, new_task_id, process_id));
+        };
 
         // The policy service arrives via init's manifest-driven spawn,
         // so its identification (POLICY_SERVICE_PID for the
-        // response-endpoint write gate + interceptor reentrancy bypass,
-        // POLICY_SERVICE_READY to end the pre-enforcement window) happens
-        // here, keyed off the same manifest name that keyed the grants.
-        // Its row is init-only, so nothing shell-spawned can claim the
-        // identity.
-        if name == b"policy-service" {
+        // response-endpoint write gate + interceptor reentrancy bypass)
+        // happens here, keyed off the same manifest name that keyed the
+        // grants. Its row is init-only, so nothing shell-spawned can
+        // claim the identity. Written while the task is still `Created`:
+        // the kernel knows which process is the policy service before
+        // that process can make its first syscall.
+        let is_policy_service = name == b"policy-service";
+        if is_policy_service {
             crate::POLICY_SERVICE_PID.store(
                 process_id.as_raw(),
                 core::sync::atomic::Ordering::Release,
@@ -2595,6 +2637,40 @@ impl SyscallDispatcher {
                 new_task_id.as_raw(),
                 core::sync::atomic::Ordering::Release,
             );
+        }
+
+        // Created → Ready, on the scheduler the task was created on. The
+        // refusals (not found, not Created, a witness for another process)
+        // cannot arise for a task this call created and a witness it just
+        // obtained for that task's process; if one does, the task is
+        // discarded like any other that could not be admitted.
+        let admitted = {
+            let mut sched_guard = crate::PER_CPU_SCHEDULER[home_cpu].lock();
+            match sched_guard.as_mut() {
+                Some(sched) => sched.admit(new_task_id, bound).is_ok(),
+                None => false,
+            }
+        };
+        if !admitted {
+            if is_policy_service {
+                // u64::MAX is both statics' "not identified" value.
+                crate::POLICY_SERVICE_PID.store(u64::MAX, core::sync::atomic::Ordering::Release);
+                crate::POLICY_SERVICE_TASK.store(u64::MAX, core::sync::atomic::Ordering::Release);
+            }
+            crate::println!(
+                "  [Spawn] '{}' could not be admitted",
+                core::str::from_utf8(name).unwrap_or("?")
+            );
+            return Err(Self::abandon_spawn(ctx, home_cpu, new_task_id, process_id));
+        }
+
+        // The task is Ready on a core that may be halted: kick it. The
+        // scheduler lock is dropped, as the kick requires.
+        if crate::cpu_is_idle(home_cpu) {
+            crate::arch::kick_cpu(home_cpu);
+        }
+
+        if is_policy_service {
             // Enforcement is NOT switched on here. It starts when this
             // process registers the query endpoint (handle_register_endpoint):
             // a query sent before that landed on a queue the registration

@@ -429,6 +429,39 @@ impl ProcessCapabilities {
     }
 }
 
+/// Witness that a process has its Principal bound (ADR-018 § 5).
+///
+/// The only constructor is the success path of
+/// [`CapabilityManager::bind_principal`], and the type is neither `Clone`
+/// nor `Copy`, so holding one means that call returned `Ok` for this
+/// process and the value has not been spent. `Scheduler::admit` consumes
+/// it to move a task from `Created` to `Ready`, and refuses a witness
+/// whose process is not the task's own. Binding is the last step of
+/// `manifest::install_manifest_row` and of init's creation at boot, so a
+/// witness reached through either also means the grants went in first.
+///
+/// The `ProcessId` carries its slot's generation: a witness for an earlier
+/// occupant of a process slot does not match a later one.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "an unspent witness leaves its task Created: admit it or discard the task"]
+pub struct IdentityBound {
+    process_id: ProcessId,
+}
+
+impl IdentityBound {
+    /// The process whose Principal was bound.
+    pub fn process_id(&self) -> ProcessId {
+        self.process_id
+    }
+
+    /// A witness for scheduler unit tests, which have no capability
+    /// manager. Test-only: production code has no way to mint one.
+    #[cfg(test)]
+    pub fn for_test(process_id: ProcessId) -> Self {
+        Self { process_id }
+    }
+}
+
 /// Global capability manager for the system
 ///
 /// Tracks capabilities for all processes. Central policy enforcement point.
@@ -606,11 +639,15 @@ impl CapabilityManager {
     /// transcribes). This is the boundary check that lets message
     /// construction trust the table without branching on the Principal in
     /// the hot path (ADR-026 § 1).
+    ///
+    /// Returns the [`IdentityBound`] witness for this process: the value
+    /// `Scheduler::admit` requires before a created task may run (ADR-018
+    /// § 5). A process is bound once, so it yields one witness.
     pub fn bind_principal(
         &mut self,
         process_id: ProcessId,
         principal: Principal,
-    ) -> Result<(), CapabilityError> {
+    ) -> Result<IdentityBound, CapabilityError> {
         if !cambios_abi::WireSender::is_bindable_aid(principal.aid()) {
             return Err(CapabilityError::ReservedPrincipal);
         }
@@ -619,7 +656,7 @@ impl CapabilityManager {
             return Err(CapabilityError::InvalidOperation); // Already bound
         }
         caps.principal = Some(principal);
-        Ok(())
+        Ok(IdentityBound { process_id })
     }
 
     /// Get the Principal bound to a process.
@@ -1112,7 +1149,7 @@ mod tests {
         let principal = Principal::from_public_key([0xAA; 32]);
 
         mgr.register_process(proc_id).unwrap();
-        mgr.bind_principal(proc_id, principal).unwrap();
+        let _bound = mgr.bind_principal(proc_id, principal).unwrap();
 
         let retrieved = mgr.get_principal(proc_id).unwrap();
         assert_eq!(retrieved, principal);
@@ -1134,7 +1171,7 @@ mod tests {
             assert!(mgr.get_principal(proc_id).is_err(), "nothing was bound");
         }
         // A real AID still binds afterwards.
-        mgr.bind_principal(proc_id, Principal::from_aid([0x42; 32])).unwrap();
+        let _bound = mgr.bind_principal(proc_id, Principal::from_aid([0x42; 32])).unwrap();
     }
 
     #[test]
@@ -1145,7 +1182,7 @@ mod tests {
         let p2 = Principal::from_public_key([0xBB; 32]);
 
         mgr.register_process(proc_id).unwrap();
-        mgr.bind_principal(proc_id, p1).unwrap();
+        let _bound = mgr.bind_principal(proc_id, p1).unwrap();
 
         // Second bind should fail — prevents identity theft
         assert!(mgr.bind_principal(proc_id, p2).is_err());

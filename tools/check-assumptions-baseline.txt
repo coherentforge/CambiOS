@@ -268,9 +268,9 @@ src/loader/mod.rs:308:TRAILER_VERSION_V1
 src/loader/mod.rs:310:TRAILER_ALGO_ED25519
 src/loader/mod.rs:312:SIGNATURE_TRAILER_V1_ED25519_SIZE
 src/loader/mod.rs:319:SIGNATURE_TRAILER_SIZE
-src/loader/mod.rs:709:ISR_FRAME_SIZE
-src/loader/mod.rs:711:ISR_FRAME_SIZE
-src/loader/mod.rs:713:ISR_FRAME_SIZE
+src/loader/mod.rs:712:ISR_FRAME_SIZE
+src/loader/mod.rs:714:ISR_FRAME_SIZE
+src/loader/mod.rs:716:ISR_FRAME_SIZE
 src/memory/buddy_allocator.rs:20:MIN_ORDER
 src/memory/buddy_allocator.rs:21:MIN_SIZE
 src/memory/buddy_allocator.rs:24:MAX_ORDER

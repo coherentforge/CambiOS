@@ -1485,7 +1485,7 @@ mod tests {
         // Set up: register process, grant capability, bind Principal
         cap_mgr.register_process(proc_id).unwrap();
         cap_mgr.grant_capability(proc_id, endpoint, CapabilityRights::FULL).unwrap();
-        cap_mgr.bind_principal(proc_id, principal).unwrap();
+        let _bound = cap_mgr.bind_principal(proc_id, principal).unwrap();
 
         // Send a message through the capability-checked path
         mgr.send_message_with_capability(proc_id, endpoint, EndpointId(0), b"x", &cap_mgr)
@@ -1509,7 +1509,7 @@ mod tests {
         let proc_id = ProcessId::new(0, 0);
         let principal = Principal::from_aid([0x5A; 32]);
         cap_mgr.register_process(proc_id).unwrap();
-        cap_mgr.bind_principal(proc_id, principal).unwrap();
+        let _bound = cap_mgr.bind_principal(proc_id, principal).unwrap();
         for ep in 0..MAX_ENDPOINTS as u32 {
             let endpoint = EndpointId(ep);
             cap_mgr.grant_capability(proc_id, endpoint, CapabilityRights::FULL).unwrap();

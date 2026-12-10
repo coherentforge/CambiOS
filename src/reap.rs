@@ -38,6 +38,11 @@
 //! `CLUSTER_MANAGER(5)` (released before `do_cluster_revoke` re-enters),
 //! `PROCESS_TABLE(7) → FRAME_ALLOCATOR(8)`; the exit ring and the reaper
 //! queue are their own domains, never held with a hierarchy lock.
+//!
+//! A process that never ran is not reaped. Spawn creates a task
+//! `Created` and admits it only once its process has its identity; when
+//! that fails, [`discard_created_process`] frees the task and the process
+//! inline from the spawner's context (ADR-018 § 5, ADR-034 § 3).
 
 use crate::ipc::{Principal, ProcessId};
 use crate::scheduler::TaskId;
@@ -482,4 +487,113 @@ pub fn reap_process(
             }
         }
     }
+}
+
+/// What [`discard_created_process`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscardOutcome {
+    /// The task was removed in `Created` and everything it and its
+    /// process held was freed.
+    Discarded,
+    /// The scheduler refused: the task at that id was not `Created`, or
+    /// was not there. Nothing was freed. A task that is not `Created` may
+    /// have run, so freeing its stack or root here could free memory a
+    /// CPU is on; leaving it allocated is the safe failure.
+    Refused,
+}
+
+/// Tear down a process whose task is still `Created`: spawn built it and
+/// could not give it its identity, so it will never be admitted (ADR-018
+/// § 5, ADR-034 § 3).
+///
+/// This is not a reap. A reap runs in the dying task's own context and
+/// must defer the root, the kernel stack and the slot it is standing on
+/// to the reaper. A `Created` task was never selected by any scheduling
+/// decision, so no CPU is on any of the three, and the spawner frees all
+/// of it inline, here, from its own context. No exit record is latched
+/// and no parent is woken: the task's id was never returned to anyone.
+///
+/// `home_cpu` is the CPU spawn placed the task on. A `Created` task does
+/// not migrate, so that scheduler still holds it.
+///
+/// Lock ordering: each hierarchy lock is taken and released in turn —
+/// `SCHEDULER(1)` of `home_cpu`, then `CAPABILITY_MANAGER(4)`, then
+/// `PROCESS_TABLE(7) → FRAME_ALLOCATOR(8)`. The slot bitmap and the heap
+/// allocator are their own domains. Called with no hierarchy lock held.
+pub fn discard_created_process(
+    home_cpu: usize,
+    task_id: TaskId,
+    process_id: ProcessId,
+) -> DiscardOutcome {
+    if home_cpu >= crate::MAX_CPUS {
+        return DiscardOutcome::Refused;
+    }
+
+    // Scheduler first: once the task is out of its slot nothing can find
+    // it, and `discard_created` is what proves it never ran. The
+    // generation is bumped under the same lock hold as the removal, the
+    // reaper's order, so no later occupant of the slot can carry this id.
+    let removed = {
+        let mut sched_guard = crate::PER_CPU_SCHEDULER[home_cpu].lock();
+        match sched_guard.as_mut() {
+            Some(sched) => match sched.discard_created(task_id) {
+                Ok(task) => {
+                    crate::bump_task_generation(task_id.slot());
+                    Some(task.kernel_stack_top)
+                }
+                Err(_) => None,
+            },
+            None => None,
+        }
+    };
+    let Some(kstack_top) = removed else {
+        crate::println!(
+            "  [Spawn] WARN: task {} not discarded (not Created); nothing freed",
+            task_id.slot()
+        );
+        return DiscardOutcome::Refused;
+    };
+
+    // The slot is empty and its generation bumped: clear the CPU map entry
+    // spawn wrote, then return the global bit (after the bump, so the next
+    // claimer reads the new generation).
+    crate::set_task_cpu(task_id.slot(), crate::TASK_CPU_NONE);
+    crate::release_task_slot(task_id.slot() as usize);
+
+    // The capability-table entry, if registration got that far. A miss
+    // means there was none (registration failed, or the install's own
+    // rollback removed it); either way no entry is left under this id.
+    {
+        let mut cap_guard = crate::CAPABILITY_MANAGER.lock();
+        if let Some(cap_mgr) = cap_guard.as_mut() {
+            let _ = cap_mgr.unregister_process(process_id);
+        }
+    }
+
+    // The process: its mapped frames, its heap, then its page tables.
+    // `destroy_process` hands the root back instead of freeing it because
+    // on the exit path that root is the caller's active one. Here it is
+    // the root of a process that never ran, loaded on no CPU, and the
+    // caller's own root is a different one, so it is freed in the same
+    // `FRAME_ALLOCATOR` hold (ADR-034 § 1: logically dead, zero occupancy;
+    // the hold is what excludes a walker by physical address).
+    {
+        let mut pt_guard = crate::PROCESS_TABLE.lock();
+        if let Some(pt) = pt_guard.as_mut() {
+            let mut fa_guard = crate::FRAME_ALLOCATOR.lock();
+            if let Some(root) = pt.destroy_process(process_id, &mut fa_guard) {
+                crate::memory::paging::reclaim_process_page_tables(root, &mut fa_guard);
+            }
+        }
+    }
+
+    // The kernel stack, last, with every hierarchy lock released.
+    #[cfg(not(test))]
+    if kstack_top != 0 {
+        crate::reaper::free_kernel_stack(kstack_top);
+    }
+    #[cfg(test)]
+    let _ = kstack_top;
+
+    DiscardOutcome::Discarded
 }

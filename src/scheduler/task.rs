@@ -173,6 +173,14 @@ const fn slice_for(priority: Priority) -> u32 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskState {
+    /// Created by spawn and not yet admitted (ADR-018 § 5). The task
+    /// holds its slot and its kernel stack but is in no ready queue, is
+    /// not counted runnable, and no scheduler decision selects it; it
+    /// can be neither woken, blocked nor migrated. It leaves this state
+    /// in one of two ways: `Scheduler::admit` makes it `Ready` once its
+    /// process has its Principal and grants, or
+    /// `Scheduler::discard_created` removes it.
+    Created,
     /// Task is ready to run
     Ready,
     /// Task is currently running on CPU
@@ -186,6 +194,7 @@ pub enum TaskState {
 impl fmt::Display for TaskState {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            TaskState::Created => write!(f, "Created"),
             TaskState::Ready => write!(f, "Ready"),
             TaskState::Running => write!(f, "Running"),
             TaskState::Blocked => write!(f, "Blocked"),
@@ -198,6 +207,13 @@ impl TaskState {
     /// Verify valid state transition
     pub fn can_transition_to(&self, next: TaskState) -> bool {
         match (self, next) {
+            // Created → Ready (admitted, ADR-018 § 5). The only way out
+            // of Created that leaves a task: a discarded one is removed,
+            // not moved to another state. Nothing transitions into
+            // Created; a task is constructed in it.
+            (TaskState::Created, TaskState::Ready) => true,
+            (TaskState::Created, _) => false,
+            (_, TaskState::Created) => false,
             // Ready → Running (selected by scheduler)
             (TaskState::Ready, TaskState::Running) => true,
             // Running → Ready (preempted or yields)
@@ -639,7 +655,11 @@ impl Task {
         }
     }
 
-    /// Create a task with a pre-initialized kernel stack for ISR-driven context switching
+    /// Create a task with a pre-initialized kernel stack for ISR-driven context switching.
+    ///
+    /// The task starts `Created`, not `Ready`: this is the constructor
+    /// behind every spawned task, and a spawned task may not run until
+    /// its process has its identity (ADR-018 § 5).
     pub fn new_with_stack(
         id: TaskId,
         entry_point: u64,
@@ -649,7 +669,7 @@ impl Task {
     ) -> Self {
         Task {
             id,
-            state: TaskState::Ready,
+            state: TaskState::Created,
             context: CpuContext::new(entry_point, kernel_stack_top),
             priority,
             time_slice: slice_for(priority),
@@ -674,7 +694,7 @@ impl Task {
         self.context.verify_integrity()?;
 
         match self.state {
-            TaskState::Ready | TaskState::Running | TaskState::Blocked => {
+            TaskState::Created | TaskState::Ready | TaskState::Running | TaskState::Blocked => {
                 // Valid states
             }
             TaskState::Terminated => {
