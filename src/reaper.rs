@@ -362,14 +362,15 @@ fn drain_one() -> bool {
 
 /// Free a heap-allocated kernel stack given its top address.
 ///
-/// The stack was allocated in `loader::load_elf_process` via the global
+/// The stack was allocated by `loader::build_process` via the global
 /// allocator with `Layout::from_size_align(KERNEL_STACK_SIZE, 16)`, and
 /// `kernel_stack_top == base + KERNEL_STACK_SIZE`, so the base pointer handed
 /// back to `dealloc` is exactly `kstack_top - KERNEL_STACK_SIZE`.
 ///
-/// Two callers, each of which establishes that no CPU is on the stack and
-/// that it is freed once: [`drain_one`] for a task that ran and died, and
-/// `reap::discard_created_process` for a task that never ran.
+/// Three callers, each of which establishes that no CPU is on the stack
+/// and that it is freed once: [`drain_one`] for a task that ran and died,
+/// `reap::discard_created_process` for a task that never ran, and
+/// `loader::discard_built_process` for a stack no task was ever given.
 #[cfg(not(test))]
 pub(crate) fn free_kernel_stack(kstack_top: u64) {
     let base = (kstack_top - crate::loader::KERNEL_STACK_SIZE as u64) as *mut u8;
@@ -378,9 +379,13 @@ pub(crate) fn free_kernel_stack(kstack_top: u64) {
     // skip the free on the impossible error (a bounded leak, not a panic).
     if let Ok(layout) = Layout::from_size_align(crate::loader::KERNEL_STACK_SIZE, 16) {
         // SAFETY: `base` is the exact pointer `alloc(layout)` returned in
-        // `load_elf_process` (kstack_top = base + KERNEL_STACK_SIZE, same
-        // layout). No CPU's RSP/SP is within the region and no live
-        // reference remains, by one of two routes. Reaper: the owning task
+        // `loader::build_process` (kstack_top = base + KERNEL_STACK_SIZE,
+        // same layout). No CPU's RSP/SP is within the region and no live
+        // reference remains, by one of three routes. Built, never placed:
+        // `discard_built_process` consumes the `BuiltProcess` by value,
+        // and that value is the only holder of the address until
+        // `place_task` hands it to a task, so no task was dispatched onto
+        // the stack and the free cannot repeat. Reaper: the owning task
         // is `Terminated` and has executed its terminal
         // `yield_save_and_switch`, and is never rescheduled; freed exactly
         // once because the item is enqueued only by the winner of the

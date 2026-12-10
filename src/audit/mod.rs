@@ -816,9 +816,9 @@ pub fn emit(event: RawAuditEvent) {
     {
         // SAFETY: Read GS base raw — if null, per-CPU data is not yet
         // initialized (early boot, before init_bsp). Drop the event silently.
-        // This can happen when audit::emit() is inlined into load_elf_process(),
-        // which runs during scheduler_init() — before init_hardware_interrupts()
-        // calls init_bsp() to set GS base.
+        // This can happen when audit::emit() is inlined into the loader's
+        // verify_image(), which runs during scheduler_init() — before
+        // init_hardware_interrupts() calls init_bsp() to set GS base.
         let gs_base: u64;
         // SAFETY: rdmsr of IA32_GS_BASE (0xC0000101) is always safe at ring 0.
         // rdmsr returns result in EDX:EAX.
@@ -846,9 +846,9 @@ pub fn emit(event: RawAuditEvent) {
     {
         // SAFETY: Read TPIDR_EL1 raw — if null, per-CPU data is not yet
         // initialized (early boot, before init_bsp). Drop the event silently.
-        // This can happen when audit::emit() is inlined into load_elf_process(),
-        // which runs during scheduler_init() — before the AArch64 hardware
-        // init block that calls init_bsp() to set TPIDR_EL1.
+        // This can happen when audit::emit() is inlined into the loader's
+        // verify_image(), which runs during scheduler_init() — before the
+        // AArch64 hardware init block that calls init_bsp() to set TPIDR_EL1.
         let tpidr: u64;
         // SAFETY: mrs is a read-only register access, always safe at EL1.
         unsafe { core::arch::asm!("mrs {}, tpidr_el1", out(reg) tpidr, options(nostack, nomem)) };

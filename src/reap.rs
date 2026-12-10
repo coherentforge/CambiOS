@@ -570,20 +570,15 @@ pub fn discard_created_process(
         }
     }
 
-    // The process: its mapped frames, its heap, then its page tables.
-    // `destroy_process` hands the root back instead of freeing it because
-    // on the exit path that root is the caller's active one. Here it is
-    // the root of a process that never ran, loaded on no CPU, and the
-    // caller's own root is a different one, so it is freed in the same
-    // `FRAME_ALLOCATOR` hold (ADR-034 § 1: logically dead, zero occupancy;
-    // the hold is what excludes a walker by physical address).
+    // The process: its mapped frames, its heap, then its page tables,
+    // root included. `destroy_unrun_process` says why the root can be
+    // freed inline for a process that never ran; it is the same teardown
+    // the loader uses for a process it built and could not place.
     {
         let mut pt_guard = crate::PROCESS_TABLE.lock();
         if let Some(pt) = pt_guard.as_mut() {
             let mut fa_guard = crate::FRAME_ALLOCATOR.lock();
-            if let Some(root) = pt.destroy_process(process_id, &mut fa_guard) {
-                crate::memory::paging::reclaim_process_page_tables(root, &mut fa_guard);
-            }
+            crate::loader::destroy_unrun_process(process_id, pt, &mut fa_guard);
         }
     }
 

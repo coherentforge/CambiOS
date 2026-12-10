@@ -826,10 +826,10 @@ pub fn retained_blob() -> Option<ManifestBlob> {
 /// # Safety
 ///
 /// `root_phys` must be the page-table root of a process that cannot
-/// run yet and that nothing else holds a page-table reference to: the
-/// caller is the boot path (init, before the scheduler is released)
-/// or `handle_spawn` while it still holds the home CPU's scheduler
-/// lock (the new task cannot be picked until that lock drops). `fa`
+/// run yet and that nothing else holds a page-table reference to. Both
+/// callers, the boot path for init and `handle_spawn` for the policy
+/// service, pass the root of a `loader::BuiltProcess` they have not yet
+/// placed: the process has no task, so no CPU can load the root. `fa`
 /// is the held `FRAME_ALLOCATOR`, so intermediate table frames come
 /// from the same allocator that will reap them.
 pub unsafe fn map_blob_into(

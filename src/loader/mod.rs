@@ -478,42 +478,81 @@ pub struct LoadedProcess {
 // ============================================================================
 // Production ELF loader
 // ============================================================================
+//
+// Loading is three steps, each under the locks it needs and no others:
+//
+// 1. `verify_image`: parse, collect LOAD segments, run the verifier
+//    (the hash and signature check). No lock. Returns a `VerifiedImage`.
+// 2. `build_process`: create the process, map its segments and user
+//    stack, allocate its kernel stack. PROCESS_TABLE(7) →
+//    FRAME_ALLOCATOR(8). Takes a `VerifiedImage`, returns a
+//    `BuiltProcess`; on any failure it frees what it built.
+// 3. `place_task`: put the task in a scheduler, `Created`. That
+//    scheduler's lock, SCHEDULER(1), alone. Takes the `BuiltProcess`; on
+//    failure it hands it back for `discard_built_process`.
+//
+// The order is carried by the types. `build_process` cannot be called
+// without a `VerifiedImage`, and only `verify_image` makes one, so no
+// frame is allocated for a binary that was not verified (ADR-004: a
+// binary that fails verification causes zero side effects). `place_task`
+// cannot be called without a `BuiltProcess`.
+//
+// The task `place_task` creates is `Created`: it cannot run until the
+// caller binds the process's identity and calls `Scheduler::admit`
+// (ADR-018 § 5). A caller that cannot do so discards the task and the
+// process (`reap::discard_created_process`).
 
-/// Load an ELF binary into an isolated process address space.
+/// A binary that passed verification: parsed, its LOAD segments
+/// collected, and allowed by the verifier it was checked with.
 ///
-/// Full pipeline:
-/// 1. Parse and validate ELF structure
-/// 2. Collect LOAD segment metadata
-/// 3. **Verify** — security gate rejects before any allocation
-/// 4. Create process with per-process PML4
-/// 5. For each LOAD segment: allocate frames, map pages, copy data, zero BSS
-/// 6. Allocate and map user stack
-/// 7. Allocate kernel stack, set up SavedContext for iretq → ring 3
-/// 8. Place the task in the scheduler, `Created`: it cannot run until the
-///    caller binds the process's identity and calls `Scheduler::admit`
-///    (ADR-018 § 5). A caller that cannot do so discards the task and the
-///    process (`reap::discard_created_process`).
+/// The fields are private and [`verify_image`] is the only constructor,
+/// so holding one is the evidence that the check ran and said yes.
+/// [`build_process`] takes nothing else.
+pub struct VerifiedImage<'a> {
+    binary: &'a [u8],
+    metadata: ElfBinary,
+    segments: [SegmentLoad; elf::MAX_LOAD_SEGMENTS],
+    seg_count: usize,
+}
+
+impl VerifiedImage<'_> {
+    /// The LOAD segments, in program-header order.
+    fn segments(&self) -> &[SegmentLoad] {
+        // `seg_count` is the count `collect_load_segments` returned with
+        // this array, so the range is in bounds; `get` keeps that a
+        // checked fact, not an indexing panic.
+        self.segments.get(..self.seg_count).unwrap_or(&[])
+    }
+
+    /// The entry point the ELF header names.
+    pub fn entry_point(&self) -> u64 {
+        self.metadata.entry_point
+    }
+}
+
+/// Step 1: verify before execute. Holds no lock and allocates nothing.
 ///
-/// The caller is responsible for lock ordering if calling from a context
-/// where the global spinlocks are in play. During boot init (single-threaded),
-/// pass the raw references directly.
-pub fn load_elf_process(
-    binary: &[u8],
-    priority: Priority,
-    verifier: &dyn BinaryVerifier,
-    process_table: &mut ProcessTable,
-    frame_alloc: &mut FrameAllocator,
-    scheduler: &mut Scheduler,
-) -> Result<LoadedProcess, LoaderError> {
-    // --- Step 1: Parse ELF ---
+/// Parses the ELF, collects its LOAD segments and asks `verifier`, then
+/// applies the loader's own W^X check to the answer. Emits the
+/// `binary_loaded` or `binary_rejected` audit event. This is the slow
+/// step (a hash over the image and a signature verification), which is
+/// why it runs before any lock is taken.
+///
+/// The verifier is a type parameter, not a trait object: the kernel's
+/// verifiers are concrete types known at each call site.
+pub fn verify_image<'a, V: BinaryVerifier>(
+    binary: &'a [u8],
+    verifier: &V,
+) -> Result<VerifiedImage<'a>, LoaderError> {
+    // --- Parse ELF ---
     let metadata = elf::analyze_binary(binary).map_err(LoaderError::Elf)?;
 
-    // --- Step 2: Collect LOAD segments ---
-    let (segments, seg_count) =
+    // --- Collect LOAD segments ---
+    let (segment_table, seg_count) =
         elf::collect_load_segments(binary).map_err(LoaderError::Elf)?;
-    let segments = &segments[..seg_count];
+    let segments = &segment_table[..seg_count];
 
-    // --- Step 3: Verify before execute ---
+    // --- Verify before execute ---
     match enforce_wx(verifier.verify(binary, &metadata, segments), segments) {
         VerifyResult::Allow => {
             // Emit BinaryLoaded audit event.
@@ -547,22 +586,111 @@ pub fn load_elf_process(
         }
     }
 
-    // --- Step 4: Create process with per-process page table ---
+    Ok(VerifiedImage {
+        binary,
+        metadata,
+        segments: segment_table,
+        seg_count,
+    })
+}
+
+/// A process with its address space and kernel stack built, and no task
+/// yet. [`build_process`] is the only constructor.
+///
+/// Neither `Clone` nor `Copy`: it stands for resources that are freed
+/// once. It ends in one of two ways. [`place_task`] turns it into a task,
+/// which then owns the kernel stack. [`discard_built_process`] frees it.
+/// Dropping it does neither and leaks the process, so every path that
+/// receives one must end in one of those calls.
+#[must_use = "a built process is placed with place_task or freed with discard_built_process"]
+#[derive(Debug)]
+pub struct BuiltProcess {
+    process_id: ProcessId,
+    cr3: u64,
+    entry_point: u64,
+    saved_ctx_addr: u64,
+    kstack_top: u64,
+}
+
+impl BuiltProcess {
+    pub fn process_id(&self) -> ProcessId {
+        self.process_id
+    }
+
+    /// Physical address of the process's page-table root.
+    pub fn page_table_root(&self) -> u64 {
+        self.cr3
+    }
+}
+
+/// Step 2: build the process. Caller holds PROCESS_TABLE(7) →
+/// FRAME_ALLOCATOR(8) (or, at boot, owns both outright).
+///
+/// Creates the process and its page table, maps the LOAD segments and
+/// the user stack, and allocates the kernel stack with the first
+/// `SavedContext` on it. Nothing here touches a scheduler: the process
+/// has no task until [`place_task`].
+///
+/// On an `Err` nothing is left behind: the process slot, its heap, its
+/// page tables, every frame mapped so far and the kernel stack are
+/// freed before the error is returned.
+pub fn build_process(
+    verified: &VerifiedImage<'_>,
+    process_table: &mut ProcessTable,
+    frame_alloc: &mut FrameAllocator,
+) -> Result<BuiltProcess, LoaderError> {
     // Process table allocates the slot and stamps the generation
-    // counter into the returned ProcessId.
+    // counter into the returned ProcessId. A failure inside
+    // `create_process` is its own to clean up; from here on the process
+    // exists and every failure goes through `destroy_unrun_process`.
     let process_id = process_table
         .create_process(frame_alloc, /* create_page_table = */ true)
         .map_err(|_| LoaderError::ProcessCreationFailed)?;
 
     let cr3 = process_table.get_cr3(process_id);
     if cr3 == 0 {
+        destroy_unrun_process(process_id, process_table, frame_alloc);
         return Err(LoaderError::ProcessCreationFailed);
     }
 
-    // --- Step 5: Map LOAD segments ---
+    if let Err(e) = map_user_image(verified, process_id, cr3, process_table, frame_alloc) {
+        destroy_unrun_process(process_id, process_table, frame_alloc);
+        return Err(e);
+    }
+
+    let entry_point = verified.entry_point();
+    let (kstack_top, saved_ctx_addr) = match alloc_kernel_stack(entry_point) {
+        Ok(stack) => stack,
+        Err(e) => {
+            destroy_unrun_process(process_id, process_table, frame_alloc);
+            return Err(e);
+        }
+    };
+
+    Ok(BuiltProcess {
+        process_id,
+        cr3,
+        entry_point,
+        saved_ctx_addr,
+        kstack_top,
+    })
+}
+
+/// Map a verified binary's LOAD segments and the user stack into the
+/// address space rooted at `cr3`, recording each region in the process's
+/// VMA tracker. On an `Err` the caller destroys the process, which frees
+/// every page recorded here.
+fn map_user_image(
+    verified: &VerifiedImage<'_>,
+    process_id: ProcessId,
+    cr3: u64,
+    process_table: &mut ProcessTable,
+    frame_alloc: &mut FrameAllocator,
+) -> Result<(), LoaderError> {
+    // --- Map LOAD segments ---
     let hhdm = crate::hhdm_offset();
 
-    for seg in segments {
+    for seg in verified.segments() {
         let page_aligned_vaddr = seg.vaddr & !(PAGE_SIZE - 1);
         let offset_in_first_page = seg.vaddr - page_aligned_vaddr;
         let total_bytes = offset_in_first_page + seg.memsz;
@@ -573,6 +701,24 @@ pub fn load_elf_process(
             SegmentPerm::ReadOnlyData => paging::flags::user_ro(),
             SegmentPerm::WritableData => paging::flags::user_rw(),
         };
+
+        // Record the segment's virtual range in the process VMA tracker so
+        // `reclaim_user_vmas` can free the leaf frames on exit (and, on
+        // architectures with remote-shootdown, drive the natural TLB
+        // invalidation traffic). MAX_LOAD_SEGMENTS (16) << MAX_VMAS (256);
+        // failure here is an invariant break, not a user-facing condition.
+        //
+        // Recorded before the first page is mapped: if a later page fails,
+        // the teardown in `build_process` walks this region and frees the
+        // pages that did get mapped (an unmapped page in a recorded region
+        // is skipped). Recorded after, as it used to be, those pages were
+        // in no region and leaked.
+        let vma = process_table
+            .vma_mut(process_id)
+            .ok_or(LoaderError::ProcessCreationFailed)?;
+        if !vma.register_region(page_aligned_vaddr, num_pages as u32) {
+            return Err(LoaderError::ProcessCreationFailed);
+        }
 
         for page_idx in 0..num_pages {
             let page_vaddr = page_aligned_vaddr + (page_idx as u64 * PAGE_SIZE);
@@ -606,10 +752,15 @@ pub fn load_elf_process(
 
                 // SAFETY: cr3 is a valid PML4 from create_process_page_table(). The
                 // frame is freshly allocated and zeroed.
-                unsafe {
+                let mapped = unsafe {
                     let mut pt = paging::page_table_from_cr3(cr3);
                     paging::map_page(&mut pt, page_vaddr, frame.addr, flags, frame_alloc)
-                        .map_err(|_| LoaderError::PagingFailed)?;
+                };
+                if mapped.is_err() {
+                    // The frame is in no page table, so the region walk in
+                    // the teardown cannot find it: free it here.
+                    let _ = frame_alloc.free(frame);
+                    return Err(LoaderError::PagingFailed);
                 }
 
                 frame.addr
@@ -635,7 +786,7 @@ pub fn load_elf_process(
                 let src_offset = seg.file_offset + page_start_in_segment;
 
                 // SAFETY: src_offset is within binary.len() (validated by collect_load_segments).
-                let src = unsafe { binary.as_ptr().add(src_offset as usize) };
+                let src = unsafe { verified.binary.as_ptr().add(src_offset as usize) };
                 let dst = (frame_addr + hhdm + copy_offset_in_page) as *mut u8;
                 // SAFETY: src is within binary bounds, dst is an HHDM-mapped frame
                 // (writable), regions don't overlap, copy_len is bounded.
@@ -644,21 +795,18 @@ pub fn load_elf_process(
             // BSS (memsz > filesz) is already zeroed from the write_bytes above
         }
 
-        // Record the segment's virtual range in the process VMA tracker so
-        // `reclaim_user_vmas` can free the leaf frames on exit (and, on
-        // architectures with remote-shootdown, drive the natural TLB
-        // invalidation traffic). MAX_LOAD_SEGMENTS (16) << MAX_VMAS (256);
-        // failure here is an invariant break, not a user-facing condition.
-        let vma = process_table
-            .vma_mut(process_id)
-            .ok_or(LoaderError::ProcessCreationFailed)?;
-        if !vma.register_region(page_aligned_vaddr, num_pages as u32) {
-            return Err(LoaderError::ProcessCreationFailed);
-        }
     }
 
-    // --- Step 6: Allocate and map user stack ---
+    // --- Allocate and map user stack ---
     let stack_base = DEFAULT_STACK_TOP - (DEFAULT_STACK_PAGES as u64 * PAGE_SIZE);
+    // Record the user stack in the VMA tracker first (for the reason given at the segment loop).
+    let vma = process_table
+        .vma_mut(process_id)
+        .ok_or(LoaderError::ProcessCreationFailed)?;
+    if !vma.register_region(stack_base, DEFAULT_STACK_PAGES as u32) {
+        return Err(LoaderError::ProcessCreationFailed);
+    }
+
     for i in 0..DEFAULT_STACK_PAGES {
         let frame = frame_alloc
             .allocate()
@@ -672,7 +820,7 @@ pub fn load_elf_process(
 
         // SAFETY: cr3 is valid, frame is freshly allocated. user_rw grants
         // read/write/user-accessible permission for the stack.
-        unsafe {
+        let mapped = unsafe {
             let mut pt = paging::page_table_from_cr3(cr3);
             paging::map_page(
                 &mut pt,
@@ -681,19 +829,25 @@ pub fn load_elf_process(
                 paging::flags::user_rw(),
                 frame_alloc,
             )
-            .map_err(|_| LoaderError::PagingFailed)?;
+        };
+        if mapped.is_err() {
+            // In no page table yet: the teardown cannot find it.
+            let _ = frame_alloc.free(frame);
+            return Err(LoaderError::PagingFailed);
         }
     }
 
-    // Record the user stack in the VMA tracker (see step 5 rationale).
-    let vma = process_table
-        .vma_mut(process_id)
-        .ok_or(LoaderError::ProcessCreationFailed)?;
-    if !vma.register_region(stack_base, DEFAULT_STACK_PAGES as u32) {
-        return Err(LoaderError::ProcessCreationFailed);
-    }
+    Ok(())
+}
 
-    // --- Step 7: Allocate kernel stack + SavedContext ---
+/// Allocate a task's kernel stack and write its first `SavedContext` at
+/// the top, so the first switch to the task returns to `entry_point` in
+/// user mode on the default user stack.
+///
+/// Returns `(kernel_stack_top, saved_context_address)`. The block is
+/// freed by `reaper::free_kernel_stack(kernel_stack_top)`.
+fn alloc_kernel_stack(entry_point: u64) -> Result<(u64, u64), LoaderError> {
+    // --- Allocate kernel stack + SavedContext ---
     let kstack_layout = Layout::from_size_align(KERNEL_STACK_SIZE, 16)
         .map_err(|_| LoaderError::KernelStackAllocationFailed)?;
 
@@ -731,7 +885,7 @@ pub fn load_elf_process(
                 rcx: 0, rbx: 0, rax: 0,
                 vector: crate::arch::SavedContext::NO_VECTOR,
                 error_code: 0,
-                rip: metadata.entry_point,
+                rip: entry_point,
                 cs: crate::arch::gdt::USER_CS as u64,
                 rflags: 0x202, // IF set (interrupts enabled)
                 rsp: DEFAULT_STACK_TOP,
@@ -742,7 +896,7 @@ pub fn load_elf_process(
         {
             let ctx = crate::arch::SavedContext {
                 gpr: [0u64; 31],
-                elr_el1: metadata.entry_point,
+                elr_el1: entry_point,
                 // SPSR_EL1 = EL0t (bits[3:0]=0b0000), DAIF clear = interrupts enabled
                 spsr_el1: 0x0,
                 sp_el0: DEFAULT_STACK_TOP,
@@ -761,7 +915,7 @@ pub fn load_elf_process(
             gpr[2] = DEFAULT_STACK_TOP; // x2 = sp
             let ctx = crate::arch::SavedContext {
                 gpr,
-                sepc: metadata.entry_point,
+                sepc: entry_point,
                 // sstatus: SPP=0 (previous mode was U), SPIE=1 (SIE restored
                 // to 1 after sret), SIE stays 0 in S-mode until sret.
                 // Bit 5 (SPIE) = 0x20.
@@ -771,49 +925,151 @@ pub fn load_elf_process(
         }
     }
 
-    // --- Step 8: Place the task in the scheduler (Created, not runnable) ---
+    Ok((kstack_top, saved_ctx_addr))
+}
+
+/// Free a process that has never had a task run: destroy it and free its
+/// page-table root in the same `FRAME_ALLOCATOR` hold.
+///
+/// `destroy_process` hands the root back instead of freeing it because on
+/// the exit path that root is the caller's active one. A process that was
+/// never run is loaded on no CPU, and the caller's own root is a
+/// different one, so the root is freed here (ADR-034 § 1: logically
+/// dead, zero occupancy; the allocator hold is what excludes a walker by
+/// physical address). A stale or unknown `process_id` frees nothing.
+///
+/// Caller holds PROCESS_TABLE(7) → FRAME_ALLOCATOR(8). The kernel stack
+/// is not the process table's and is not freed here.
+pub fn destroy_unrun_process(
+    process_id: ProcessId,
+    process_table: &mut ProcessTable,
+    frame_alloc: &mut FrameAllocator,
+) {
+    if let Some(root) = process_table.destroy_process(process_id, frame_alloc) {
+        paging::reclaim_process_page_tables(root, frame_alloc);
+    }
+}
+
+/// Free a [`BuiltProcess`] that will not be placed: the process, its
+/// page tables and its kernel stack. Caller holds PROCESS_TABLE(7) →
+/// FRAME_ALLOCATOR(8).
+///
+/// The kernel stack goes back to the heap under those two locks, which is
+/// where `build_process` took it from the heap: the heap allocator is its
+/// own lock domain and takes no hierarchy lock. Taking the value is what
+/// makes the free single: there is no second `BuiltProcess` for the same
+/// stack.
+pub fn discard_built_process(
+    built: BuiltProcess,
+    process_table: &mut ProcessTable,
+    frame_alloc: &mut FrameAllocator,
+) {
+    destroy_unrun_process(built.process_id, process_table, frame_alloc);
+    #[cfg(not(test))]
+    crate::reaper::free_kernel_stack(built.kstack_top);
+}
+
+/// Why [`place_task`] failed, with the process it could not place. The
+/// caller drops the scheduler lock, takes PROCESS_TABLE(7) →
+/// FRAME_ALLOCATOR(8) and passes `built` to [`discard_built_process`].
+#[derive(Debug)]
+pub struct PlaceError {
+    pub error: LoaderError,
+    pub built: BuiltProcess,
+}
+
+/// Step 3: place the task. Caller holds `scheduler`'s lock, SCHEDULER(1),
+/// and no other hierarchy lock.
+///
+/// Claims a global task slot and stores the task in `scheduler`,
+/// `Created`: in no ready queue, selected by no scheduling decision. It
+/// becomes runnable only at `Scheduler::admit`, which takes the witness
+/// that the process has its identity (ADR-018 § 5).
+///
+/// On success the task owns the kernel stack and the `BuiltProcess` is
+/// spent. On failure nothing was added to the scheduler and the
+/// `BuiltProcess` comes back in the error.
+pub fn place_task(
+    built: BuiltProcess,
+    priority: Priority,
+    scheduler: &mut Scheduler,
+) -> Result<LoadedProcess, PlaceError> {
     // Claim a globally-arbitrated slot first. The slot namespace is shared
     // across all CPUs (TASK_CPU_MAP / TASK_GENERATION / ADR-034 (slot, gen)
     // identity), so only a global claim guarantees two concurrent spawns on
-    // different CPUs never get the same slot. Release it on any insert failure
-    // so a failed spawn doesn't leak the slot.
-    let slot = crate::claim_task_slot().ok_or(LoaderError::SchedulerFull)?;
+    // different CPUs never get the same slot. Release it on an insert
+    // failure that left the slot empty, so a failed spawn doesn't leak it.
+    let Some(slot) = crate::claim_task_slot() else {
+        return Err(PlaceError { error: LoaderError::SchedulerFull, built });
+    };
+    match place_at_slot(built, slot, priority, scheduler) {
+        Ok(loaded) => Ok(loaded),
+        Err((e, ClaimedSlot::StaysClaimed)) => Err(e),
+        Err((e, ClaimedSlot::Release)) => {
+            crate::release_task_slot(slot);
+            Err(e)
+        }
+    }
+}
+
+/// What [`place_task`] does with the global slot bit it claimed when the
+/// insert at that slot fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimedSlot {
+    /// The scheduler's slot holds a live task: a "should never happen"
+    /// state (the reaper releases a bit only after clearing the local
+    /// entry, so a claimed-free bit implies an empty local slot). The bit
+    /// stays set to match the occupant; releasing it would hand an in-use
+    /// slot to another CPU.
+    StaysClaimed,
+    /// The slot was left empty (the scheduler refused the slot number,
+    /// which `claim_task_slot` never produces: it returns only
+    /// `[1, MAX_TASKS)`). The bit goes back to the global pool.
+    Release,
+}
+
+/// The part of [`place_task`] that touches only the scheduler it is
+/// given: insert the task at an already-claimed `slot` and tie it to its
+/// process. No global state, so it is what the host tests drive.
+fn place_at_slot(
+    built: BuiltProcess,
+    slot: usize,
+    priority: Priority,
+    scheduler: &mut Scheduler,
+) -> Result<LoadedProcess, (PlaceError, ClaimedSlot)> {
     let task_id = match scheduler.create_isr_task(
         slot,
-        metadata.entry_point,
-        saved_ctx_addr,
-        kstack_top,
+        built.entry_point,
+        built.saved_ctx_addr,
+        built.kstack_top,
         priority,
     ) {
         Ok(id) => id,
         Err(crate::scheduler::ScheduleError::SlotOccupied) => {
-            // The slot is held by a live task — a "should never happen" state
-            // (the reaper releases a bit only after clearing the local entry,
-            // so a claimed-free bit implies an empty local slot). The bit must
-            // stay SET to match the occupant; releasing it would hand an in-use
-            // slot to another CPU. Do NOT release.
-            return Err(LoaderError::SchedulerFull);
+            return Err((
+                PlaceError { error: LoaderError::SchedulerFull, built },
+                ClaimedSlot::StaysClaimed,
+            ));
         }
         Err(_) => {
-            // Invalid-slot defensive failure (unreachable for a slot from
-            // claim_task_slot, which only returns [1, MAX_TASKS)). The slot was
-            // left empty, so return the bit to the global pool.
-            crate::release_task_slot(slot);
-            return Err(LoaderError::SchedulerFull);
+            return Err((
+                PlaceError { error: LoaderError::SchedulerFull, built },
+                ClaimedSlot::Release,
+            ));
         }
     };
 
     // Set process_id and CR3 on the task
     if let Some(task) = scheduler.get_task_mut_pub(task_id) {
-        task.process_id = Some(process_id);
-        task.cr3 = cr3;
+        task.process_id = Some(built.process_id);
+        task.cr3 = built.cr3;
     }
 
     Ok(LoadedProcess {
-        process_id,
+        process_id: built.process_id,
         task_id,
-        cr3,
-        entry_point: metadata.entry_point,
+        cr3: built.cr3,
+        entry_point: built.entry_point,
     })
 }
 
@@ -1651,5 +1907,161 @@ mod tests {
             verifier.verify(&signed, &metadata, &segs[..count]),
             VerifyResult::Deny(DenyReason::WritableAndExecutable),
         );
+    }
+
+    // --- The three load steps: verify_image and place_at_slot ---
+    //
+    // `build_process` maps frames through the direct map and is exercised
+    // by every boot; these cover the two steps that run on the host.
+
+    /// A verifier that allows everything, standing in for an
+    /// implementation that carries no checks of its own.
+    struct AllowAll;
+    impl BinaryVerifier for AllowAll {
+        fn verify(
+            &self,
+            _binary: &[u8],
+            _metadata: &ElfBinary,
+            _segments: &[SegmentLoad],
+        ) -> VerifyResult {
+            VerifyResult::Allow
+        }
+    }
+
+    #[test]
+    fn test_verify_image_returns_the_verified_image() {
+        let seed = [7u8; 32];
+        let (pk, sk) = crate::fs::keypair_from_seed(&seed);
+        let elf = build_test_elf(0x400000, &[
+            (0x400000, 0x1000, 0x1000, phdr_flags::PF_R | phdr_flags::PF_X),
+            (0x401000, 0x800, 0x2000, phdr_flags::PF_R | phdr_flags::PF_W),
+        ]);
+        let signed = sign_binary(&elf, &sk);
+
+        let verified = verify_image(&signed, &SignedBinaryVerifier::with_key(pk))
+            .expect("a correctly signed binary verifies");
+        assert_eq!(verified.entry_point(), 0x400000);
+        let segs = verified.segments();
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].vaddr, 0x400000);
+        assert!(segs[0].executable && !segs[0].writable);
+        assert_eq!(segs[1].vaddr, 0x401000);
+        assert!(segs[1].writable && !segs[1].executable);
+        assert_eq!(segs[1].memsz, 0x2000);
+    }
+
+    #[test]
+    fn test_verify_image_refuses_what_the_verifier_refuses() {
+        let (pk, _) = crate::fs::keypair_from_seed(&[1u8; 32]);
+        let (_, other_sk) = crate::fs::keypair_from_seed(&[2u8; 32]);
+        let elf = build_test_elf(0x400000, &[
+            (0x400000, 0x1000, 0x1000, phdr_flags::PF_R | phdr_flags::PF_X),
+        ]);
+        let verifier = SignedBinaryVerifier::with_key(pk);
+
+        // No signature at all.
+        assert_eq!(
+            verify_image(&elf, &verifier).err(),
+            Some(LoaderError::Denied(DenyReason::MissingSignature)),
+        );
+        // Signed by a key the verifier does not trust.
+        let wrong = sign_binary(&elf, &other_sk);
+        assert_eq!(
+            verify_image(&wrong, &verifier).err(),
+            Some(LoaderError::Denied(DenyReason::InvalidSignature)),
+        );
+    }
+
+    #[test]
+    fn test_verify_image_applies_wx_whatever_the_verifier_says() {
+        // The only way to a `VerifiedImage` is through the loader's own
+        // W^X check, so `build_process` never sees a writable and
+        // executable segment even from a verifier that allows everything.
+        let elf = build_test_elf(0x400000, &[
+            (0x400000, 0x1000, 0x1000, phdr_flags::PF_R | phdr_flags::PF_W | phdr_flags::PF_X),
+        ]);
+        assert_eq!(
+            verify_image(&elf, &AllowAll).err(),
+            Some(LoaderError::Denied(DenyReason::WritableAndExecutable)),
+        );
+    }
+
+    #[test]
+    fn test_verify_image_refuses_a_malformed_image() {
+        assert!(matches!(
+            verify_image(&[0u8; 16], &AllowAll).err(),
+            Some(LoaderError::Elf(_)),
+        ));
+    }
+
+    /// A `BuiltProcess` for the placement tests. The addresses are never
+    /// dereferenced: `place_at_slot` only records them in the task.
+    fn built_for_test(process_slot: u32) -> BuiltProcess {
+        BuiltProcess {
+            process_id: ProcessId::new(process_slot, 3),
+            cr3: 0x1234_5000,
+            entry_point: 0x400000,
+            saved_ctx_addr: 0xFFFF_8000_0010_7F00,
+            kstack_top: 0xFFFF_8000_0010_8000,
+        }
+    }
+
+    #[test]
+    fn test_place_at_slot_leaves_a_created_task_tied_to_its_process() {
+        use crate::scheduler::TaskState;
+        let mut sched = Scheduler::new();
+        let before = sched.task_count();
+
+        let loaded = place_at_slot(built_for_test(9), 5, Priority::NORMAL, &mut sched)
+            .expect("an empty slot takes the task");
+        assert_eq!(loaded.task_id.slot(), 5);
+        assert_eq!(loaded.process_id, ProcessId::new(9, 3));
+        assert_eq!(loaded.cr3, 0x1234_5000);
+        assert_eq!(loaded.entry_point, 0x400000);
+        assert_eq!(sched.task_count(), before + 1);
+
+        let task = sched.get_task_pub(loaded.task_id).expect("the task is in its slot");
+        // Created, not Ready: nothing can run it until `admit`.
+        assert_eq!(task.state, TaskState::Created);
+        assert!(!task.in_ready_queue);
+        assert_eq!(task.process_id, Some(ProcessId::new(9, 3)));
+        assert_eq!(task.cr3, 0x1234_5000);
+        assert_eq!(task.kernel_stack_top, 0xFFFF_8000_0010_8000);
+    }
+
+    #[test]
+    fn test_place_at_slot_hands_the_process_back_when_the_slot_is_occupied() {
+        let mut sched = Scheduler::new();
+        let first = place_at_slot(built_for_test(9), 5, Priority::NORMAL, &mut sched)
+            .expect("an empty slot takes the task");
+        let count = sched.task_count();
+
+        let (err, slot_bit) = place_at_slot(built_for_test(10), 5, Priority::NORMAL, &mut sched)
+            .expect_err("an occupied slot takes no second task");
+        assert_eq!(err.error, LoaderError::SchedulerFull);
+        // The caller gets the whole process back to free.
+        assert_eq!(err.built.process_id(), ProcessId::new(10, 3));
+        assert_eq!(err.built.kstack_top, 0xFFFF_8000_0010_8000);
+        // The slot has a live occupant: its global bit must stay set.
+        assert_eq!(slot_bit, ClaimedSlot::StaysClaimed);
+        // The occupant is untouched.
+        assert_eq!(sched.task_count(), count);
+        let occupant = sched.get_task_pub(first.task_id).expect("the first task is still there");
+        assert_eq!(occupant.process_id, Some(ProcessId::new(9, 3)));
+    }
+
+    #[test]
+    fn test_place_at_slot_releases_the_bit_for_a_slot_the_scheduler_refuses() {
+        let mut sched = Scheduler::new();
+        let count = sched.task_count();
+        for bad_slot in [0usize, crate::MAX_TASKS, crate::MAX_TASKS + 7] {
+            let (err, slot_bit) =
+                place_at_slot(built_for_test(11), bad_slot, Priority::NORMAL, &mut sched)
+                    .expect_err("slot 0 is the idle task's and the rest are out of range");
+            assert_eq!(err.error, LoaderError::SchedulerFull);
+            assert_eq!(err.built.process_id(), ProcessId::new(11, 3));
+            assert_eq!(slot_bit, ClaimedSlot::Release);
+        }
+        assert_eq!(sched.task_count(), count);
     }
 }

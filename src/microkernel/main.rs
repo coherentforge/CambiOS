@@ -813,9 +813,9 @@ unsafe extern "C" fn kmain_riscv64(hart_id: u64, dtb_phys: u64) -> ! {
     println!("✓ Memory bring-up: Sv48 + higher-half + DTB + heap + Box::new OK.");
 
     // Kernel object tables + process table. Required by
-    // `loader::load_elf_process` (allocates a process slot for hello-
-    // riscv64). The portable helpers already know how to bring these
-    // up — kmain_riscv64 just needs to call them after the frame
+    // `loader::build_process` (allocates a process slot for each
+    // process it builds). The portable helpers already know how to bring
+    // these up — kmain_riscv64 just needs to call them after the frame
     // allocator is live and before any user task spawns.
     init_kernel_object_tables();
     // ADR-007: the global audit ring. Missing from this sequence until
@@ -1887,11 +1887,21 @@ fn create_init_process(
     // HHDM, and read-only for the duration of ELF loading.
     let binary = unsafe { core::slice::from_raw_parts(init_addr, init_size) };
 
-    // Load init; its task is placed `Created` and admitted further down,
-    // once it has its identity. Same lock discipline as the module loop:
-    // PROCESS_TABLE(7) → FRAME_ALLOCATOR(8) while the caller holds the
-    // scheduler exclusively.
-    let result = {
+    // Load init in the loader's three steps, the same three `handle_spawn`
+    // takes: verify, build, place. Its task is placed `Created` and
+    // admitted further down, once it has its identity.
+    let verified = match loader::verify_image(binary, verifier) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("✗ init ELF verification failed: {}", e);
+            return Err(BootError::InitCreationFailed);
+        }
+    };
+
+    // Build: PROCESS_TABLE(7) → FRAME_ALLOCATOR(8), under the scheduler
+    // the caller holds exclusively (boot is single-threaded; the nesting
+    // is downward).
+    let built = {
         let mut pt_guard = PROCESS_TABLE.lock();
         let mut fa_guard = FRAME_ALLOCATOR.lock();
         let pt = match pt_guard.as_mut() {
@@ -1901,38 +1911,47 @@ fn create_init_process(
                 return Err(BootError::InitCreationFailed);
             }
         };
-        match loader::load_elf_process(
-            binary,
-            Priority::NORMAL,
-            verifier,
-            pt,
-            &mut fa_guard,
-            scheduler,
-        ) {
-            Ok(r) => r,
+        let built = match loader::build_process(&verified, pt, &mut fa_guard) {
+            Ok(b) => b,
             Err(e) => {
                 println!("✗ init ELF load failed: {}", e);
                 return Err(BootError::InitCreationFailed);
             }
-        }
-    };
+        };
 
-    // Map the manifest blob read-only at the fixed contract address.
-    // `retain_blob` (module loop) already realigned it if the boot
-    // adapter packed it mid-page; the policy service receives the
-    // same mapping at every spawn, from the same retained pages.
-    {
-        let mut fa_guard = FRAME_ALLOCATOR.lock();
-        // SAFETY: result.cr3 is the fresh page-table root
-        // load_elf_process just created, and no other reference to it
-        // exists (init cannot run while the boot path holds the
-        // scheduler); `fa_guard` is the held FRAME_ALLOCATOR.
-        let mapped = unsafe { cambios_core::manifest::map_blob_into(result.cr3, &mut fa_guard) };
+        // Map the manifest blob read-only at the fixed contract address.
+        // `retain_blob` (module loop) already realigned it if the boot
+        // adapter packed it mid-page; the policy service receives the
+        // same mapping at every spawn, from the same retained pages.
+        //
+        // SAFETY: the root is the one `build_process` just created for a
+        // process that has no task yet, so nothing can run on it and no
+        // other reference to it exists; `fa_guard` is the held
+        // FRAME_ALLOCATOR.
+        let mapped = unsafe {
+            cambios_core::manifest::map_blob_into(built.page_table_root(), &mut fa_guard)
+        };
         if let Err(e) = mapped {
             println!("✗ manifest blob mapping failed: {:?}", e);
+            loader::discard_built_process(built, pt, &mut fa_guard);
             return Err(BootError::InitCreationFailed);
         }
-    }
+        built
+    };
+
+    // Place: the task goes into the caller's scheduler, `Created`.
+    let result = match loader::place_task(built, Priority::NORMAL, scheduler) {
+        Ok(r) => r,
+        Err(loader::PlaceError { error, built }) => {
+            println!("✗ init task placement failed: {}", error);
+            let mut pt_guard = PROCESS_TABLE.lock();
+            let mut fa_guard = FRAME_ALLOCATOR.lock();
+            if let Some(pt) = pt_guard.as_mut() {
+                loader::discard_built_process(built, pt, &mut fa_guard);
+            }
+            return Err(BootError::InitCreationFailed);
+        }
+    };
 
     // Narrow capability set (ADR-018 § 4): receive on init's endpoint
     // + CreateProcess. No blanket endpoint loop, no channel/cluster

@@ -2423,10 +2423,12 @@ impl SyscallDispatcher {
     /// that fails the task and process are discarded and the call returns
     /// `PermissionDenied` (ADR-018 § 5).
     ///
-    /// Lock ordering, four holds in sequence, never nested across one
-    /// another: SCHEDULER(1) → PROCESS_TABLE(7) → FRAME_ALLOCATOR(8) to
-    /// build the process and place the task; CAPABILITY_MANAGER(4) to give
-    /// it its identity; SCHEDULER(1) to admit it.
+    /// The signature check runs first, with no lock held. Then four lock
+    /// holds in sequence, none nested inside another: PROCESS_TABLE(7) →
+    /// FRAME_ALLOCATOR(8) to build the process; SCHEDULER(1) to place its
+    /// task; CAPABILITY_MANAGER(4) to give it its identity; SCHEDULER(1)
+    /// to admit it. A failure at any step frees what the earlier steps
+    /// built.
     fn handle_spawn(args: SyscallArgs, ctx: &SyscallContext) -> SyscallResult {
         use crate::loader::{self, SignedBinaryVerifier};
         use crate::scheduler::Priority;
@@ -2515,6 +2517,55 @@ impl SyscallDispatcher {
         let bootstrap = crate::BOOTSTRAP_PRINCIPAL.load();
         let verifier = SignedBinaryVerifier::with_key(*bootstrap.current_key_bytes());
 
+        // Step 1 of the load (`loader` module comment): verify. No lock is
+        // held and nothing is allocated. This is the slow step, a hash
+        // over the image and a signature check, and it used to run with
+        // the home CPU's scheduler lock held and interrupts masked. A
+        // binary refused here leaves nothing behind but its
+        // `binary_rejected` audit event (ADR-004).
+        let verified = loader::verify_image(binary, &verifier)
+            .map_err(|_| SyscallError::OutOfMemory)?;
+
+        // Step 2: build the process. PROCESS_TABLE(7) → FRAME_ALLOCATOR(8)
+        // and no scheduler lock: the process has no task yet, so there is
+        // nothing a scheduler could run and nothing to hold still. On a
+        // failure `build_process` has already freed what it built.
+        let built = {
+            let mut pt_guard = crate::PROCESS_TABLE.lock();
+            let mut fa_guard = crate::FRAME_ALLOCATOR.lock();
+            let pt = pt_guard.as_mut().ok_or(SyscallError::OutOfMemory)?;
+
+            let built = loader::build_process(&verified, pt, &mut fa_guard)
+                .map_err(|_| SyscallError::OutOfMemory)?;
+
+            // The policy service interprets the manifest's per-entry
+            // syscall sets (ADR-006): hand it the same signed blob init
+            // reads, at the same contract address, before it has a task.
+            // A policy service without the blob can only exit on the
+            // missing header, and every query until init restarts it
+            // times out to Deny; the spawn fails here instead, with
+            // nothing left behind, and init's retry starts from a clean
+            // state.
+            if name == b"policy-service" {
+                // SAFETY: the root is the one `build_process` just
+                // created for a process that has no task, so no CPU can
+                // load it and nothing else references it; `fa_guard` is
+                // the held FRAME_ALLOCATOR the contract asks for.
+                let mapped = unsafe {
+                    crate::manifest::map_blob_into(built.page_table_root(), &mut fa_guard)
+                };
+                if let Err(e) = mapped {
+                    crate::println!(
+                        "  [Spawn] manifest mapping for policy-service FAILED: {:?}; spawn abandoned",
+                        e
+                    );
+                    loader::discard_built_process(built, pt, &mut fa_guard);
+                    return Err(SyscallError::OutOfMemory);
+                }
+            }
+
+            built
+        };
 
         // Spawn-time placement: the new task is created directly on the
         // scheduler of the online CPU with the fewest homed tasks. The
@@ -2522,11 +2573,18 @@ impl SyscallDispatcher {
         // most of the time, so without this every task init spawns
         // stays on CPU 0 for good (QEMU: tasks/cpu [17, 0]; Dell 3630:
         // one reschedule kick in 20 s on twelve threads, 2026-10-27).
-        // Creating it there — one scheduler lock, taken first — keeps
-        // the hierarchy intact; the earlier shape (migrate under a
-        // second scheduler lock while PROCESS_TABLE and FRAME_ALLOCATOR
-        // were held) deadlocked against a concurrent exit on QEMU with
-        // six CPUs and on the Dell.
+        // The task is created there, never migrated there: the earlier
+        // shape (migrate under a second scheduler lock while PROCESS_TABLE
+        // and FRAME_ALLOCATOR were held) deadlocked against a concurrent
+        // exit on QEMU with six CPUs and on the Dell. That inversion
+        // cannot return: the scheduler lock below is taken with
+        // PROCESS_TABLE and FRAME_ALLOCATOR already released (ADR-001
+        // § Divergence 2026-12-09).
+        //
+        // Chosen here, after the build and with no lock held, so the
+        // counts are read as close to the placement as they can be: the
+        // map entry a concurrent spawn's placement writes is what keeps
+        // two spawns from choosing the same CPU.
         let home_cpu: usize = {
             let online = crate::online_cpu_count().min(crate::MAX_CPUS);
             let mut counts = [0u16; crate::MAX_CPUS];
@@ -2540,60 +2598,57 @@ impl SyscallDispatcher {
             best
         };
 
-        // Lock ordering: SCHEDULER(1) → PROCESS_TABLE(7) → FRAME_ALLOCATOR(8).
+        // Step 3: place the task on `home_cpu`'s scheduler. SCHEDULER(1)
+        // alone, held for a slot claim and one insert.
         //
         // The task leaves this block `Created` (ADR-018 § 5): it holds its
         // slot on `home_cpu`'s scheduler but is in no ready queue, so no
         // scheduling decision can select it, and it does not migrate. It
         // becomes runnable only at `admit` below, after its process has
         // its Principal and grants.
-        let (process_id, new_task_id) = {
+        let placed = {
             let mut sched_guard = crate::PER_CPU_SCHEDULER[home_cpu].lock();
-            let mut pt_guard = crate::PROCESS_TABLE.lock();
-            let mut fa_guard = crate::FRAME_ALLOCATOR.lock();
-
-            let sched = sched_guard.as_mut().ok_or(SyscallError::OutOfMemory)?;
-            let pt = pt_guard.as_mut().ok_or(SyscallError::OutOfMemory)?;
-
-            // Process table allocates the slot internally;
-            // ProcessId returned in the result.
-            let result = loader::load_elf_process(
-                binary,
-                Priority::NORMAL,
-                &verifier,
-                pt,
-                &mut fa_guard,
-                sched,
-            ).map_err(|_| SyscallError::OutOfMemory)?;
-
-            // Set parent on the new task so its exit can wake us
-            if let Some(task) = sched.get_task_mut_pub(result.task_id) {
-                task.parent_task = Some(ctx.task_id);
-            }
-
-            // Register task in CPU map
-            crate::set_task_cpu(result.task_id.slot(), home_cpu as u16);
-
-            // The policy service interprets the manifest's per-entry
-            // syscall sets (ADR-006): hand it the same signed blob init
-            // reads, at the same contract address, before the task can
-            // run. A failure here is printed, not fatal to the spawn — the
-            // service exits on the missing header, init's restart budget
-            // surfaces it, and every query meanwhile times out to Deny.
-            // Fail closed, loudly.
-            if name == b"policy-service" {
-                // SAFETY: result.cr3 is the fresh root load_elf_process
-                // just created; its task is `Created`, which no CPU can
-                // run, so nothing else references the root; and
-                // `fa_guard` is the held FRAME_ALLOCATOR the contract
-                // asks for.
-                let mapped = unsafe { crate::manifest::map_blob_into(result.cr3, &mut fa_guard) };
-                if let Err(e) = mapped {
-                    crate::println!("  [Spawn] manifest mapping for policy-service FAILED: {:?}", e);
+            match sched_guard.as_mut() {
+                Some(sched) => {
+                    let placed = loader::place_task(built, Priority::NORMAL, sched);
+                    if let Ok(loaded) = &placed {
+                        // Set parent on the new task so its exit can wake us
+                        if let Some(task) = sched.get_task_mut_pub(loaded.task_id) {
+                            task.parent_task = Some(ctx.task_id);
+                        }
+                        // Register task in CPU map
+                        crate::set_task_cpu(loaded.task_id.slot(), home_cpu as u16);
+                    }
+                    placed
                 }
+                None => Err(loader::PlaceError {
+                    error: loader::LoaderError::SchedulerFull,
+                    built,
+                }),
             }
-
-            (result.process_id, result.task_id)
+        };
+        let (process_id, new_task_id) = match placed {
+            Ok(loaded) => (loaded.process_id, loaded.task_id),
+            Err(loader::PlaceError { error, built }) => {
+                // No task was created, so there is nothing for a scheduler
+                // to forget: free the process and its kernel stack. The
+                // scheduler lock is released; PROCESS_TABLE(7) →
+                // FRAME_ALLOCATOR(8) again.
+                crate::println!(
+                    "  [Spawn] '{}' could not be placed on cpu {}: {}",
+                    core::str::from_utf8(name).unwrap_or("?"), home_cpu, error
+                );
+                let mut pt_guard = crate::PROCESS_TABLE.lock();
+                let mut fa_guard = crate::FRAME_ALLOCATOR.lock();
+                match pt_guard.as_mut() {
+                    Some(pt) => loader::discard_built_process(built, pt, &mut fa_guard),
+                    // The table built this process a moment ago and is
+                    // never uninstalled; with no table there is no
+                    // process to free.
+                    None => drop(built),
+                }
+                return Err(SyscallError::OutOfMemory);
+            }
         };
 
         // Identity before first run (ADR-018 § 5). CAPABILITY_MANAGER(4),

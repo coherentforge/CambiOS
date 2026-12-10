@@ -117,7 +117,7 @@ YubiKey hardware
    no:  LoaderError::Denied — zero resources consumed, binary never executes
 ```
 
-There are no shortcuts in this chain. There is no "debug mode" that skips verification. There is no kernel flag that says "trust this binary anyway." The `load_elf_process()` function takes a `verifier: &dyn BinaryVerifier` as a required parameter, and the verify call is unconditional. The only way to load a binary without verification is to modify the kernel source code and recompile — which would change the kernel's own signature.
+There are no shortcuts in this chain. There is no "debug mode" that skips verification. There is no kernel flag that says "trust this binary anyway." The loader's `build_process()` function, the only one that creates a process from a binary, accepts nothing but a `VerifiedImage`, and the only code that can make one is `verify_image()`, which takes the verifier as a required parameter and calls it unconditionally, before any memory is allocated for the binary. The only way to load a binary without verification is to modify the kernel source code and recompile — which would change the kernel's own signature.
 
 ## What This Means
 
