@@ -181,8 +181,6 @@ pub enum TaskState {
     Blocked,
     /// Task has finished, waiting cleanup
     Terminated,
-    /// Task was suspended by debugger/management
-    Suspended,
 }
 
 impl fmt::Display for TaskState {
@@ -192,7 +190,6 @@ impl fmt::Display for TaskState {
             TaskState::Running => write!(f, "Running"),
             TaskState::Blocked => write!(f, "Blocked"),
             TaskState::Terminated => write!(f, "Terminated"),
-            TaskState::Suspended => write!(f, "Suspended"),
         }
     }
 }
@@ -213,11 +210,6 @@ impl TaskState {
             (TaskState::Running, TaskState::Terminated) => true,
             (TaskState::Ready, TaskState::Terminated) => true,
             (TaskState::Blocked, TaskState::Terminated) => true,
-            // Suspended → Ready/Blocked (debugger resumes)
-            (TaskState::Suspended, TaskState::Ready) => true,
-            (TaskState::Suspended, TaskState::Blocked) => true,
-            // Any → Suspended (debugger pauses)
-            (s, TaskState::Suspended) if *s != TaskState::Terminated => true,
             // No transitions from Terminated
             (TaskState::Terminated, _) => false,
             // Invalid transitions
@@ -524,12 +516,8 @@ pub enum BlockReason {
     SyncReplyWait(u32),
     /// Waiting for I/O event
     IoWait(u32),
-    /// Waiting for synchronization primitive (mutex, semaphore)
-    SyncWait(u32),
     /// Waiting for timer expiration
     TimerWait(u64),
-    /// Blocked by debugger
-    DebuggerWait,
     /// Waiting for a specific child task to exit (ADR-034 Phase B). Carries
     /// the awaited child's slot so a child's exit wakes only the parent
     /// actually waiting on *it*, not a parent waiting on a different child
@@ -556,9 +544,7 @@ impl fmt::Display for BlockReason {
             BlockReason::SyncRecvWait(ep) => write!(f, "SyncRecvWait({})", ep),
             BlockReason::SyncReplyWait(ep) => write!(f, "SyncReplyWait({})", ep),
             BlockReason::IoWait(fd) => write!(f, "IoWait({})", fd),
-            BlockReason::SyncWait(id) => write!(f, "SyncWait({})", id),
             BlockReason::TimerWait(ms) => write!(f, "TimerWait({}ms)", ms),
-            BlockReason::DebuggerWait => write!(f, "DebuggerWait"),
             BlockReason::ChildWait(slot) => write!(f, "ChildWait(slot {})", slot),
             BlockReason::PolicyWait(qid) => write!(f, "PolicyWait({})", qid),
             BlockReason::ChannelQuiesceWait(id) => write!(f, "ChannelQuiesceWait({})", id),
@@ -688,7 +674,7 @@ impl Task {
         self.context.verify_integrity()?;
 
         match self.state {
-            TaskState::Ready | TaskState::Running | TaskState::Blocked | TaskState::Suspended => {
+            TaskState::Ready | TaskState::Running | TaskState::Blocked => {
                 // Valid states
             }
             TaskState::Terminated => {

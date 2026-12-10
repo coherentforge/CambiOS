@@ -101,9 +101,9 @@ pub enum QuiesceArmResult {
     /// hook (`isr_tick_and_schedule` / `voluntary_yield`) will park it
     /// at the next yield/preempt (≤ one timer tick away).
     PendingOnYield,
-    /// Task was already non-runnable (`Blocked` / `Terminated` /
-    /// `Suspended`). No state change. Caller may proceed — the task
-    /// is not running on any CPU.
+    /// Task was already non-runnable (`Blocked` / `Terminated`). No
+    /// state change. Caller may proceed — the task is not running on
+    /// any CPU.
     AlreadyOffCpu,
 }
 
@@ -1042,7 +1042,7 @@ impl Scheduler {
     ///   `Blocked(ChannelQuiesceWait(channel_id_raw))`. Returns
     ///   `ParkedNow`. The hint field is left `None` because the task
     ///   never reaches the hook.
-    /// - `Blocked` / `Terminated` / `Suspended`: no state change.
+    /// - `Blocked` / `Terminated`: no state change.
     ///   Returns `AlreadyOffCpu`. The task's existing block reason is
     ///   preserved (a peer already blocked on `MessageWait` etc. is
     ///   already off-CPU; the kernel's unmap is safe).
@@ -1077,7 +1077,7 @@ impl Scheduler {
                 self.runnable_count = self.runnable_count.saturating_sub(1);
                 Ok(QuiesceArmResult::ParkedNow)
             }
-            TaskState::Blocked | TaskState::Terminated | TaskState::Suspended => {
+            TaskState::Blocked | TaskState::Terminated => {
                 Ok(QuiesceArmResult::AlreadyOffCpu)
             }
         }
@@ -1198,7 +1198,7 @@ impl Scheduler {
             None => return false,
         };
         if task.state != TaskState::Running {
-            // Already blocked / terminated / suspended via another path
+            // Already blocked or terminated by another path
             // (handle_recv_msg, handle_exit, …). Hint cleared above; the
             // task's existing block_reason is preserved — a peer parked
             // on MessageWait is already off-CPU and the kernel's unmap
@@ -1564,7 +1564,7 @@ impl Scheduler {
         }
         match task.state {
             TaskState::Running | TaskState::Terminated => Some(ScheduleError::InvalidTaskState),
-            TaskState::Ready | TaskState::Blocked | TaskState::Suspended => None,
+            TaskState::Ready | TaskState::Blocked => None,
         }
     }
 
