@@ -797,12 +797,27 @@ impl Scheduler {
     /// blocked/terminated since being enqueued) are lazily skipped.
     /// Round-robin within each band is automatic: push_back on enqueue,
     /// pop_front on schedule.
+    ///
+    /// A queue entry stands for the exact task that was enqueued, slot and
+    /// generation. Entries are cleaned lazily, so one can outlive its task:
+    /// the task blocks or is moved to another CPU with its entry still
+    /// queued, dies, is reaped, and the slot is claimed for a new task on
+    /// this CPU before the entry is popped. Such an entry is dropped
+    /// without touching the slot's new occupant, which has its own entry
+    /// and its own `in_ready_queue` flag.
     fn find_next_ready_task(&mut self) -> Result<TaskId, ScheduleError> {
         // Check bands from highest (3) to lowest (0)
         for band in (0..NUM_PRIORITY_BANDS).rev() {
             while let Some(tid) = self.ready_queues[band].pop_front() {
                 let idx = tid.slot() as usize;
                 if let Some(Some(task)) = self.tasks.get_mut(idx) {
+                    if task.id != tid {
+                        // An earlier occupant's entry. Returning `tid`
+                        // would hand `schedule()` an id no lookup
+                        // resolves; clearing the flag would let the
+                        // occupant be enqueued a second time.
+                        continue;
+                    }
                     if task.state == TaskState::Ready {
                         task.in_ready_queue = false;
                         return Ok(tid);
@@ -2819,6 +2834,38 @@ mod tests {
         let stale = TaskId::new(tid.slot(), tid.generation().wrapping_add(1));
         assert_eq!(sched.remove_task(stale).err(), Some(ScheduleError::TaskNotFound));
         assert!(sched.get_task_pub(tid).is_some());
+    }
+
+    #[test]
+    fn test_stale_queue_entry_does_not_stand_for_the_slots_new_occupant() {
+        // Queue entries are cleaned lazily, so an entry can outlive its
+        // task: the slot is reaped and claimed again on this CPU before the
+        // entry is popped. The entry carries the earlier generation.
+        let mut sched = Scheduler::new();
+        sched.init().unwrap();
+        let occupant = create_admitted(&mut sched, 1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL);
+        let earlier = TaskId::new(occupant.slot(), occupant.generation().wrapping_add(1));
+        let band = priority_to_band(Priority::NORMAL);
+        sched.ready_queues[band].push_front(earlier);
+
+        // The pick is the occupant under its own id, never the stale one:
+        // `schedule()` would make an id no lookup resolves the current task.
+        let e = sched.note_entry();
+        assert_eq!(sched.schedule(e), Ok(occupant));
+        assert_eq!(sched.get_task_pub(occupant).map(|t| t.state), Some(TaskState::Running));
+
+        // And the stale entry did not clear the occupant's queue flag while
+        // its own entry was still queued: after one switch away it is in a
+        // queue exactly once.
+        let e = sched.note_entry();
+        let _ = sched.schedule(e);
+        let queued_times = sched
+            .ready_queues
+            .iter()
+            .flat_map(|q| q.iter())
+            .filter(|&&id| id == occupant)
+            .count();
+        assert!(queued_times <= 1, "occupant queued {} times", queued_times);
     }
 
     #[test]

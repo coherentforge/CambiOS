@@ -102,6 +102,8 @@ fn priority_to_band(p: Priority) -> usize {
 
 Each band has its own `VecDeque<TaskId>` ready queue. The scheduler picks the next task by checking bands from highest to lowest and popping the first non-empty queue. Within a band, scheduling is round-robin (FIFO).
 
+Queue entries are cleaned lazily: a task that blocks, dies or is moved to another CPU keeps its entry until a pop reaches it, and the pop discards an entry whose task is no longer Ready. An entry stands for the exact task that was enqueued, slot and generation. One that outlives its task (the slot reaped and claimed again on the same CPU before the pop) is dropped without touching the slot's new occupant; matching by slot alone would return an id no lookup resolves and make it the current task.
+
 ## Time Slicing
 
 The default time slice is **10 ticks (100ms at 100 Hz)** per task. Each timer tick decrements `time_remaining` on the running task. When it reaches zero, `time_slice_expired()` returns true and the next call to `schedule()` rotates to a new task. The idle task's slice is **1 tick**: idle is the absence of work, so a Ready task that reaches an idle CPU without a successful reschedule kick (the kick is declined while the idle loop holds a plain spinlock) is picked up at the next tick rather than after a full quantum.
@@ -279,9 +281,9 @@ These are the verification targets the scheduler is designed for. Several are ch
 
 ## Tests
 
-93 unit tests cover the scheduler (2026-12-09):
+94 unit tests cover the scheduler (2026-12-09):
 
-- 87 tests in `mod.rs`: scheduler creation, init, task lifecycle, schedule selection, time slice expiration, block/wake, IRQ wake, message wake, idle task immutability, remove/accept/migrate primitives, `active_runnable_count`, `pick_migratable_task`, invariants, IPC integration, the ADR-034 Phase B slot reclaim / selective child-wake / exit-ring (`reap_slot`, `wake_child_waiter`, `TaskExitRing`), the ADR-034 global-allocator defensive refusal (`create_isr_task` → `SlotOccupied` on an occupied slot), the `BrokenSwitch` arms, the ADR-027 quiesce hooks, the `Created` state (`admit`, `discard_created`, and the refusals of wake, block and migration), and the migration refusals of § Task Migration with the shadow model `test_model_migration_never_takes_a_stack_in_use`, which also creates, admits and discards tasks and asserts that no CPU is ever on an unadmitted one
+- 88 tests in `mod.rs`: scheduler creation, init, task lifecycle, schedule selection, time slice expiration, block/wake, IRQ wake, message wake, idle task immutability, remove/accept/migrate primitives, `active_runnable_count`, `pick_migratable_task`, invariants, IPC integration, the ADR-034 Phase B slot reclaim / selective child-wake / exit-ring (`reap_slot`, `wake_child_waiter`, `TaskExitRing`), the ADR-034 global-allocator defensive refusal (`create_isr_task` → `SlotOccupied` on an occupied slot), the `BrokenSwitch` arms, the ADR-027 quiesce hooks, a stale queue entry for a reused slot, the `Created` state (`admit`, `discard_created`, and the refusals of wake, block and migration), and the migration refusals of § Task Migration with the shadow model `test_model_migration_never_takes_a_stack_in_use`, which also creates, admits and discards tasks and asserts that no CPU is ever on an unadmitted one
 - 6 tests in `timer.rs`: timer creation, init, configuration verification, frequency presets, tick counting, `ticks_to_ms` conversion
 
 Test layer sits on the host (`x86_64-apple-darwin`) — no QEMU dependency, no x86 hardware features. Run with:
