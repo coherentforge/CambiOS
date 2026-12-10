@@ -801,8 +801,8 @@ pub fn expire_pending_queries() {
                     match snap {
                         Some(sn) => {
                             crate::io::try_print(format_args!(
-                                "[policy] expiry #{}: query {} from task {}; policy service {:?} reason {:?} on cpu {} (running there: {:?})\n",
-                                n + 1, qid, tid.slot(), sn.state, sn.block_reason, sn.cpu,
+                                "[policy] expiry #{}: query {} from task {}; policy service {:?} on cpu {} (running there: {:?})\n",
+                                n + 1, qid, tid.slot(), sn.state, sn.cpu,
                                 sn.current_on_cpu.map(|t| t.slot()),
                             ));
                         }

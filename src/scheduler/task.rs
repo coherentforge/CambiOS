@@ -185,8 +185,10 @@ pub enum TaskState {
     Ready,
     /// Task is currently running on CPU
     Running,
-    /// Task is blocked waiting for I/O or event
-    Blocked,
+    /// Task is blocked, and on what. The reason is part of the state, so
+    /// a Blocked task without a reason, or a reason on a task that is not
+    /// Blocked, cannot be written down.
+    Blocked(BlockReason),
     /// Task has finished, waiting cleanup
     Terminated,
 }
@@ -197,7 +199,7 @@ impl fmt::Display for TaskState {
             TaskState::Created => write!(f, "Created"),
             TaskState::Ready => write!(f, "Ready"),
             TaskState::Running => write!(f, "Running"),
-            TaskState::Blocked => write!(f, "Blocked"),
+            TaskState::Blocked(reason) => write!(f, "Blocked({})", reason),
             TaskState::Terminated => write!(f, "Terminated"),
         }
     }
@@ -219,13 +221,13 @@ impl TaskState {
             // Running → Ready (preempted or yields)
             (TaskState::Running, TaskState::Ready) => true,
             // Running → Blocked (waits for event)
-            (TaskState::Running, TaskState::Blocked) => true,
+            (TaskState::Running, TaskState::Blocked(_)) => true,
             // Blocked → Ready (event occurred)
-            (TaskState::Blocked, TaskState::Ready) => true,
+            (TaskState::Blocked(_), TaskState::Ready) => true,
             // Running/Ready → Terminated (task exits)
             (TaskState::Running, TaskState::Terminated) => true,
             (TaskState::Ready, TaskState::Terminated) => true,
-            (TaskState::Blocked, TaskState::Terminated) => true,
+            (TaskState::Blocked(_), TaskState::Terminated) => true,
             // No transitions from Terminated
             (TaskState::Terminated, _) => false,
             // Invalid transitions
@@ -573,8 +575,8 @@ impl fmt::Display for BlockReason {
 /// # Invariants (for formal verification)
 ///
 /// - If `state == Running`, this task is `current_task` on exactly one CPU.
-/// - If `state == Blocked`, `block_reason` must be `Some`.
-/// - If `state == Ready` or `Running`, `block_reason` must be `None`.
+/// - A task has a block reason exactly when it is Blocked: the reason is
+///   the payload of `TaskState::Blocked`, not a separate field.
 /// - `in_ready_queue == true` iff the task's ID is present in a scheduler VecDeque.
 /// - `kernel_stack_top == 0` only for the idle task (uses boot stack).
 /// - `cr3 == 0` means the task uses the kernel page table (no per-process table).
@@ -595,8 +597,6 @@ pub struct Task {
     pub time_remaining: u32,
     /// Number of times scheduled
     pub schedule_count: u64,
-    /// Reason why task is blocked (if state = Blocked)
-    pub block_reason: Option<BlockReason>,
     /// Saved RSP pointing to SavedContext on kernel stack (for ISR-driven switching).
     /// 0 = task is currently running (no saved state yet).
     pub saved_rsp: u64,
@@ -641,7 +641,6 @@ impl Task {
             time_slice: slice_for(priority),
             time_remaining: slice_for(priority),
             schedule_count: 0,
-            block_reason: None,
             saved_rsp: 0,
             kernel_stack_top: 0,
             process_id: None,
@@ -675,7 +674,6 @@ impl Task {
             time_slice: slice_for(priority),
             time_remaining: slice_for(priority),
             schedule_count: 0,
-            block_reason: None,
             saved_rsp,
             kernel_stack_top,
             process_id: None,
@@ -689,12 +687,28 @@ impl Task {
         }
     }
 
+    /// What the task is blocked on, or `None` if it is not Blocked.
+    pub fn block_reason(&self) -> Option<BlockReason> {
+        match self.state {
+            TaskState::Blocked(reason) => Some(reason),
+            TaskState::Created
+            | TaskState::Ready
+            | TaskState::Running
+            | TaskState::Terminated => None,
+        }
+    }
+
+    /// Whether the task is Blocked, on any reason.
+    pub fn is_blocked(&self) -> bool {
+        self.block_reason().is_some()
+    }
+
     /// Verify task integrity for scheduler
     pub fn verify_integrity(&self) -> Result<(), &'static str> {
         self.context.verify_integrity()?;
 
         match self.state {
-            TaskState::Created | TaskState::Ready | TaskState::Running | TaskState::Blocked => {
+            TaskState::Created | TaskState::Ready | TaskState::Running | TaskState::Blocked(_) => {
                 // Valid states
             }
             TaskState::Terminated => {

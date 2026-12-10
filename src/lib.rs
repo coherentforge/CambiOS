@@ -1241,8 +1241,8 @@ pub static POLICY_SERVICE_TASK: AtomicU64 = AtomicU64::new(u64::MAX);
 #[derive(Debug, Clone, Copy)]
 pub struct TaskSnapshot {
     pub cpu: u16,
+    /// Carries the block reason when the task is Blocked.
     pub state: scheduler::TaskState,
-    pub block_reason: Option<scheduler::BlockReason>,
     /// The task that CPU was running at the moment of the snapshot
     /// (`None` = idle or unknown).
     pub current_on_cpu: Option<scheduler::TaskId>,
@@ -1262,7 +1262,6 @@ pub fn try_task_snapshot(task_id: scheduler::TaskId) -> Option<TaskSnapshot> {
     Some(TaskSnapshot {
         cpu,
         state: task.state,
-        block_reason: task.block_reason,
         current_on_cpu: sched.current_task().filter(|t| !t.is_idle()),
     })
 }

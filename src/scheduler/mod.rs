@@ -1095,8 +1095,7 @@ impl Scheduler {
                 return Err(ScheduleError::InvalidTaskState);
             }
 
-            task.state = TaskState::Blocked;
-            task.block_reason = Some(reason);
+            task.state = TaskState::Blocked(reason);
             // in_ready_queue left as-is; stale entry cleaned lazily on pop
             self.runnable_count = self.runnable_count.saturating_sub(1);
 
@@ -1154,8 +1153,7 @@ impl Scheduler {
                 Ok(QuiesceArmResult::PendingOnYield)
             }
             TaskState::Ready => {
-                task.state = TaskState::Blocked;
-                task.block_reason = Some(BlockReason::ChannelQuiesceWait(channel_id_raw));
+                task.state = TaskState::Blocked(BlockReason::ChannelQuiesceWait(channel_id_raw));
                 task.pending_quiesce_channel = None;
                 // in_ready_queue left as-is; stale entry cleaned lazily on pop
                 // (matches block_task's invariant).
@@ -1165,7 +1163,7 @@ impl Scheduler {
             // A Created task has never been on a CPU and stays off one
             // until `admit`; it cannot be a channel peer, having made no
             // syscall, so this arm is the total answer, not a reachable one.
-            TaskState::Created | TaskState::Blocked | TaskState::Terminated => {
+            TaskState::Created | TaskState::Blocked(_) | TaskState::Terminated => {
                 Ok(QuiesceArmResult::AlreadyOffCpu)
             }
         }
@@ -1232,14 +1230,12 @@ impl Scheduler {
         for i in 0..self.tasks.len() {
             let mut to_enqueue: Option<(TaskId, usize)> = None;
             if let Some(task) = self.tasks[i].as_mut() {
-                let matches = task.state == TaskState::Blocked
-                    && matches!(
-                        task.block_reason,
-                        Some(BlockReason::ChannelQuiesceWait(c)) if c == channel_id_raw
-                    );
+                let matches = matches!(
+                    task.state,
+                    TaskState::Blocked(BlockReason::ChannelQuiesceWait(c)) if c == channel_id_raw
+                );
                 if matches {
                     task.state = TaskState::Ready;
-                    task.block_reason = None;
                     task.pending_quiesce_channel = None;
                     task.reset_time_slice();
                     if !task.in_ready_queue {
@@ -1288,14 +1284,13 @@ impl Scheduler {
         if task.state != TaskState::Running {
             // Already blocked or terminated by another path
             // (handle_recv_msg, handle_exit, …). Hint cleared above; the
-            // task's existing block_reason is preserved — a peer parked
+            // task's existing block reason is preserved — a peer parked
             // on MessageWait is already off-CPU and the kernel's unmap
             // is safe; no need to overwrite the wake-path block reason
             // with ChannelQuiesceWait.
             return false;
         }
-        task.state = TaskState::Blocked;
-        task.block_reason = Some(BlockReason::ChannelQuiesceWait(channel));
+        task.state = TaskState::Blocked(BlockReason::ChannelQuiesceWait(channel));
         self.runnable_count = self.runnable_count.saturating_sub(1);
         true
     }
@@ -1307,12 +1302,11 @@ impl Scheduler {
     pub fn wake_task(&mut self, task_id: TaskId) -> Result<TaskId, ScheduleError> {
         let band = {
             let task = self.get_task_mut(task_id).ok_or(ScheduleError::TaskNotFound)?;
-            if task.state != TaskState::Blocked {
+            if !task.is_blocked() {
                 return Err(ScheduleError::InvalidTaskState);
             }
 
             task.state = TaskState::Ready;
-            task.block_reason = None;
             // ADR-027 Phase 1: clear any stale quiesce hint on every
             // Blocked → Ready transition. Defensive — if a Running task's
             // hint was set and the task transitioned to Blocked via a
@@ -1353,8 +1347,7 @@ impl Scheduler {
     pub fn wake_child_waiter(&mut self, parent_id: TaskId, child_slot: u32) -> bool {
         let is_waiting = matches!(
             self.get_task(parent_id),
-            Some(t) if t.state == TaskState::Blocked
-                && matches!(t.block_reason, Some(BlockReason::ChildWait(s)) if s == child_slot)
+            Some(t) if matches!(t.state, TaskState::Blocked(BlockReason::ChildWait(s)) if s == child_slot)
         );
         is_waiting && self.wake_task(parent_id).is_ok()
     }
@@ -1369,8 +1362,7 @@ impl Scheduler {
     pub fn is_policy_waiter(&self, task_id: TaskId, query_id: u64) -> bool {
         matches!(
             self.get_task(task_id),
-            Some(t) if t.state == TaskState::Blocked
-                && matches!(t.block_reason, Some(BlockReason::PolicyWait(q)) if q == query_id)
+            Some(t) if matches!(t.state, TaskState::Blocked(BlockReason::PolicyWait(q)) if q == query_id)
         )
     }
 
@@ -1395,19 +1387,16 @@ impl Scheduler {
         for i in 0..self.tasks.len() {
             let mut to_enqueue: Option<(TaskId, usize)> = None;
             if let Some(task) = self.tasks[i].as_mut() {
-                if task.state == TaskState::Blocked {
-                    if let Some(BlockReason::IoWait(waiting_irq)) = task.block_reason {
-                        if waiting_irq == irq {
-                            task.state = TaskState::Ready;
-                            task.block_reason = None;
-                            task.pending_quiesce_channel = None; // ADR-027 hint cleanup
-                            task.reset_time_slice();
-                            if !task.in_ready_queue {
-                                task.in_ready_queue = true;
-                                to_enqueue = Some((task.id, priority_to_band(task.priority)));
-                            }
-                            woken += 1;
+                if let TaskState::Blocked(BlockReason::IoWait(waiting_irq)) = task.state {
+                    if waiting_irq == irq {
+                        task.state = TaskState::Ready;
+                        task.pending_quiesce_channel = None; // ADR-027 hint cleanup
+                        task.reset_time_slice();
+                        if !task.in_ready_queue {
+                            task.in_ready_queue = true;
+                            to_enqueue = Some((task.id, priority_to_band(task.priority)));
                         }
+                        woken += 1;
                     }
                 }
             }
@@ -1436,19 +1425,16 @@ impl Scheduler {
         for i in 0..self.tasks.len() {
             let mut to_enqueue: Option<(TaskId, usize)> = None;
             if let Some(task) = self.tasks[i].as_mut() {
-                if task.state == TaskState::Blocked {
-                    if let Some(BlockReason::MessageWait(ep)) = task.block_reason {
-                        if ep == endpoint {
-                            task.state = TaskState::Ready;
-                            task.block_reason = None;
-                            task.pending_quiesce_channel = None; // ADR-027 hint cleanup
-                            task.reset_time_slice();
-                            if !task.in_ready_queue {
-                                task.in_ready_queue = true;
-                                to_enqueue = Some((task.id, priority_to_band(task.priority)));
-                            }
-                            woken += 1;
+                if let TaskState::Blocked(BlockReason::MessageWait(ep)) = task.state {
+                    if ep == endpoint {
+                        task.state = TaskState::Ready;
+                        task.pending_quiesce_channel = None; // ADR-027 hint cleanup
+                        task.reset_time_slice();
+                        if !task.in_ready_queue {
+                            task.in_ready_queue = true;
+                            to_enqueue = Some((task.id, priority_to_band(task.priority)));
                         }
+                        woken += 1;
                     }
                 }
             }
@@ -1469,16 +1455,14 @@ impl Scheduler {
         let mut highest_priority_task: Option<(TaskId, Priority)> = None;
 
         for task in self.tasks.iter().flatten() {
-            if task.state == TaskState::Blocked {
-                if let Some(BlockReason::MessageWait(ep)) = task.block_reason {
-                    if ep == endpoint {
-                        if let Some((_, current_priority)) = highest_priority_task {
-                            if task.priority > current_priority {
-                                highest_priority_task = Some((task.id, task.priority));
-                            }
-                        } else {
+            if let TaskState::Blocked(BlockReason::MessageWait(ep)) = task.state {
+                if ep == endpoint {
+                    if let Some((_, current_priority)) = highest_priority_task {
+                        if task.priority > current_priority {
                             highest_priority_task = Some((task.id, task.priority));
                         }
+                    } else {
+                        highest_priority_task = Some((task.id, task.priority));
                     }
                 }
             }
@@ -1657,7 +1641,7 @@ impl Scheduler {
             // lock, found by the CPU index it chose, not through
             // `TASK_CPU_MAP`. The refusal lifts at admission.
             TaskState::Created => Some(ScheduleError::InvalidTaskState),
-            TaskState::Ready | TaskState::Blocked => None,
+            TaskState::Ready | TaskState::Blocked(_) => None,
         }
     }
 
@@ -2001,7 +1985,7 @@ mod tests {
 
         let task = sched.get_task(tid).unwrap();
         assert_eq!(task.state, TaskState::Created);
-        assert_eq!(task.block_reason, None);
+        assert_eq!(task.block_reason(), None);
         assert_eq!(task.pending_quiesce_channel, None);
         assert!(!queued(&sched, tid));
         assert_eq!(sched.runnable_count, 0);
@@ -2115,11 +2099,12 @@ mod tests {
     #[test]
     fn test_task_state_transitions_out_of_and_into_created() {
         use TaskState::*;
+        let blocked = Blocked(BlockReason::IoWait(0));
         assert!(Created.can_transition_to(Ready));
-        for next in [Created, Running, Blocked, Terminated] {
+        for next in [Created, Running, blocked, Terminated] {
             assert!(!Created.can_transition_to(next), "Created -> {next}");
         }
-        for from in [Ready, Running, Blocked, Terminated] {
+        for from in [Ready, Running, blocked, Terminated] {
             assert!(!from.can_transition_to(Created), "{from} -> Created");
         }
     }
@@ -2132,13 +2117,13 @@ mod tests {
 
         // Block on IRQ 0
         sched.block_task(tid, BlockReason::IoWait(0)).unwrap();
-        assert_eq!(sched.get_task(tid).unwrap().state, TaskState::Blocked);
+        assert!(sched.get_task(tid).unwrap().is_blocked());
 
         // Wake IRQ 0 waiters
         let woken = sched.wake_irq_waiters(0);
         assert_eq!(woken, 1);
         assert_eq!(sched.get_task(tid).unwrap().state, TaskState::Ready);
-        assert!(sched.get_task(tid).unwrap().block_reason.is_none());
+        assert!(sched.get_task(tid).unwrap().block_reason().is_none());
     }
 
     /// Regression for the lost-wakeup bug (F3): the wake path used a fixed
@@ -2172,8 +2157,7 @@ mod tests {
         }
         for &tid in &tids {
             let t = sched.get_task_mut(tid).unwrap();
-            t.state = TaskState::Blocked;
-            t.block_reason = Some(BlockReason::IoWait(5));
+            t.state = TaskState::Blocked(BlockReason::IoWait(5));
             t.in_ready_queue = false;
         }
 
@@ -2206,7 +2190,7 @@ mod tests {
         // Wake IRQ 0 (timer) — should not wake this task
         let woken = sched.wake_irq_waiters(0);
         assert_eq!(woken, 0);
-        assert_eq!(sched.get_task(tid).unwrap().state, TaskState::Blocked);
+        assert!(sched.get_task(tid).unwrap().is_blocked());
     }
 
     #[test]
@@ -2221,7 +2205,7 @@ mod tests {
         // Wake IRQ 5 — should not wake message-waiters
         let woken = sched.wake_irq_waiters(5);
         assert_eq!(woken, 0);
-        assert_eq!(sched.get_task(tid).unwrap().state, TaskState::Blocked);
+        assert!(sched.get_task(tid).unwrap().is_blocked());
     }
 
     #[test]
@@ -2241,7 +2225,7 @@ mod tests {
         let woken = sched.wake_irq_waiters(4);
         assert_eq!(woken, 2);
         assert_eq!(sched.get_task(t1).unwrap().state, TaskState::Ready);
-        assert_eq!(sched.get_task(t2).unwrap().state, TaskState::Blocked); // still blocked
+        assert!(sched.get_task(t2).unwrap().is_blocked()); // still blocked
         assert_eq!(sched.get_task(t3).unwrap().state, TaskState::Ready);
     }
 
@@ -2271,7 +2255,7 @@ mod tests {
         sched.block_task(tid, BlockReason::IoWait(1)).unwrap();
 
         let task = sched.remove_task(tid).unwrap();
-        assert_eq!(task.state, TaskState::Blocked);
+        assert!(task.is_blocked());
     }
 
     #[test]
@@ -2348,7 +2332,7 @@ mod tests {
 
         // A sibling (slot 7) exiting must not wake a parent waiting on slot 42.
         assert!(!sched.wake_child_waiter(parent, 7));
-        assert_eq!(sched.get_task_pub(parent).unwrap().state, TaskState::Blocked);
+        assert!(sched.get_task_pub(parent).unwrap().is_blocked());
     }
 
     #[test]
@@ -2568,8 +2552,8 @@ mod tests {
         migrate_task_between(&mut src, &mut dst, tid, 2).unwrap();
 
         let task = dst.get_task_pub(tid).unwrap();
-        assert_eq!(task.state, TaskState::Blocked);
-        assert_eq!(task.block_reason, Some(BlockReason::IoWait(4)));
+        assert!(task.is_blocked());
+        assert_eq!(task.block_reason(), Some(BlockReason::IoWait(4)));
         assert_eq!(task.home_cpu, 2);
     }
 
@@ -3277,9 +3261,9 @@ mod tests {
         assert_eq!(result, QuiesceArmResult::ParkedNow);
 
         let task = sched.get_task_pub(tid).unwrap();
-        assert_eq!(task.state, TaskState::Blocked);
+        assert!(task.is_blocked());
         assert_eq!(
-            task.block_reason,
+            task.block_reason(),
             Some(BlockReason::ChannelQuiesceWait(QUIESCE_TEST_CHANNEL_ID))
         );
         assert_eq!(task.pending_quiesce_channel, None);
@@ -3301,7 +3285,7 @@ mod tests {
 
         let task = sched.get_task_pub(tid).unwrap();
         assert_eq!(task.state, TaskState::Running);
-        assert_eq!(task.block_reason, None);
+        assert_eq!(task.block_reason(), None);
         assert_eq!(task.pending_quiesce_channel, Some(QUIESCE_TEST_CHANNEL_ID));
     }
 
@@ -3318,8 +3302,8 @@ mod tests {
         // Existing block reason preserved — peer was already off-CPU on
         // a different wait, kernel proceeds with unmap; no overwrite.
         let task = sched.get_task_pub(tid).unwrap();
-        assert_eq!(task.state, TaskState::Blocked);
-        assert_eq!(task.block_reason, Some(BlockReason::MessageWait(5)));
+        assert!(task.is_blocked());
+        assert_eq!(task.block_reason(), Some(BlockReason::MessageWait(5)));
         assert_eq!(task.pending_quiesce_channel, None);
     }
 
@@ -3332,13 +3316,13 @@ mod tests {
         let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
         sched.arm_quiesce(tid, QUIESCE_TEST_CHANNEL_ID).unwrap();
         // Parked synchronously because Ready (not Running).
-        assert_eq!(sched.get_task_pub(tid).unwrap().state, TaskState::Blocked);
+        assert!(sched.get_task_pub(tid).unwrap().is_blocked());
 
         let woken = sched.wake_quiesce(QUIESCE_TEST_CHANNEL_ID);
         assert_eq!(woken, 1);
         let task = sched.get_task_pub(tid).unwrap();
         assert_eq!(task.state, TaskState::Ready);
-        assert_eq!(task.block_reason, None);
+        assert_eq!(task.block_reason(), None);
         assert_eq!(task.pending_quiesce_channel, None);
     }
 
@@ -3353,7 +3337,7 @@ mod tests {
         let other_channel: u64 = QUIESCE_TEST_CHANNEL_ID ^ 0xFFFF_FFFF_FFFF_FFFF;
         let woken = sched.wake_quiesce(other_channel);
         assert_eq!(woken, 0);
-        assert_eq!(sched.get_task_pub(tid).unwrap().state, TaskState::Blocked);
+        assert!(sched.get_task_pub(tid).unwrap().is_blocked());
     }
 
     #[test]
@@ -3367,8 +3351,8 @@ mod tests {
         let woken = sched.wake_quiesce(QUIESCE_TEST_CHANNEL_ID);
         assert_eq!(woken, 0);
         let task = sched.get_task_pub(tid).unwrap();
-        assert_eq!(task.state, TaskState::Blocked);
-        assert_eq!(task.block_reason, Some(BlockReason::MessageWait(5)));
+        assert!(task.is_blocked());
+        assert_eq!(task.block_reason(), Some(BlockReason::MessageWait(5)));
     }
 
     #[test]
@@ -3393,9 +3377,9 @@ mod tests {
         assert_eq!(sched.voluntary_yield(e, 0xDEAD_BEEF), Ok(0x1D1E));
 
         let task = sched.get_task_pub(tid).unwrap();
-        assert_eq!(task.state, TaskState::Blocked);
+        assert!(task.is_blocked());
         assert_eq!(
-            task.block_reason,
+            task.block_reason(),
             Some(BlockReason::ChannelQuiesceWait(QUIESCE_TEST_CHANNEL_ID))
         );
         // Hint consumed by hook.
@@ -3549,9 +3533,9 @@ mod tests {
         assert_eq!(sched.isr_tick_and_schedule(e, 0xDEAD_BEEF), Ok(0x1D1E));
 
         let task = sched.get_task_pub(tid).unwrap();
-        assert_eq!(task.state, TaskState::Blocked);
+        assert!(task.is_blocked());
         assert_eq!(
-            task.block_reason,
+            task.block_reason(),
             Some(BlockReason::ChannelQuiesceWait(QUIESCE_TEST_CHANNEL_ID))
         );
         assert_eq!(task.pending_quiesce_channel, None);
@@ -3572,12 +3556,12 @@ mod tests {
         assert!(sched.voluntary_yield(e, 0xDEAD_BEEF).is_ok());
 
         let task = sched.get_task_pub(tid).unwrap();
-        assert_eq!(task.block_reason, None);
+        assert_eq!(task.block_reason(), None);
         // The yield itself doesn't transition state — voluntary_yield
         // saves rsp + reschedules; the task stays Running (or becomes
         // Ready when displaced) but is never Blocked without an
         // explicit reason.
-        assert_ne!(task.state, TaskState::Blocked);
+        assert!(!task.is_blocked());
     }
 
     #[test]
@@ -3610,8 +3594,8 @@ mod tests {
         assert!(sched.isr_tick_and_schedule(e, 0xDEAD_BEEF).is_ok());
 
         let task = sched.get_task_pub(tid).unwrap();
-        assert_eq!(task.state, TaskState::Blocked);
-        assert_eq!(task.block_reason, Some(BlockReason::MessageWait(7)));
+        assert!(task.is_blocked());
+        assert_eq!(task.block_reason(), Some(BlockReason::MessageWait(7)));
         assert_eq!(task.pending_quiesce_channel, None);
     }
 
@@ -3742,9 +3726,9 @@ mod tests {
         assert_eq!(result, Some((tid, QuiesceArmResult::ParkedNow)));
 
         let task = sched.get_task_pub(tid).unwrap();
-        assert_eq!(task.state, TaskState::Blocked);
+        assert!(task.is_blocked());
         assert_eq!(
-            task.block_reason,
+            task.block_reason(),
             Some(BlockReason::ChannelQuiesceWait(QUIESCE_TEST_CHANNEL_ID))
         );
     }

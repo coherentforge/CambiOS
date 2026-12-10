@@ -33,7 +33,7 @@ The scheduler subsystem is three files:
 ### Key types (`task.rs`)
 
 - **`TaskId`** — a global slot index packed with a reuse generation (`slot` in the low 32 bits, `generation` in the high 32, mirroring `ProcessId`). Lookups are generation-validated, so a stale id whose slot was reclaimed resolves to `None` rather than the new occupant (ADR-034 Phase B). The slot is the array index into the per-CPU task array, but the slot *namespace* is global and arbitrated by the lock-free `TASK_SLOT_BITMAP` allocator in `lib.rs` (`claim_task_slot` / `release_task_slot`, ADR-034 Residual Risk closure) — a slot is claimed before any per-CPU insert, so two CPUs spawning concurrently can never get the same slot
-- **`TaskState`** — five-state enum: `Created`, `Ready`, `Running`, `Blocked`, `Terminated`. A spawned task is constructed `Created` and is not runnable until its spawner admits it (§ Creation and admission)
+- **`TaskState`** — five-state enum: `Created`, `Ready`, `Running`, `Blocked(BlockReason)`, `Terminated`. `Task::block_reason()` and `Task::is_blocked()` read the reason out of the state. A spawned task is constructed `Created` and is not runnable until its spawner admits it (§ Creation and admission)
 - **`Priority(pub u8)`** — 0–255, with named constants `IDLE=0`, `LOW=64`, `NORMAL=128`, `HIGH=192`, `CRITICAL=255`
 - **`BlockReason`** — why a task is `Blocked`: `MessageWait(EndpointId)`, `IoWait(irq)`, `TimerWait(ms)`, `SyncSendWait(ep)`, `ChildWait(child_slot)` (a parent in `SYS_WAIT_TASK`, carrying the awaited child's slot for selective wake — ADR-034 Phase B), etc.
 - **`CpuContext`** — `#[cfg(target_arch = "x86_64")]` and `#[cfg(target_arch = "aarch64")]` variants. x86_64 stores all 16 GPRs + RIP/RSP/RFLAGS. AArch64 stores callee-saved only (x19–x30, sp, pc, pstate); caller-saved go through `SavedContext` instead.
@@ -270,7 +270,7 @@ The scheduler enforces the following invariants on every state transition. They 
 1. **Single Running task per CPU** — exactly one task in each per-CPU scheduler is in `Running` state at any time
 2. **`current_task` consistency** — the per-CPU `current_task` matches the unique `Running` task in that scheduler
 3. **`in_ready_queue` consistency** — `task.in_ready_queue == true` if and only if the task ID appears in one of the ready queue VecDeques (no duplicate enqueueing)
-4. **Block reason consistency** — `state == Blocked` ⟺ `block_reason.is_some()`
+4. **Block reason consistency** — a task has a block reason exactly when it is Blocked. Held by the type: the reason is the payload of `TaskState::Blocked(BlockReason)`, and `Task` has no separate reason field to disagree with it
 5. **Idle task immutability** — slot 0 (idle task) is always present, never blocked, never migrated, never removed
 6. **No transitions from Terminated** — once a task reaches `Terminated`, it cannot return to any other state
 7. **Valid state transitions** — all transitions go through `TaskState::can_transition_to()`, which encodes the legal state machine
