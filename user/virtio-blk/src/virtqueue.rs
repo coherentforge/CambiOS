@@ -122,7 +122,9 @@ pub struct VirtQueue {
     /// Tracking for posted chains, indexed by head descriptor index.
     pending: [Option<ChainPending>; MAX_QUEUE_SIZE as usize],
 
-    /// Device has been killed due to a validation failure.
+    /// The queue is no longer used: the device broke the protocol, or the
+    /// driver stopped waiting for a request the device still holds
+    /// ([`VirtQueue::abandon`]). Sticky.
     dead: bool,
 }
 
@@ -196,6 +198,22 @@ impl VirtQueue {
 
     pub fn is_dead(&self) -> bool {
         self.dead
+    }
+
+    /// Stop using the queue because a posted chain will not be waited for
+    /// any longer.
+    ///
+    /// A chain the device has not completed is still the device's: it may
+    /// write the chain's device-writable buffers at any later time. This
+    /// driver posts every request from the same header, data and status
+    /// buffers, so a second request posted now would share them with the
+    /// first, and the first's late status byte would be read as the
+    /// second's. Its used-ring entry would also be popped as the second's
+    /// completion. Neither can be told apart afterwards, so the queue
+    /// fails closed and is dead from here: `push_chain` and `pop_used` return `None`, and the
+    /// driver answers every later request with `STATUS_DEVICE_DEAD`.
+    pub fn abandon(&mut self) {
+        self.dead = true;
     }
 
     /// Post a chain of descriptors as a single request.

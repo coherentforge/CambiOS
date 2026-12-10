@@ -113,6 +113,17 @@ const VIRTIO_BLK_S_IOERR: u8 = 1;
 #[allow(dead_code)]
 const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
+/// TUNING: wall-clock budget for one device request (posted, completed,
+/// status read), in scheduler ticks at 100 Hz: 3 s. A read or write
+/// completes in microseconds to milliseconds under QEMU; a flush is a
+/// host `fsync` and takes as long as the host's disk does. The budget is
+/// below the kernel client's 5 s for a whole round trip
+/// (`BLOCK_IO_TIMEOUT_TICKS` in `src/fs/block_driver_client.rs`), so a
+/// request this driver gives up on is answered with an error while the
+/// kernel is still listening. Measured in ticks, never in yields
+/// (`sys::Deadline`).
+const REQUEST_BUDGET_TICKS: u64 = 300;
+
 
 // ============================================================================
 // Driver state
@@ -257,7 +268,9 @@ impl BlkDriver {
     /// ring reports completion, then reads the status byte.
     ///
     /// Returns the virtio-blk status byte (`VIRTIO_BLK_S_OK` on success) or
-    /// `None` on queue-level failure.
+    /// `None` on queue-level failure. A request that does not complete
+    /// within `REQUEST_BUDGET_TICKS` is one: the queue is abandoned and
+    /// every later call returns `None`.
     fn submit_and_wait(
         &mut self,
         req_type: u32,
@@ -332,17 +345,40 @@ impl BlkDriver {
         }
 
         // QEMU TCG may process the request synchronously on notify, or may
-        // defer to its event loop (which runs when the guest idles). Poll
-        // with yields; same pattern as the virtio-net TX path.
-        for _ in 0..200 {
+        // defer to its event loop (which runs when the guest idles), and a
+        // flush is a host `fsync` that completes whenever the host's disk
+        // does. Poll with yields, for a time measured in ticks.
+        //
+        // The wait was 200 yields. A yield with nothing else runnable
+        // returns in microseconds, so that was no particular length of
+        // time, and it was shorter than a flush about one boot in five:
+        // the boot self-test logged `flush FAILED` for a flush the device
+        // completed with status OK 73 yields later (measured 2026-12-10).
+        // The abandoned completion then sat in the used ring for the next
+        // request to pop as its own.
+        let mut deadline = sys::Deadline::for_ticks(REQUEST_BUDGET_TICKS);
+        loop {
             if let Some((completed_head, _len)) = self.queue.pop_used() {
                 if completed_head != head {
+                    // One chain is posted at a time, so this is not ours
+                    // and ours is still out. Same position as a timeout.
+                    self.queue.abandon();
+                    sys::print(b"[BLK] completion for a chain not posted; queue abandoned\n");
                     return None;
                 }
                 return self.status_buf.read_u8(0);
             }
+            if !deadline.tick() {
+                break;
+            }
             sys::yield_now();
         }
+
+        // Out of time with the request still in flight. It cannot be taken
+        // back, and the buffers it names are the ones every request uses,
+        // so the queue is not used again (`VirtQueue::abandon`).
+        self.queue.abandon();
+        sys::print(b"[BLK] request not completed within its time budget; queue abandoned\n");
         None
     }
 
