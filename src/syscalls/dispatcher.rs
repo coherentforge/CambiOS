@@ -2386,6 +2386,33 @@ impl SyscallDispatcher {
         }
     }
 
+    /// What `SYS_SPAWN` returns for a failed load. Pure.
+    ///
+    /// A binary the verifier refused is a permission failure, and the
+    /// caller is told so: before this, every loader error was reported as
+    /// `OutOfMemory`, a refused signature included. A binary that does not
+    /// parse is a bad argument. The rest are resources the kernel could
+    /// not find. The match has no wildcard, so a new `LoaderError` variant
+    /// does not compile until it is given a code here.
+    ///
+    /// The refusal's audit record is `binary_rejected`, emitted by
+    /// `loader::verify_image` with the reason; this function only chooses
+    /// the return code. No caller in the tree tells the codes apart yet
+    /// (init and the shell test for a negative return), so the change is
+    /// visible in what they could report, not in what they do.
+    fn spawn_load_error(error: crate::loader::LoaderError) -> SyscallError {
+        use crate::loader::LoaderError;
+        match error {
+            LoaderError::Denied(_) => SyscallError::PermissionDenied,
+            LoaderError::Elf(_) => SyscallError::InvalidArg,
+            LoaderError::FrameAllocationFailed
+            | LoaderError::PagingFailed
+            | LoaderError::ProcessCreationFailed
+            | LoaderError::SchedulerFull
+            | LoaderError::KernelStackAllocationFailed => SyscallError::OutOfMemory,
+        }
+    }
+
     /// End a spawn whose task could not be given its identity or admitted
     /// (ADR-018 § 5): discard the `Created` task and its process, audit the
     /// refused syscall, and return the error `SYS_SPAWN` reports.
@@ -2417,6 +2444,11 @@ impl SyscallDispatcher {
     ///
     /// Args: arg1 = name_ptr (user), arg2 = name_len
     /// Returns: new task ID on success, negative error otherwise.
+    ///
+    /// A failed load reports what failed (`spawn_load_error`):
+    /// `PermissionDenied` for a binary the verifier refused, `InvalidArg`
+    /// for one that does not parse, `OutOfMemory` when the kernel could
+    /// not build or place the process.
     ///
     /// The new task is created `Created` and admitted only after its
     /// process is registered with the manifest row's AID and grants; if
@@ -2523,8 +2555,8 @@ impl SyscallDispatcher {
         // the home CPU's scheduler lock held and interrupts masked. A
         // binary refused here leaves nothing behind but its
         // `binary_rejected` audit event (ADR-004).
-        let verified = loader::verify_image(binary, &verifier)
-            .map_err(|_| SyscallError::OutOfMemory)?;
+        let verified =
+            loader::verify_image(binary, &verifier).map_err(Self::spawn_load_error)?;
 
         // Step 2: build the process. PROCESS_TABLE(7) → FRAME_ALLOCATOR(8)
         // and no scheduler lock: the process has no task yet, so there is
@@ -2536,7 +2568,7 @@ impl SyscallDispatcher {
             let pt = pt_guard.as_mut().ok_or(SyscallError::OutOfMemory)?;
 
             let built = loader::build_process(&verified, pt, &mut fa_guard)
-                .map_err(|_| SyscallError::OutOfMemory)?;
+                .map_err(Self::spawn_load_error)?;
 
             // The policy service interprets the manifest's per-entry
             // syscall sets (ADR-006): hand it the same signed blob init
@@ -2647,7 +2679,7 @@ impl SyscallDispatcher {
                     // process to free.
                     None => drop(built),
                 }
-                return Err(SyscallError::OutOfMemory);
+                return Err(Self::spawn_load_error(error));
             }
         };
 
@@ -4966,6 +4998,51 @@ mod tests {
     use super::*;
     use crate::ipc::{Principal, ProcessId};
     use crate::scheduler::TaskId;
+
+    #[test]
+    fn spawn_load_error_tells_a_refusal_from_a_shortage() {
+        use crate::loader::elf::ElfError;
+        use crate::loader::{DenyReason, LoaderError};
+
+        // Every reason the verifier can give is a permission failure.
+        for reason in [
+            DenyReason::EntryPointOutOfRange,
+            DenyReason::SegmentInKernelSpace,
+            DenyReason::WritableAndExecutable,
+            DenyReason::OverlappingSegments,
+            DenyReason::ExcessiveMemory,
+            DenyReason::PolicyViolation,
+            DenyReason::MissingSignature,
+            DenyReason::InvalidSignature,
+            DenyReason::PagePermConflict,
+            DenyReason::UnsupportedSignatureFormat,
+        ] {
+            assert_eq!(
+                SyscallDispatcher::spawn_load_error(LoaderError::Denied(reason)),
+                SyscallError::PermissionDenied,
+                "{reason:?}"
+            );
+        }
+        // A binary that does not parse is the caller's bad argument.
+        assert_eq!(
+            SyscallDispatcher::spawn_load_error(LoaderError::Elf(ElfError::InvalidMagic)),
+            SyscallError::InvalidArg
+        );
+        // The rest are resources.
+        for shortage in [
+            LoaderError::FrameAllocationFailed,
+            LoaderError::PagingFailed,
+            LoaderError::ProcessCreationFailed,
+            LoaderError::SchedulerFull,
+            LoaderError::KernelStackAllocationFailed,
+        ] {
+            assert_eq!(
+                SyscallDispatcher::spawn_load_error(shortage),
+                SyscallError::OutOfMemory,
+                "{shortage:?}"
+            );
+        }
+    }
 
     /// Build a SyscallContext that handlers can read but that will fail
     /// any call into read_user_buffer / write_user_buffer (cr3=0).
