@@ -2444,17 +2444,31 @@ impl SyscallDispatcher {
 
         // ADR-008: check CreateProcess authority before any resource
         // allocation. CAPABILITY_MANAGER lock level = 4, no other locks
-        // held yet.
-        {
+        // held yet. With no capability manager there is no one to answer
+        // the question, and the answer is then no: the call is denied and
+        // audited, as every other system-capability check in this file
+        // denies. (The manager is installed at boot before init exists, so
+        // a syscall cannot observe its absence; the arm is the total
+        // answer, not a reachable one.)
+        let has_right = {
             let cap_guard = crate::CAPABILITY_MANAGER.lock();
-            if let Some(cap_mgr) = cap_guard.as_ref() {
-                let has_right = cap_mgr
+            match cap_guard.as_ref() {
+                Some(cap_mgr) => cap_mgr
                     .has_system_capability(ctx.process_id, CapabilityKind::CreateProcess)
-                    .unwrap_or(false);
-                if !has_right {
-                    return Err(SyscallError::PermissionDenied);
+                    .unwrap_or(false),
+                None => {
+                    crate::audit::emit(crate::audit::RawAuditEvent::syscall_denied(
+                        ctx.process_id,
+                        SyscallNumber::Spawn as u64,
+                        crate::audit::now(),
+                        0,
+                    ));
+                    false
                 }
             }
+        };
+        if !has_right {
+            return Err(SyscallError::PermissionDenied);
         }
 
         // ADR-020 Phase B: read module name via typed slice.
