@@ -176,14 +176,20 @@ pub fn reap_process(
             let (parent, kstack, won) = if let Some(task) =
                 sched.get_task_mut_pub(task_id)
             {
-                let already_terminated =
-                    task.state == crate::scheduler::TaskState::Terminated;
-                task.state = crate::scheduler::TaskState::Terminated;
+                // The winner is the call whose transition the state
+                // machine permits. It refuses Terminated → Terminated (a
+                // double exit, or a fault racing a clean exit) and
+                // Created → Terminated (a task that never ran is the
+                // spawner's to discard, not the reaper's); neither
+                // enqueues anything.
+                let won = task
+                    .transition_to(crate::scheduler::TaskState::Terminated)
+                    .is_ok();
                 task.exit_code = code as u32;
                 // kernel_stack_top is 0 for the idle task (boot stack);
                 // user tasks carry a heap-allocated stack to free.
-                let kstack = if already_terminated { 0 } else { task.kernel_stack_top };
-                (task.parent_task, kstack, !already_terminated)
+                let kstack = if won { task.kernel_stack_top } else { 0 };
+                (task.parent_task, kstack, won)
             } else {
                 (None, 0, false)
             };

@@ -206,7 +206,11 @@ impl fmt::Display for TaskState {
 }
 
 impl TaskState {
-    /// Verify valid state transition
+    /// The task state machine: whether a task in `self` may move to
+    /// `next`. This is the whole table. [`Task::transition_to`] is the
+    /// only code that writes a task's state after construction, and it
+    /// asks here first, so a transition this function refuses does not
+    /// happen.
     pub fn can_transition_to(&self, next: TaskState) -> bool {
         match (self, next) {
             // Created → Ready (admitted, ADR-018 § 5). The only way out
@@ -222,6 +226,11 @@ impl TaskState {
             (TaskState::Running, TaskState::Ready) => true,
             // Running → Blocked (waits for event)
             (TaskState::Running, TaskState::Blocked(_)) => true,
+            // Ready → Blocked. A task that is not on a CPU can be blocked
+            // by someone else: `block_task` accepts a Ready task, and
+            // `arm_quiesce` parks a Ready peer so it cannot be scheduled
+            // while its channel is unmapped (ADR-007 § Divergence 8).
+            (TaskState::Ready, TaskState::Blocked(_)) => true,
             // Blocked → Ready (event occurred)
             (TaskState::Blocked(_), TaskState::Ready) => true,
             // Running/Ready → Terminated (task exits)
@@ -230,10 +239,37 @@ impl TaskState {
             (TaskState::Blocked(_), TaskState::Terminated) => true,
             // No transitions from Terminated
             (TaskState::Terminated, _) => false,
-            // Invalid transitions
+            // Invalid transitions: a state to itself (Ready → Ready,
+            // Running → Running, one block reason to another) and
+            // Blocked → Running, which skips the ready queue.
             _ => false,
         }
     }
+}
+
+/// A state change [`Task::transition_to`] refused: the table in
+/// [`TaskState::can_transition_to`] has no `from` → `to`. The task's
+/// state is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransitionRefused {
+    pub from: TaskState,
+    pub to: TaskState,
+}
+
+impl fmt::Display for TransitionRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "no task-state transition {} -> {}", self.from, self.to)
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// How many transitions `Task::transition_to` has refused on this
+    /// thread. Test builds only. The scheduler model test reads it to
+    /// assert that every transition the scheduler attempted over a long
+    /// random run was one the table permits.
+    pub(crate) static REFUSED_TRANSITIONS: core::cell::Cell<u64> =
+        const { core::cell::Cell::new(0) };
 }
 
 /// CPU context for a task (register state)
@@ -585,10 +621,15 @@ impl fmt::Display for BlockReason {
 /// - `home_cpu` matches the CPU index whose scheduler owns this task.
 /// - `id.0 < MAX_TASKS` always (enforced by scheduler slot allocation).
 /// - Terminated tasks are never re-enqueued or rescheduled.
+/// - `state` changes only through [`Task::transition_to`], which permits
+///   exactly the transitions in [`TaskState::can_transition_to`].
 #[derive(Clone)]
 pub struct Task {
     pub id: TaskId,
-    pub state: TaskState,
+    /// Private: read with [`Task::state`], written only by
+    /// [`Task::transition_to`], so every change of state is checked
+    /// against the transition table.
+    state: TaskState,
     pub context: CpuContext,
     pub priority: Priority,
     /// Time slice in timer ticks (for round-robin)
@@ -685,6 +726,29 @@ impl Task {
             exit_code: 0,
             pending_quiesce_channel: None,
         }
+    }
+
+    /// The task's current state.
+    pub fn state(&self) -> TaskState {
+        self.state
+    }
+
+    /// Move the task to `next`, if the state machine permits it from the
+    /// state the task is in ([`TaskState::can_transition_to`]). This is
+    /// the one write of a task's state after construction. A refused
+    /// transition changes nothing and says what was asked.
+    ///
+    /// It checks the state machine only. What goes with a state (the
+    /// ready-queue entry, `runnable_count`, the time slice) is the
+    /// scheduler's to keep in step, in the method that calls this.
+    pub fn transition_to(&mut self, next: TaskState) -> Result<(), TransitionRefused> {
+        if !self.state.can_transition_to(next) {
+            #[cfg(test)]
+            REFUSED_TRANSITIONS.with(|n| n.set(n.get() + 1));
+            return Err(TransitionRefused { from: self.state, to: next });
+        }
+        self.state = next;
+        Ok(())
     }
 
     /// What the task is blocked on, or `None` if it is not Blocked.

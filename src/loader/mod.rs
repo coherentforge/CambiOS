@@ -2022,7 +2022,7 @@ mod tests {
 
         let task = sched.get_task_pub(loaded.task_id).expect("the task is in its slot");
         // Created, not Ready: nothing can run it until `admit`.
-        assert_eq!(task.state, TaskState::Created);
+        assert_eq!(task.state(), TaskState::Created);
         assert!(!task.in_ready_queue);
         assert_eq!(task.process_id, Some(ProcessId::new(9, 3)));
         assert_eq!(task.cr3, 0x1234_5000);

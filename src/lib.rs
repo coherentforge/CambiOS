@@ -426,7 +426,7 @@ pub fn task_parent_and_state(
         let guard = PER_CPU_SCHEDULER[cpu].lock();
         if let Some(sched) = guard.as_ref() {
             if let Some(task) = sched.get_task_pub(task_id) {
-                return Some((task.parent_task, task.state, task.exit_code as i32));
+                return Some((task.parent_task, task.state(), task.exit_code as i32));
             }
         }
         // Missed: either genuinely gone, or migrated since we read the map.
@@ -1241,7 +1241,7 @@ pub static POLICY_SERVICE_TASK: AtomicU64 = AtomicU64::new(u64::MAX);
 #[derive(Debug, Clone, Copy)]
 pub struct TaskSnapshot {
     pub cpu: u16,
-    /// Carries the block reason when the task is Blocked.
+    /// `Task::state()` at the snapshot; carries the reason when Blocked.
     pub state: scheduler::TaskState,
     /// The task that CPU was running at the moment of the snapshot
     /// (`None` = idle or unknown).
@@ -1261,7 +1261,7 @@ pub fn try_task_snapshot(task_id: scheduler::TaskId) -> Option<TaskSnapshot> {
     let task = sched.get_task_pub(task_id)?;
     Some(TaskSnapshot {
         cpu,
-        state: task.state,
+        state: task.state(),
         current_on_cpu: sched.current_task().filter(|t| !t.is_idle()),
     })
 }

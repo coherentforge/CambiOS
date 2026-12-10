@@ -532,8 +532,12 @@ impl Scheduler {
             0x200000,  // Placeholder stack (idle uses boot stack)
             Priority::IDLE,
         );
-        // Mark idle task as Running since it IS executing right now (kmain)
-        idle_task.state = TaskState::Running;
+        // Mark idle task as Running since it IS executing right now (kmain).
+        // `Task::new` constructs it Ready, and Ready → Running is in the
+        // table.
+        idle_task
+            .transition_to(TaskState::Running)
+            .map_err(|_| ScheduleError::InvalidTaskState)?;
 
         self.tasks[0] = Some(idle_task);
         self.task_count = 1;
@@ -651,13 +655,14 @@ impl Scheduler {
     pub fn admit(&mut self, task_id: TaskId, bound: IdentityBound) -> Result<(), ScheduleError> {
         let band = {
             let task = self.get_task_mut(task_id).ok_or(ScheduleError::TaskNotFound)?;
-            if task.state != TaskState::Created {
+            if task.state() != TaskState::Created {
                 return Err(ScheduleError::InvalidTaskState);
             }
             if task.process_id != Some(bound.process_id()) {
                 return Err(ScheduleError::InvalidTaskState);
             }
-            task.state = TaskState::Ready;
+            task.transition_to(TaskState::Ready)
+                .map_err(|_| ScheduleError::InvalidTaskState)?;
             task.in_ready_queue = true;
             priority_to_band(task.priority)
         };
@@ -682,7 +687,7 @@ impl Scheduler {
     /// [`Scheduler::reap_slot`]'s caller follows.
     pub fn discard_created(&mut self, task_id: TaskId) -> Result<Task, ScheduleError> {
         let task = self.get_task(task_id).ok_or(ScheduleError::TaskNotFound)?;
-        if task.state != TaskState::Created {
+        if task.state() != TaskState::Created {
             return Err(ScheduleError::InvalidTaskState);
         }
         let task = self
@@ -719,7 +724,7 @@ impl Scheduler {
             if let Some(task) = self.get_task(task_id) {
                 // Force reschedule if current task is no longer Running
                 // (e.g., terminated via SYS_EXIT or killed by page fault)
-                if task.state != TaskState::Running {
+                if task.state() != TaskState::Running {
                     return true;
                 }
                 return task.time_slice_expired();
@@ -748,8 +753,13 @@ impl Scheduler {
             // Extract priority before mutating, to avoid overlapping borrows
             let enqueue_band = {
                 if let Some(task) = self.tasks.get_mut(task_id.slot() as usize).and_then(|t| t.as_mut()) {
-                    if task.state == TaskState::Running {
-                        task.state = TaskState::Ready;
+                    // The guard is not redundant with the transition's own
+                    // check: Blocked → Ready is in the table too (it is a
+                    // wake), and a current task that blocked itself must
+                    // stay Blocked here.
+                    if task.state() == TaskState::Running
+                        && task.transition_to(TaskState::Ready).is_ok()
+                    {
                         task.reset_time_slice();
                         if !task.in_ready_queue {
                             task.in_ready_queue = true;
@@ -772,9 +782,13 @@ impl Scheduler {
         // Find next ready task (O(1) via priority queues)
         let next_task = self.find_next_ready_task()?;
 
-        // Update task state
+        // Update task state. `find_next_ready_task` returned this task
+        // because it is Ready, under this same borrow, so the transition
+        // is in the table; if it ever is not, the decision is refused
+        // here, before `current_task` names a task that is not Running.
         if let Some(task) = self.get_task_mut(next_task) {
-            task.state = TaskState::Running;
+            task.transition_to(TaskState::Running)
+                .map_err(|_| ScheduleError::InvalidTaskState)?;
             task.schedule_count += 1;
         }
 
@@ -818,7 +832,7 @@ impl Scheduler {
                         // occupant be enqueued a second time.
                         continue;
                     }
-                    if task.state == TaskState::Ready {
+                    if task.state() == TaskState::Ready {
                         task.in_ready_queue = false;
                         return Ok(tid);
                     }
@@ -830,7 +844,7 @@ impl Scheduler {
 
         // Fallback: idle task (always ready as last resort)
         if let Some(Some(task)) = self.tasks.first() {
-            if task.state == TaskState::Ready {
+            if task.state() == TaskState::Ready {
                 return Ok(TaskId::IDLE);
             }
         }
@@ -884,7 +898,7 @@ impl Scheduler {
         // so they resume correctly when woken/re-scheduled.
         if let Some(task_id) = self.current_task {
             if let Some(task) = self.get_task_mut(task_id) {
-                if task.state == TaskState::Running {
+                if task.state() == TaskState::Running {
                     task.saved_rsp = current_rsp;
                 }
                 task.tick();
@@ -973,7 +987,7 @@ impl Scheduler {
         let current_keeps_cpu = match self.current_task {
             Some(t) if t.slot() != 0 => self
                 .get_task(t)
-                .map(|task| task.state == TaskState::Running)
+                .map(|task| task.state() == TaskState::Running)
                 .unwrap_or(false),
             _ => false,
         };
@@ -982,7 +996,7 @@ impl Scheduler {
         }
         if let Some(task_id) = self.current_task {
             if let Some(task) = self.get_task_mut(task_id) {
-                if task.state == TaskState::Running {
+                if task.state() == TaskState::Running {
                     task.saved_rsp = current_rsp;
                 }
             }
@@ -1091,11 +1105,12 @@ impl Scheduler {
 
         if let Some(task) = self.get_task_mut(task_id) {
             // Can only block Running or Ready tasks
-            if task.state != TaskState::Running && task.state != TaskState::Ready {
+            if task.state() != TaskState::Running && task.state() != TaskState::Ready {
                 return Err(ScheduleError::InvalidTaskState);
             }
 
-            task.state = TaskState::Blocked(reason);
+            task.transition_to(TaskState::Blocked(reason))
+                .map_err(|_| ScheduleError::InvalidTaskState)?;
             // in_ready_queue left as-is; stale entry cleaned lazily on pop
             self.runnable_count = self.runnable_count.saturating_sub(1);
 
@@ -1147,13 +1162,16 @@ impl Scheduler {
             return Err(ScheduleError::InvalidTaskState);
         }
         let task = self.get_task_mut(task_id).ok_or(ScheduleError::TaskNotFound)?;
-        match task.state {
+        match task.state() {
             TaskState::Running => {
                 task.pending_quiesce_channel = Some(channel_id_raw);
                 Ok(QuiesceArmResult::PendingOnYield)
             }
             TaskState::Ready => {
-                task.state = TaskState::Blocked(BlockReason::ChannelQuiesceWait(channel_id_raw));
+                task.transition_to(TaskState::Blocked(BlockReason::ChannelQuiesceWait(
+                    channel_id_raw,
+                )))
+                .map_err(|_| ScheduleError::InvalidTaskState)?;
                 task.pending_quiesce_channel = None;
                 // in_ready_queue left as-is; stale entry cleaned lazily on pop
                 // (matches block_task's invariant).
@@ -1231,11 +1249,10 @@ impl Scheduler {
             let mut to_enqueue: Option<(TaskId, usize)> = None;
             if let Some(task) = self.tasks[i].as_mut() {
                 let matches = matches!(
-                    task.state,
+                    task.state(),
                     TaskState::Blocked(BlockReason::ChannelQuiesceWait(c)) if c == channel_id_raw
                 );
-                if matches {
-                    task.state = TaskState::Ready;
+                if matches && task.transition_to(TaskState::Ready).is_ok() {
                     task.pending_quiesce_channel = None;
                     task.reset_time_slice();
                     if !task.in_ready_queue {
@@ -1281,7 +1298,7 @@ impl Scheduler {
             Some(c) => c,
             None => return false,
         };
-        if task.state != TaskState::Running {
+        if task.state() != TaskState::Running {
             // Already blocked or terminated by another path
             // (handle_recv_msg, handle_exit, …). Hint cleared above; the
             // task's existing block reason is preserved — a peer parked
@@ -1290,7 +1307,15 @@ impl Scheduler {
             // with ChannelQuiesceWait.
             return false;
         }
-        task.state = TaskState::Blocked(BlockReason::ChannelQuiesceWait(channel));
+        if task
+            .transition_to(TaskState::Blocked(BlockReason::ChannelQuiesceWait(channel)))
+            .is_err()
+        {
+            // Running → Blocked is in the table and the state was just
+            // read as Running; a refusal leaves the task as it was and
+            // not parked.
+            return false;
+        }
         self.runnable_count = self.runnable_count.saturating_sub(1);
         true
     }
@@ -1306,7 +1331,8 @@ impl Scheduler {
                 return Err(ScheduleError::InvalidTaskState);
             }
 
-            task.state = TaskState::Ready;
+            task.transition_to(TaskState::Ready)
+                .map_err(|_| ScheduleError::InvalidTaskState)?;
             // ADR-027 Phase 1: clear any stale quiesce hint on every
             // Blocked → Ready transition. Defensive — if a Running task's
             // hint was set and the task transitioned to Blocked via a
@@ -1347,7 +1373,7 @@ impl Scheduler {
     pub fn wake_child_waiter(&mut self, parent_id: TaskId, child_slot: u32) -> bool {
         let is_waiting = matches!(
             self.get_task(parent_id),
-            Some(t) if matches!(t.state, TaskState::Blocked(BlockReason::ChildWait(s)) if s == child_slot)
+            Some(t) if matches!(t.state(), TaskState::Blocked(BlockReason::ChildWait(s)) if s == child_slot)
         );
         is_waiting && self.wake_task(parent_id).is_ok()
     }
@@ -1362,7 +1388,7 @@ impl Scheduler {
     pub fn is_policy_waiter(&self, task_id: TaskId, query_id: u64) -> bool {
         matches!(
             self.get_task(task_id),
-            Some(t) if matches!(t.state, TaskState::Blocked(BlockReason::PolicyWait(q)) if q == query_id)
+            Some(t) if matches!(t.state(), TaskState::Blocked(BlockReason::PolicyWait(q)) if q == query_id)
         )
     }
 
@@ -1387,9 +1413,8 @@ impl Scheduler {
         for i in 0..self.tasks.len() {
             let mut to_enqueue: Option<(TaskId, usize)> = None;
             if let Some(task) = self.tasks[i].as_mut() {
-                if let TaskState::Blocked(BlockReason::IoWait(waiting_irq)) = task.state {
-                    if waiting_irq == irq {
-                        task.state = TaskState::Ready;
+                if let TaskState::Blocked(BlockReason::IoWait(waiting_irq)) = task.state() {
+                    if waiting_irq == irq && task.transition_to(TaskState::Ready).is_ok() {
                         task.pending_quiesce_channel = None; // ADR-027 hint cleanup
                         task.reset_time_slice();
                         if !task.in_ready_queue {
@@ -1425,9 +1450,8 @@ impl Scheduler {
         for i in 0..self.tasks.len() {
             let mut to_enqueue: Option<(TaskId, usize)> = None;
             if let Some(task) = self.tasks[i].as_mut() {
-                if let TaskState::Blocked(BlockReason::MessageWait(ep)) = task.state {
-                    if ep == endpoint {
-                        task.state = TaskState::Ready;
+                if let TaskState::Blocked(BlockReason::MessageWait(ep)) = task.state() {
+                    if ep == endpoint && task.transition_to(TaskState::Ready).is_ok() {
                         task.pending_quiesce_channel = None; // ADR-027 hint cleanup
                         task.reset_time_slice();
                         if !task.in_ready_queue {
@@ -1455,7 +1479,7 @@ impl Scheduler {
         let mut highest_priority_task: Option<(TaskId, Priority)> = None;
 
         for task in self.tasks.iter().flatten() {
-            if let TaskState::Blocked(BlockReason::MessageWait(ep)) = task.state {
+            if let TaskState::Blocked(BlockReason::MessageWait(ep)) = task.state() {
                 if ep == endpoint {
                     if let Some((_, current_priority)) = highest_priority_task {
                         if task.priority > current_priority {
@@ -1479,7 +1503,7 @@ impl Scheduler {
         match self.current_task {
             Some(task_id) => {
                 match self.get_task(task_id) {
-                    Some(task) if task.state == TaskState::Running => Ok(()),
+                    Some(task) if task.state() == TaskState::Running => Ok(()),
                     Some(_) => Err("Scheduler invariant: current task not in Running state"),
                     None => Err("Scheduler invariant: current task id not found"),
                 }
@@ -1569,7 +1593,7 @@ impl Scheduler {
             if task.in_ready_queue {
                 task.in_ready_queue = false;
             }
-            if task.state == TaskState::Ready {
+            if task.state() == TaskState::Ready {
                 self.runnable_count = self.runnable_count.saturating_sub(1);
             }
         }
@@ -1594,7 +1618,7 @@ impl Scheduler {
         let idx = task_id.slot() as usize;
         let is_dead_match = matches!(
             self.tasks.get(idx).and_then(|s| s.as_ref()),
-            Some(task) if task.id == task_id && task.state == TaskState::Terminated
+            Some(task) if task.id == task_id && task.state() == TaskState::Terminated
         );
         if is_dead_match {
             self.tasks[idx] = None;
@@ -1634,7 +1658,7 @@ impl Scheduler {
         if task.pinned {
             return Some(ScheduleError::InvalidTaskState);
         }
-        match task.state {
+        match task.state() {
             TaskState::Running | TaskState::Terminated => Some(ScheduleError::InvalidTaskState),
             // A Created task stays on the CPU spawn placed it on: the
             // spawner admits or discards it under that one scheduler
@@ -1663,7 +1687,7 @@ impl Scheduler {
             .get_mut(task_id.slot() as usize)
             .and_then(Option::take)
             .ok_or(ScheduleError::TaskNotFound)?;
-        if task.state == TaskState::Ready {
+        if task.state() == TaskState::Ready {
             self.runnable_count = self.runnable_count.saturating_sub(1);
             // Stale queue entry cleaned lazily on pop
         }
@@ -1677,7 +1701,7 @@ impl Scheduler {
     /// slot must be free on this scheduler. Migration preserves the full
     /// `TaskId` (slot + generation) — identity is stable across CPUs.
     pub fn accept_task(&mut self, task: Task) -> Result<TaskId, ScheduleError> {
-        if task.state == TaskState::Running {
+        if task.state() == TaskState::Running {
             return Err(ScheduleError::InvalidTaskState);
         }
 
@@ -1690,7 +1714,7 @@ impl Scheduler {
         }
 
         let task_id = task.id;
-        let is_ready = task.state == TaskState::Ready;
+        let is_ready = task.state() == TaskState::Ready;
         let band = priority_to_band(task.priority);
         self.tasks[idx] = Some(task);
         self.task_count += 1;
@@ -1729,7 +1753,7 @@ impl Scheduler {
                     "    slot {}: id={} state={:?} in_q={} band={} saved_rsp={:#x}",
                     idx,
                     task.id.slot(),
-                    task.state,
+                    task.state(),
                     task.in_ready_queue,
                     priority_to_band(task.priority),
                     task.saved_rsp,
@@ -1767,7 +1791,7 @@ impl Scheduler {
         for band in (0..NUM_PRIORITY_BANDS).rev() {
             for tid in self.ready_queues[band].iter() {
                 if let Some(task) = self.get_task(*tid) {
-                    if task.state == TaskState::Ready && self.migration_refusal(task).is_none() {
+                    if task.state() == TaskState::Ready && self.migration_refusal(task).is_none() {
                         return Some(*tid);
                     }
                 }
@@ -1935,7 +1959,7 @@ mod tests {
         let tid = create_unadmitted(&mut sched, 1, Priority::CRITICAL);
 
         let task = sched.get_task(tid).unwrap();
-        assert_eq!(task.state, TaskState::Created);
+        assert_eq!(task.state(), TaskState::Created);
         assert!(!task.in_ready_queue);
         assert!(!queued(&sched, tid));
         assert_eq!(sched.task_count, 2, "the slot is occupied");
@@ -1961,7 +1985,7 @@ mod tests {
                 _ => assert!(sched.voluntary_yield(e, rsp).is_ok()),
             }
             assert_eq!(sched.current_task, Some(TaskId::IDLE), "round {round}");
-            assert_eq!(sched.get_task(tid).unwrap().state, TaskState::Created);
+            assert_eq!(sched.get_task(tid).unwrap().state(), TaskState::Created);
         }
         assert_eq!(sched.get_task(tid).unwrap().schedule_count, 0);
     }
@@ -1984,7 +2008,7 @@ mod tests {
         assert!(!sched.reap_slot(tid), "the reaper frees only Terminated tasks");
 
         let task = sched.get_task(tid).unwrap();
-        assert_eq!(task.state, TaskState::Created);
+        assert_eq!(task.state(), TaskState::Created);
         assert_eq!(task.block_reason(), None);
         assert_eq!(task.pending_quiesce_channel, None);
         assert!(!queued(&sched, tid));
@@ -1999,7 +2023,7 @@ mod tests {
 
         assert_eq!(sched.admit(tid, IdentityBound::for_test(test_process(1))), Ok(()));
         let task = sched.get_task(tid).unwrap();
-        assert_eq!(task.state, TaskState::Ready);
+        assert_eq!(task.state(), TaskState::Ready);
         assert!(task.in_ready_queue);
         assert!(queued(&sched, tid));
         assert_eq!(sched.runnable_count, 1);
@@ -2041,7 +2065,7 @@ mod tests {
         );
 
         for id in [tid, bare] {
-            assert_eq!(sched.get_task(id).unwrap().state, TaskState::Created);
+            assert_eq!(sched.get_task(id).unwrap().state(), TaskState::Created);
             assert!(!queued(&sched, id));
         }
         assert_eq!(sched.runnable_count, 0);
@@ -2057,7 +2081,7 @@ mod tests {
             sched.admit(stale, IdentityBound::for_test(test_process(1))),
             Err(ScheduleError::TaskNotFound)
         );
-        assert_eq!(sched.get_task(tid).unwrap().state, TaskState::Created);
+        assert_eq!(sched.get_task(tid).unwrap().state(), TaskState::Created);
     }
 
     #[test]
@@ -2109,6 +2133,92 @@ mod tests {
         }
     }
 
+    /// The whole table, every pair. A change to `can_transition_to` that
+    /// adds or drops a transition fails here by name.
+    #[test]
+    fn test_task_state_transition_table_is_exactly_this() {
+        use TaskState::*;
+        let blocked = Blocked(BlockReason::IoWait(0));
+        let other_block = Blocked(BlockReason::MessageWait(7));
+        let states = [Created, Ready, Running, blocked, Terminated];
+        let permitted = [
+            (Created, Ready),
+            (Ready, Running),
+            (Ready, blocked),
+            (Ready, Terminated),
+            (Running, Ready),
+            (Running, blocked),
+            (Running, Terminated),
+            (blocked, Ready),
+            (blocked, Terminated),
+        ];
+        for from in states {
+            for to in states {
+                assert_eq!(
+                    from.can_transition_to(to),
+                    permitted.contains(&(from, to)),
+                    "{from} -> {to}"
+                );
+            }
+        }
+        // One block reason does not change into another: a blocked task
+        // is woken first.
+        assert!(!blocked.can_transition_to(other_block));
+    }
+
+    #[test]
+    fn test_transition_to_writes_a_permitted_state_and_refuses_the_rest() {
+        use super::task::{TransitionRefused, REFUSED_TRANSITIONS};
+        REFUSED_TRANSITIONS.with(|n| n.set(0));
+        let mut task = Task::new(TaskId::new(3, 0), 0x100000, 0x200000, Priority::NORMAL);
+        assert_eq!(task.state(), TaskState::Ready);
+
+        assert_eq!(task.transition_to(TaskState::Running), Ok(()));
+        assert_eq!(task.state(), TaskState::Running);
+
+        // Refused: the state is unchanged and the error says what was asked.
+        assert_eq!(
+            task.transition_to(TaskState::Created),
+            Err(TransitionRefused { from: TaskState::Running, to: TaskState::Created })
+        );
+        assert_eq!(task.state(), TaskState::Running);
+        assert_eq!(REFUSED_TRANSITIONS.with(|n| n.get()), 1);
+
+        let blocked = TaskState::Blocked(BlockReason::IoWait(4));
+        assert_eq!(task.transition_to(blocked), Ok(()));
+        assert_eq!(task.block_reason(), Some(BlockReason::IoWait(4)));
+        // Blocked -> Running skips the ready queue.
+        assert!(task.transition_to(TaskState::Running).is_err());
+        assert_eq!(task.state(), blocked);
+
+        assert_eq!(task.transition_to(TaskState::Terminated), Ok(()));
+        // Nothing leaves Terminated, itself included: the second exit of
+        // a task is refused, which is how the death path knows it lost.
+        for next in [TaskState::Created, TaskState::Ready, TaskState::Running, blocked, TaskState::Terminated] {
+            assert!(task.transition_to(next).is_err(), "Terminated -> {next}");
+        }
+        assert_eq!(task.state(), TaskState::Terminated);
+    }
+
+    #[test]
+    fn test_block_task_blocks_a_ready_task_through_the_table() {
+        use super::task::REFUSED_TRANSITIONS;
+        REFUSED_TRANSITIONS.with(|n| n.set(0));
+        let mut sched = Scheduler::new();
+        sched.init().unwrap();
+        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        assert_eq!(sched.get_task_pub(tid).unwrap().state(), TaskState::Ready);
+
+        // Ready -> Blocked: the transition the table did not list while
+        // `block_task` and `arm_quiesce` performed it.
+        sched.block_task(tid, BlockReason::IoWait(9)).unwrap();
+        assert_eq!(
+            sched.get_task_pub(tid).unwrap().state(),
+            TaskState::Blocked(BlockReason::IoWait(9))
+        );
+        assert_eq!(REFUSED_TRANSITIONS.with(|n| n.get()), 0);
+    }
+
     #[test]
     fn test_wake_irq_waiters_wakes_matching() {
         let mut sched = Scheduler::new();
@@ -2122,7 +2232,7 @@ mod tests {
         // Wake IRQ 0 waiters
         let woken = sched.wake_irq_waiters(0);
         assert_eq!(woken, 1);
-        assert_eq!(sched.get_task(tid).unwrap().state, TaskState::Ready);
+        assert_eq!(sched.get_task(tid).unwrap().state(), TaskState::Ready);
         assert!(sched.get_task(tid).unwrap().block_reason().is_none());
     }
 
@@ -2157,7 +2267,7 @@ mod tests {
         }
         for &tid in &tids {
             let t = sched.get_task_mut(tid).unwrap();
-            t.state = TaskState::Blocked(BlockReason::IoWait(5));
+            t.transition_to(TaskState::Blocked(BlockReason::IoWait(5))).unwrap();
             t.in_ready_queue = false;
         }
 
@@ -2173,7 +2283,7 @@ mod tests {
         // `in_ready_queue` ⇔ present-in-a-ready-queue holds for all N.
         for &tid in &tids {
             let t = sched.get_task(tid).unwrap();
-            assert_eq!(t.state, TaskState::Ready);
+            assert_eq!(t.state(), TaskState::Ready);
             assert!(t.in_ready_queue, "woken task marked present-in-queue");
         }
     }
@@ -2224,9 +2334,9 @@ mod tests {
         // Wake IRQ 4
         let woken = sched.wake_irq_waiters(4);
         assert_eq!(woken, 2);
-        assert_eq!(sched.get_task(t1).unwrap().state, TaskState::Ready);
+        assert_eq!(sched.get_task(t1).unwrap().state(), TaskState::Ready);
         assert!(sched.get_task(t2).unwrap().is_blocked()); // still blocked
-        assert_eq!(sched.get_task(t3).unwrap().state, TaskState::Ready);
+        assert_eq!(sched.get_task(t3).unwrap().state(), TaskState::Ready);
     }
 
     // ====================================================================
@@ -2242,7 +2352,7 @@ mod tests {
 
         let task = sched.remove_task(tid).unwrap();
         assert_eq!(task.id, tid);
-        assert_eq!(task.state, TaskState::Ready);
+        assert_eq!(task.state(), TaskState::Ready);
         assert_eq!(sched.task_count(), 1); // idle only
         assert!(sched.get_task_pub(tid).is_none());
     }
@@ -2280,7 +2390,7 @@ mod tests {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
         let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        sched.get_task_mut_pub(tid).unwrap().state = TaskState::Terminated;
+        sched.get_task_mut_pub(tid).unwrap().transition_to(TaskState::Terminated).unwrap();
         assert_eq!(sched.task_count(), 2); // idle + 1
 
         assert!(sched.reap_slot(tid));
@@ -2305,7 +2415,7 @@ mod tests {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
         let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        sched.get_task_mut_pub(tid).unwrap().state = TaskState::Terminated;
+        sched.get_task_mut_pub(tid).unwrap().transition_to(TaskState::Terminated).unwrap();
         // Same slot, wrong generation → reap must refuse (a reused-slot guard).
         let stale = TaskId::new(tid.slot(), tid.generation().wrapping_add(7));
         assert!(!sched.reap_slot(stale));
@@ -2320,7 +2430,7 @@ mod tests {
         sched.block_task(parent, BlockReason::ChildWait(42)).unwrap();
 
         assert!(sched.wake_child_waiter(parent, 42));
-        assert_eq!(sched.get_task_pub(parent).unwrap().state, TaskState::Ready);
+        assert_eq!(sched.get_task_pub(parent).unwrap().state(), TaskState::Ready);
     }
 
     #[test]
@@ -2511,7 +2621,7 @@ mod tests {
         sched.init().unwrap();
 
         let mut task = Task::new(TaskId::new(5, 0), 0x100000, 0x200000, Priority::NORMAL);
-        task.state = TaskState::Running;
+        task.transition_to(TaskState::Running).unwrap();
         assert!(sched.accept_task(task).is_err());
     }
 
@@ -2535,7 +2645,7 @@ mod tests {
         // Destination has it
         assert_eq!(dst.task_count(), 2);
         let migrated = dst.get_task_pub(tid).unwrap();
-        assert_eq!(migrated.state, TaskState::Ready);
+        assert_eq!(migrated.state(), TaskState::Ready);
         assert_eq!(migrated.home_cpu, 1);
     }
 
@@ -2796,7 +2906,7 @@ mod tests {
         let dying = create_admitted(&mut sched, 1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL);
         let e = sched.note_entry();
         assert_eq!(sched.schedule(e), Ok(dying));
-        sched.get_task_mut_pub(dying).unwrap().state = TaskState::Terminated;
+        sched.get_task_mut_pub(dying).unwrap().transition_to(TaskState::Terminated).unwrap();
         sched.purge_task(dying);
         assert_eq!(sched.current_task, None);
         // During the death path.
@@ -2836,7 +2946,7 @@ mod tests {
         // `schedule()` would make an id no lookup resolves the current task.
         let e = sched.note_entry();
         assert_eq!(sched.schedule(e), Ok(occupant));
-        assert_eq!(sched.get_task_pub(occupant).map(|t| t.state), Some(TaskState::Running));
+        assert_eq!(sched.get_task_pub(occupant).map(|t| t.state()), Some(TaskState::Running));
 
         // And the stale entry did not clear the occupant's queue flag while
         // its own entry was still queued: after one switch away it is in a
@@ -2930,7 +3040,7 @@ mod tests {
                 return None;
             }
             let current = self.sched.current_task?;
-            let running = self.sched.get_task(current)?.state == TaskState::Running;
+            let running = self.sched.get_task(current)?.state() == TaskState::Running;
             (current == self.on_stack && !current.is_idle() && running).then_some(current)
         }
     }
@@ -3008,7 +3118,7 @@ mod tests {
     fn model_block_or_exit(cpus: &mut [ModelCpu], c: usize, rng: &mut ModelRng, at: (u64, usize)) {
         let Some(task) = cpus[c].running_current() else { return };
         if rng.below(3) == 0 {
-            cpus[c].sched.get_task_mut(task).unwrap().state = TaskState::Terminated;
+            cpus[c].sched.get_task_mut(task).unwrap().transition_to(TaskState::Terminated).unwrap();
             cpus[c].sched.purge_task(task);
             model_drain(cpus, c, at);
             cpus[c].reclaim.push(task);
@@ -3127,6 +3237,10 @@ mod tests {
     fn test_model_migration_never_takes_a_stack_in_use() {
         const SEEDS: u64 = 300;
         const STEPS: usize = 400;
+        // Every state write in the scheduler goes through
+        // `Task::transition_to`; the count of refusals on this thread is
+        // read back at the end.
+        super::task::REFUSED_TRANSITIONS.with(|n| n.set(0));
         for seed in 1..=SEEDS {
             let mut rng = ModelRng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
             let mut cpus: Vec<ModelCpu> = (0..MODEL_CPUS)
@@ -3184,7 +3298,7 @@ mod tests {
                 // `Created` on the scheduler spawn placed it on, is in no
                 // ready queue, and no CPU has run it or is about to.
                 for &(home, tid) in &created {
-                    let state = cpus[home].sched.get_task(tid).map(|t| t.state);
+                    let state = cpus[home].sched.get_task(tid).map(|t| t.state());
                     assert_eq!(
                         state,
                         Some(TaskState::Created),
@@ -3211,6 +3325,15 @@ mod tests {
                 }
             }
         }
+        // 300 seeds of 400 events: schedule, tick, yield, block, exit,
+        // wake, migrate, create, admit, discard. None asked for a
+        // transition the table refuses. (The model blocks only running
+        // tasks; Ready -> Blocked has its own tests.)
+        assert_eq!(
+            super::task::REFUSED_TRANSITIONS.with(|n| n.get()),
+            0,
+            "the scheduler attempted a state transition the table does not permit",
+        );
     }
 
     // ========================================================================
@@ -3255,7 +3378,7 @@ mod tests {
         sched.init().unwrap();
         let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
         // Task is Ready by construction; do not run schedule().
-        assert_eq!(sched.get_task_pub(tid).unwrap().state, TaskState::Ready);
+        assert_eq!(sched.get_task_pub(tid).unwrap().state(), TaskState::Ready);
 
         let result = sched.arm_quiesce(tid, QUIESCE_TEST_CHANNEL_ID).unwrap();
         assert_eq!(result, QuiesceArmResult::ParkedNow);
@@ -3278,13 +3401,13 @@ mod tests {
         let e = sched.note_entry();
         sched.schedule(e).unwrap();
         assert_eq!(sched.current_task, Some(tid));
-        assert_eq!(sched.get_task_pub(tid).unwrap().state, TaskState::Running);
+        assert_eq!(sched.get_task_pub(tid).unwrap().state(), TaskState::Running);
 
         let result = sched.arm_quiesce(tid, QUIESCE_TEST_CHANNEL_ID).unwrap();
         assert_eq!(result, QuiesceArmResult::PendingOnYield);
 
         let task = sched.get_task_pub(tid).unwrap();
-        assert_eq!(task.state, TaskState::Running);
+        assert_eq!(task.state(), TaskState::Running);
         assert_eq!(task.block_reason(), None);
         assert_eq!(task.pending_quiesce_channel, Some(QUIESCE_TEST_CHANNEL_ID));
     }
@@ -3321,7 +3444,7 @@ mod tests {
         let woken = sched.wake_quiesce(QUIESCE_TEST_CHANNEL_ID);
         assert_eq!(woken, 1);
         let task = sched.get_task_pub(tid).unwrap();
-        assert_eq!(task.state, TaskState::Ready);
+        assert_eq!(task.state(), TaskState::Ready);
         assert_eq!(task.block_reason(), None);
         assert_eq!(task.pending_quiesce_channel, None);
     }
@@ -3366,7 +3489,7 @@ mod tests {
 
         // Arm quiesce on Running task → hint set, state still Running.
         sched.arm_quiesce(tid, QUIESCE_TEST_CHANNEL_ID).unwrap();
-        assert_eq!(sched.get_task_pub(tid).unwrap().state, TaskState::Running);
+        assert_eq!(sched.get_task_pub(tid).unwrap().state(), TaskState::Running);
 
         // The idle task has a frame to resume, as it does once a real
         // switch has taken the CPU away from it.
@@ -3399,7 +3522,7 @@ mod tests {
         let rsp = sched.isr_kick(e, 0xDEAD_BEEF);
         assert_eq!(rsp, Ok(0xCAFE));
         assert_eq!(sched.current_task, Some(tid));
-        assert_eq!(sched.get_task_pub(tid).unwrap().state, TaskState::Running);
+        assert_eq!(sched.get_task_pub(tid).unwrap().state(), TaskState::Running);
         // The idle task's context was saved where it was interrupted.
         assert_eq!(sched.get_task_pub(TaskId::new(0, 0)).unwrap().saved_rsp, 0xDEAD_BEEF);
     }
@@ -3420,7 +3543,7 @@ mod tests {
         let rsp = sched.isr_kick(e, 0xDEAD_BEEF);
         assert_eq!(rsp, Ok(0xDEAD_BEEF));
         assert_eq!(sched.current_task, Some(t1));
-        assert_eq!(sched.get_task_pub(t1).unwrap().state, TaskState::Running);
+        assert_eq!(sched.get_task_pub(t1).unwrap().state(), TaskState::Running);
     }
 
     // The arms `BrokenSwitch` replaced returned the interrupted frame after
@@ -3620,7 +3743,7 @@ mod tests {
         sched.wake_task(tid).unwrap();
 
         let task = sched.get_task_pub(tid).unwrap();
-        assert_eq!(task.state, TaskState::Ready);
+        assert_eq!(task.state(), TaskState::Ready);
         assert_eq!(task.pending_quiesce_channel, None);
     }
 
@@ -3642,7 +3765,7 @@ mod tests {
         assert_eq!(woken, 1);
 
         let task = sched.get_task_pub(tid).unwrap();
-        assert_eq!(task.state, TaskState::Ready);
+        assert_eq!(task.state(), TaskState::Ready);
         assert_eq!(task.pending_quiesce_channel, None);
     }
 
@@ -3664,7 +3787,7 @@ mod tests {
         assert_eq!(woken, 1);
 
         let task = sched.get_task_pub(tid).unwrap();
-        assert_eq!(task.state, TaskState::Ready);
+        assert_eq!(task.state(), TaskState::Ready);
         assert_eq!(task.pending_quiesce_channel, None);
     }
 

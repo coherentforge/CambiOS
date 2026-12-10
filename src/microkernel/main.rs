@@ -2584,7 +2584,7 @@ fn distribute_tasks_to_aps() {
             for slot in 1..cambios_core::MAX_TASKS as u32 {
                 let tid = TaskId::new(slot, cambios_core::task_generation(slot));
                 if let Some(task) = sched.get_task_pub(tid) {
-                    if task.state == cambios_core::scheduler::TaskState::Ready {
+                    if task.state() == cambios_core::scheduler::TaskState::Ready {
                         migratable[count] = Some(tid);
                         count += 1;
                     }
