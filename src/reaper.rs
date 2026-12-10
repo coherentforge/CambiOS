@@ -344,7 +344,16 @@ fn drain_one() -> bool {
         // the synchronizes-with edge for the claimer's acquire load). Done
         // with the SCHEDULER lock dropped: the bitmap is an independent
         // lock-free domain (ADR-034 Residual Risk closure).
+        //
+        // The slot's `TASK_CPU_MAP` entry is cleared first. Left set, it
+        // names this CPU for a slot no task holds: `tasks_per_cpu` counts
+        // it, so spawn-time placement sees this CPU as fuller by one for
+        // every task that ever died here, and a wake of a stale id takes
+        // this scheduler's lock to find nothing. Before the release, not
+        // after: once the bit is free a spawn on any CPU can claim the slot
+        // and write its own entry, which a later clear would erase.
         if reaped {
+            crate::set_task_cpu(item.task_id.slot(), crate::TASK_CPU_NONE);
             crate::release_task_slot(item.task_id.slot() as usize);
         }
     }
