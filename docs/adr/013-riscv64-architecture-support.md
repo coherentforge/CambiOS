@@ -377,6 +377,8 @@ Total 128 bytes, 8-byte aligned. Offsets documented inline for the asm.
 
 **Convention.** The existing R-3.f invariant — `tp = kernel_tp`, `sscratch = 0` while kernel executes — is preserved. Before entering U-mode for the first time, the sret-to-U path sets `sscratch = kernel_tp` so the next U→S trap's swap delivers the kernel PerCpu pointer into `tp`. Cleared back to 0 on every S→S return.
 
+> **Correction, 2026-12-15.** This paragraph describes the intent, not the code this entry shipped. The U-mode entry path read the program's `tp` out of `sscratch` and left it there, and no return to S-mode wrote 0, so after the first trap from U-mode the kernel ran with `sscratch` holding the program's `tp`. The R-6 entry below (item 6) repeats the claim for the trap path. The invariant has held since 2026-11-28 (commit `51afff6`): what went wrong is [ADR-040](040-trap-entry-discipline.md) § Problem, item 6, and the mechanism and the check that enforces it are ADR-040 § 9.
+
 **Pieces.**
 
 - [src/arch/riscv64/percpu.rs](../../src/arch/riscv64/percpu.rs) — `PerCpu` grew a `user_sp_scratch: u64` field at offset 40. The trap vector's `sd sp, 40(tp)` on U-entry stashes user sp here because we need it before the full SavedContext is allocated (we haven't switched to the kernel stack yet). `init_bsp` clears both `user_sp_scratch` and `sscratch` (via `csrw sscratch, zero`) so the invariant is established from hart-0 boot.
