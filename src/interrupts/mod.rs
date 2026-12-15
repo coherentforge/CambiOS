@@ -171,7 +171,7 @@ pub mod exceptions {
         }
     }
 
-    /// TUNING: `try_print` attempts a halting CPU makes before it gives up
+    /// TUNING: `halt_print` attempts a halting CPU makes before it gives up
     /// on its report. A report waits out another CPU's print this way, and
     /// does not hang when the lock's holder is the code this CPU
     /// interrupted (which a spinning `println!` would). About a millisecond
