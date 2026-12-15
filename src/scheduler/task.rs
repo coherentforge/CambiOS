@@ -297,6 +297,21 @@ impl fmt::Display for Priority {
     }
 }
 
+/// Whether the load balancer may move a task to another CPU.
+///
+/// A task starts `Migratable`. `handle_wait_irq` makes it `Pinned` when it
+/// registers the task as a device IRQ's handler and routes that IRQ to the
+/// CPU the task is on: the interrupt's wake is then a same-CPU wake. Nothing
+/// returns a task to `Migratable`; a driver holds its IRQ for its lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuAffinity {
+    /// The balancer may move the task, subject to the other refusals in
+    /// `Scheduler::migration_refusal`.
+    Migratable,
+    /// The task stays on its `home_cpu` (ADR-001 § Task Migration).
+    Pinned,
+}
+
 /// Reason why a task is blocked
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockReason {
@@ -392,8 +407,8 @@ pub struct Task {
     pub page_table_root: u64,
     /// Logical CPU index that currently owns this task (0 = BSP).
     pub home_cpu: u16,
-    /// If true, task is pinned to home_cpu (IRQ affinity). Load balancer will not migrate.
-    pub pinned: bool,
+    /// Whether the load balancer may move this task off `home_cpu`.
+    pub affinity: CpuAffinity,
     /// If true, this task is currently in a ready queue. Prevents duplicate enqueuing.
     pub in_ready_queue: bool,
     /// Parent task that will be woken when this task exits (set by Spawn syscall).
@@ -431,7 +446,7 @@ impl Task {
             process_id: None,
             page_table_root: 0,
             home_cpu: 0,
-            pinned: false,
+            affinity: CpuAffinity::Migratable,
             in_ready_queue: false,
             parent_task: None,
             exit_code: 0,
@@ -465,7 +480,7 @@ impl Task {
             process_id: None,
             page_table_root: 0,
             home_cpu: 0,
-            pinned: false,
+            affinity: CpuAffinity::Migratable,
             in_ready_queue: false,
             parent_task: None,
             exit_code: 0,

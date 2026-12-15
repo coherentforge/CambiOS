@@ -1070,7 +1070,7 @@ impl SyscallDispatcher {
         }
 
         // Register this task as the IRQ handler and pin to this CPU (one-time setup).
-        // Lock ordering: PER_CPU_SCHEDULER(1) → INTERRUPT_ROUTER(8)
+        // Lock ordering: PER_CPU_SCHEDULER(1) → INTERRUPT_ROUTER(9)
         {
             let mut sched_guard = crate::local_scheduler().lock();
             let mut router_guard = crate::INTERRUPT_ROUTER.lock();
@@ -1080,7 +1080,7 @@ impl SyscallDispatcher {
 
             if let Some(sched) = sched_guard.as_mut() {
                 if let Some(task) = sched.get_task_mut_pub(ctx.task_id) {
-                    task.pinned = true;
+                    task.affinity = crate::scheduler::CpuAffinity::Pinned;
                 }
 
                 // Re-route device IRQ to this CPU via I/O APIC (x86_64) or GIC SPI (AArch64)

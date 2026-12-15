@@ -9,7 +9,7 @@
 pub mod task;
 pub mod timer;
 
-pub use task::{Task, TaskId, TaskState, Priority, ScheduleError, BlockReason};
+pub use task::{Task, TaskId, TaskState, Priority, ScheduleError, BlockReason, CpuAffinity};
 pub use task::{TaskExitRing, TASK_EXIT_RING_SIZE};
 pub use timer::{Timer, TimerConfig, AdaptiveTickMode};
 use crate::ipc::capability::IdentityBound;
@@ -1611,8 +1611,9 @@ impl Scheduler {
         if self.leaving == Some(task.id) {
             return Some(ScheduleError::StillOnCpu);
         }
-        if task.pinned {
-            return Some(ScheduleError::InvalidTaskState);
+        match task.affinity {
+            CpuAffinity::Pinned => return Some(ScheduleError::InvalidTaskState),
+            CpuAffinity::Migratable => {}
         }
         match task.state() {
             TaskState::Running | TaskState::Terminated => Some(ScheduleError::InvalidTaskState),
@@ -2781,7 +2782,7 @@ mod tests {
         let t2 = sched.create_task(Priority::NORMAL).unwrap();
         // Pin t1 (IRQ affinity) — should be skipped
         if let Some(task) = sched.get_task_mut_pub(t1) {
-            task.pinned = true;
+            task.affinity = CpuAffinity::Pinned;
         }
         // Should skip pinned t1 and pick t2
         assert_eq!(sched.pick_migratable_task(), Some(t2));
@@ -2793,7 +2794,7 @@ mod tests {
         sched.init().unwrap();
         let t1 = sched.create_task(Priority::NORMAL).unwrap();
         if let Some(task) = sched.get_task_mut_pub(t1) {
-            task.pinned = true;
+            task.affinity = CpuAffinity::Pinned;
         }
         // Only non-idle task is pinned — nothing migratable
         assert_eq!(sched.pick_migratable_task(), None);
@@ -2929,7 +2930,7 @@ mod tests {
         assert_eq!(sched.pick_migratable_task(), Some(t));
         let e = sched.note_entry();
         assert_eq!(sched.schedule(e), Ok(t));
-        sched.get_task_mut_pub(t).unwrap().pinned = true;
+        sched.get_task_mut_pub(t).unwrap().affinity = CpuAffinity::Pinned;
         sched.block_task(t, BlockReason::IoWait(0)).unwrap();
         let e = sched.note_entry();
         assert_eq!(sched.schedule(e), Ok(TaskId::IDLE));
