@@ -7,16 +7,13 @@
 //!
 //! ## Context Switch Architecture
 //!
-//! Two context switch paths exist (mirroring x86_64):
-//!
-//! 1. **Explicit switch** (`context_switch`): Voluntary yields and blocking.
-//!    Saves callee-saved registers (x19-x30, SP, LR) via `stp` pairs,
-//!    restores from next task, `ret` to next task's LR.
-//!
-//! 2. **Interrupt-driven switch** (`timer_isr_stub`): Preemption via exception.
-//!    Exception vector saves all 31 GP registers + ELR_EL1 + SPSR_EL1 + SP_EL0
-//!    into SavedContext, calls Rust handler, restores from (potentially different)
-//!    context, `eret` to resume.
+//! There is one way to switch tasks, as on x86_64: swap the `SavedContext`
+//! an exception return restores. For preemption (`timer_isr_stub`) the
+//! exception vector saves all 31 GP registers + ELR_EL1 + SPSR_EL1 + SP_EL0
+//! into a SavedContext, calls the Rust handler, restores from the
+//! (potentially different) context it returns, and `eret`s. A voluntary
+//! switch (yield, block, exit) goes through `yield_save_and_switch`, which
+//! builds the same frame and leaves the same way.
 //!
 //! ## AArch64 ↔ x86_64 mapping
 //!
@@ -279,121 +276,7 @@ pub mod gdt {
 }
 
 use crate::arch::aarch64_irq_class::IrqKind;
-use crate::scheduler::CpuContext;
 use core::sync::atomic::{AtomicU64, Ordering};
-
-// ============================================================================
-// Explicit context switch primitives (global_asm)
-// ============================================================================
-//
-// AArch64 AAPCS64 calling convention:
-//   x0 = first arg, x1 = second arg, return via ret (branches to x30/LR)
-//
-// Callee-saved: x19-x28, x29 (FP), x30 (LR)
-// Caller-saved: x0-x18
-//
-// CpuContext field offsets (#[repr(C)] — guaranteed sequential layout):
-//   x19=0, x20=8, x21=16, x22=24, x23=32, x24=40, x25=48, x26=56,
-//   x27=64, x28=72, x29(fp)=80, x30(lr)=88, sp=96, pc=104, pstate=112
-
-extern "C" {
-    /// Save current context to a CpuContext structure. Returns normally.
-    ///
-    /// Captures callee-saved registers (x19-x30), SP (via `mov`),
-    /// LR as the return PC, and NZCV flags via `mrs`. When restored,
-    /// execution resumes at the instruction after this call.
-    pub fn context_save(ctx: *mut CpuContext);
-
-    /// Restore all registers from a CpuContext and jump to saved PC.
-    /// Does NOT return.
-    pub fn context_restore(ctx: *const CpuContext) -> !;
-
-    /// Save current context, then restore and jump to next task.
-    /// Does not return from current invocation.
-    pub fn context_switch(current_ctx: *mut CpuContext, next_ctx: *const CpuContext) -> !;
-}
-
-#[cfg(not(any(fuzzing, test)))]
-core::arch::global_asm!(
-    // =================================================================
-    // context_save(ctx: *mut CpuContext)
-    // AAPCS64: x0 = ctx
-    // =================================================================
-    ".global context_save",
-    "context_save:",
-    // Callee-saved pairs (x19..x28)
-    "stp x19, x20, [x0, #0]",
-    "stp x21, x22, [x0, #16]",
-    "stp x23, x24, [x0, #32]",
-    "stp x25, x26, [x0, #48]",
-    "stp x27, x28, [x0, #64]",
-    // Frame pointer + link register
-    "stp x29, x30, [x0, #80]",
-    // SP — can't stp SP directly, move to temp first
-    "mov x2, sp",
-    "str x2, [x0, #96]",
-    // PC = return address (LR holds where we'll return to)
-    "str x30, [x0, #104]",
-    // PSTATE (NZCV only — DAIF is managed by exception entry/exit)
-    "mrs x2, nzcv",
-    "str x2, [x0, #112]",
-    "ret",
-
-    // =================================================================
-    // context_restore(ctx: *const CpuContext)
-    // AAPCS64: x0 = ctx.  Does not return.
-    // =================================================================
-    ".global context_restore",
-    "context_restore:",
-    // Restore callee-saved pairs
-    "ldp x19, x20, [x0, #0]",
-    "ldp x21, x22, [x0, #16]",
-    "ldp x23, x24, [x0, #32]",
-    "ldp x25, x26, [x0, #48]",
-    "ldp x27, x28, [x0, #64]",
-    "ldp x29, x30, [x0, #80]",
-    // Restore SP
-    "ldr x2, [x0, #96]",
-    "mov sp, x2",
-    // Restore NZCV
-    "ldr x2, [x0, #112]",
-    "msr nzcv, x2",
-    // Branch to saved PC (stored at offset 104)
-    "ldr x2, [x0, #104]",
-    "br x2",
-
-    // =================================================================
-    // context_switch(current: *mut CpuContext, next: *const CpuContext)
-    // AAPCS64: x0 = current, x1 = next.  Does not return.
-    // =================================================================
-    ".global context_switch",
-    "context_switch:",
-    // --- Save current task (x0) ---
-    "stp x19, x20, [x0, #0]",
-    "stp x21, x22, [x0, #16]",
-    "stp x23, x24, [x0, #32]",
-    "stp x25, x26, [x0, #48]",
-    "stp x27, x28, [x0, #64]",
-    "stp x29, x30, [x0, #80]",
-    "mov x2, sp",
-    "str x2, [x0, #96]",
-    "str x30, [x0, #104]",     // PC = LR = return address
-    "mrs x2, nzcv",
-    "str x2, [x0, #112]",
-    // --- Restore next task (x1) ---
-    "ldp x19, x20, [x1, #0]",
-    "ldp x21, x22, [x1, #16]",
-    "ldp x23, x24, [x1, #32]",
-    "ldp x25, x26, [x1, #48]",
-    "ldp x27, x28, [x1, #64]",
-    "ldp x29, x30, [x1, #80]",
-    "ldr x2, [x1, #96]",
-    "mov sp, x2",
-    "ldr x2, [x1, #112]",
-    "msr nzcv, x2",
-    "ldr x2, [x1, #104]",     // PC
-    "br x2",
-);
 
 // ============================================================================
 // SavedContext — full register frame for interrupt-driven context switches
@@ -420,82 +303,6 @@ pub struct SavedContext {
     pub spsr_el1: u64,
     /// User stack pointer (only meaningful when exception from EL0)
     pub sp_el0: u64,
-}
-
-// ============================================================================
-// Switch context pointer (architecture-independent logic)
-// ============================================================================
-
-/// Pointer to the next task's SavedContext for interrupt-driven switching.
-/// 0 = no context switch pending.
-static SWITCH_CONTEXT_PTR: AtomicU64 = AtomicU64::new(0);
-
-/// Set the context pointer for the next exception return.
-pub fn set_switch_context(ctx: *const SavedContext) {
-    SWITCH_CONTEXT_PTR.store(ctx as u64, Ordering::Release);
-}
-
-/// Clear the context switch pointer (no switch pending).
-pub fn clear_switch_context() {
-    SWITCH_CONTEXT_PTR.store(0, Ordering::Release);
-}
-
-/// Get the pending context switch pointer (0 = no switch).
-pub fn get_switch_context() -> u64 {
-    SWITCH_CONTEXT_PTR.load(Ordering::Acquire)
-}
-
-// ============================================================================
-// Context conversion helpers
-// ============================================================================
-
-/// Copy a SavedContext into a CpuContext (for scheduler task tracking).
-///
-/// Maps the full interrupt frame to the callee-saved subset that the
-/// scheduler tracks.
-pub fn saved_to_cpu_context(saved: &SavedContext, cpu: &mut CpuContext) {
-    // Callee-saved: x19-x28
-    cpu.x19 = saved.gpr[19];
-    cpu.x20 = saved.gpr[20];
-    cpu.x21 = saved.gpr[21];
-    cpu.x22 = saved.gpr[22];
-    cpu.x23 = saved.gpr[23];
-    cpu.x24 = saved.gpr[24];
-    cpu.x25 = saved.gpr[25];
-    cpu.x26 = saved.gpr[26];
-    cpu.x27 = saved.gpr[27];
-    cpu.x28 = saved.gpr[28];
-    cpu.x29 = saved.gpr[29]; // FP
-    cpu.x30 = saved.gpr[30]; // LR
-    cpu.sp = saved.sp_el0;
-    cpu.pc = saved.elr_el1;
-    cpu.pstate = saved.spsr_el1;
-}
-
-/// Copy a CpuContext into a SavedContext (for restoring on exception return).
-///
-/// Fills callee-saved registers; caller-saved registers (x0-x18) are zeroed.
-pub fn cpu_to_saved_context(cpu: &CpuContext, saved: &mut SavedContext) {
-    // Zero caller-saved registers
-    for i in 0..19 {
-        saved.gpr[i] = 0;
-    }
-    // Callee-saved: x19-x28
-    saved.gpr[19] = cpu.x19;
-    saved.gpr[20] = cpu.x20;
-    saved.gpr[21] = cpu.x21;
-    saved.gpr[22] = cpu.x22;
-    saved.gpr[23] = cpu.x23;
-    saved.gpr[24] = cpu.x24;
-    saved.gpr[25] = cpu.x25;
-    saved.gpr[26] = cpu.x26;
-    saved.gpr[27] = cpu.x27;
-    saved.gpr[28] = cpu.x28;
-    saved.gpr[29] = cpu.x29;
-    saved.gpr[30] = cpu.x30;
-    saved.elr_el1 = cpu.pc;
-    saved.spsr_el1 = cpu.pstate;
-    saved.sp_el0 = cpu.sp;
 }
 
 // ============================================================================
@@ -1592,24 +1399,6 @@ core::arch::global_asm!(
 
 #[cfg(any(fuzzing, test))]
 mod fuzz_asm_stubs {
-    use crate::scheduler::CpuContext;
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn context_save(_ctx: *mut CpuContext) {}
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn context_restore(_ctx: *const CpuContext) -> ! {
-        unreachable!("context_restore called outside kernel target")
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn context_switch(
-        _current_ctx: *mut CpuContext,
-        _next_ctx: *const CpuContext,
-    ) -> ! {
-        unreachable!("context_switch called outside kernel target")
-    }
-
     /// Stands in for the 2 KiB vector table; `syscall::init` takes its
     /// address and never runs on a host.
     #[unsafe(no_mangle)]

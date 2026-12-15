@@ -26,7 +26,7 @@ The scheduler subsystem is three files:
 
 | File | Responsibility |
 |---|---|
-| `task.rs` | `Task`, `TaskState`, `CpuContext`, `Priority`, `BlockReason`, `ScheduleError` |
+| `task.rs` | `Task`, `TaskState`, `Priority`, `BlockReason`, `ScheduleError` |
 | `timer.rs` | `Timer`, `TimerConfig`, `TimerState`, global `TICK_COUNT` atomic |
 | `mod.rs` | `Scheduler`, ready queues, `on_timer_isr()`, `on_voluntary_yield()`, blocking/wake, migration |
 
@@ -36,8 +36,7 @@ The scheduler subsystem is three files:
 - **`TaskState`** — five-state enum: `Created`, `Ready`, `Running`, `Blocked(BlockReason)`, `Terminated`. The field is private: `Task::state()` reads it, `Task::transition_to()` is the one checked write (invariant 7), and `Task::block_reason()` and `Task::is_blocked()` read the reason out of the state. A spawned task is constructed `Created` and is not runnable until its spawner admits it (§ Creation and admission)
 - **`Priority(pub u8)`** — 0–255, with named constants `IDLE=0`, `LOW=64`, `NORMAL=128`, `HIGH=192`, `CRITICAL=255`
 - **`BlockReason`** — why a task is `Blocked`: `MessageWait(EndpointId)`, `IoWait(irq)`, `TimerWait(ms)`, `SyncSendWait(ep)`, `ChildWait(child_slot)` (a parent in `SYS_WAIT_TASK`, carrying the awaited child's slot for selective wake — ADR-034 Phase B), etc.
-- **`CpuContext`** — `#[cfg(target_arch = "x86_64")]` and `#[cfg(target_arch = "aarch64")]` variants. x86_64 stores all 16 GPRs + RIP/RSP/RFLAGS. AArch64 stores callee-saved only (x19–x30, sp, pc, pstate); caller-saved go through `SavedContext` instead.
-- **`Task`** — full metadata: state, context, priority, time slice, kernel stack top, `page_table_root` (what the architecture loads into CR3, TTBR0_EL1 or satp), `home_cpu`, `pinned`, `parent_task` (for `WaitTask`), `exit_code`, `saved_sp` (pointer to `SavedContext` on this task's kernel stack)
+- **`Task`** — full metadata: state, priority, time slice, kernel stack top, `page_table_root` (what the architecture loads into CR3, TTBR0_EL1 or satp), `home_cpu`, `pinned`, `parent_task` (for `WaitTask`), `exit_code`, `saved_sp` (pointer to `SavedContext` on this task's kernel stack). The task record holds no register state: a task's registers are the `SavedContext` its `saved_sp` points at, and a switch is a swap of that pointer. The separate `CpuContext` and the `context_switch` routines that used it had no caller and were removed (2026-12-10)
 
 ### Per-CPU schedulers
 

@@ -1039,7 +1039,6 @@ fn place_at_slot(
 ) -> Result<LoadedProcess, (PlaceError, ClaimedSlot)> {
     let task_id = match scheduler.create_isr_task(
         slot,
-        built.entry_point,
         built.saved_ctx_addr,
         built.kstack_top,
         priority,

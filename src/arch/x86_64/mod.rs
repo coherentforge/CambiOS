@@ -8,17 +8,14 @@
 //!
 //! ## Context Switch Architecture
 //!
-//! Two context switch paths exist:
-//!
-//! 1. **Explicit switch** (`context_switch`): Used for voluntary yields and blocking.
-//!    Saves all registers, jumps to target task. Never returns.
-//!
-//! 2. **Interrupt-driven switch** (the trap entry in [`trap`], ADR-040 § 3):
-//!    every vector's stub and the common entry save the full register state
-//!    as a `SavedContext` on the current stack, `interrupts::x86_trap` may
-//!    return another task's context (the timer and reschedule vectors), and
-//!    the common exit restores whichever context it returned and does `iretq`.
-//!    `yield_save_and_switch` builds the same shape and leaves the same way.
+//! There is one way to switch tasks: swap the `SavedContext` the common exit
+//! restores (the trap entry in [`trap`], ADR-040 § 3). Every vector's stub
+//! and the common entry save the full register state as a `SavedContext` on
+//! the current stack, `interrupts::x86_trap` may return another task's
+//! context (the timer and reschedule vectors), and the common exit restores
+//! whichever context it returned and does `iretq`. A voluntary switch
+//! (yield, block, exit) goes through `yield_save_and_switch`, which builds
+//! the same shape and leaves the same way.
 
 pub mod apic;
 pub mod cr;
@@ -30,9 +27,6 @@ pub mod portio;
 pub mod syscall;
 pub mod tlb;
 pub mod trap;
-
-use crate::scheduler::CpuContext;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Read the current CPU's interrupt-enable state.
 ///
@@ -118,163 +112,6 @@ pub fn irq_save_disable() -> usize {
 pub fn irq_restore(_token: usize) {}
 
 // ============================================================================
-// Explicit context switch primitives (global_asm — no compiler interference)
-// ============================================================================
-//
-// These are pure assembly, called via the SysV x86-64 C ABI:
-//   rdi = first arg, rsi = second arg, return via ret
-//
-// CpuContext field offsets (#[repr(C)] — guaranteed sequential layout):
-//   rax=0, rbx=8, rcx=16, rdx=24, rsi=32, rdi=40, rbp=48,
-//   r8=56, r9=64, r10=72, r11=80, r12=88, r13=96, r14=104, r15=112,
-//   rip=120, rsp=128, rflags=136
-
-extern "C" {
-    /// Save current context to a CpuContext structure. Returns normally.
-    ///
-    /// Captures callee-saved registers (rbx, rbp, r12-r15), RIP (return
-    /// address), RSP (caller's stack pointer), and RFLAGS. Caller-saved
-    /// registers (rax, rcx, rdx, rsi, rdi, r8-r11) are zeroed in the
-    /// struct since they're not preserved across function calls.
-    ///
-    /// When this saved context is later restored via `context_restore`,
-    /// execution resumes at the instruction after the `context_save` call.
-    pub fn context_save(ctx: *mut CpuContext);
-
-    /// Restore all registers from a CpuContext and jump to saved RIP.
-    ///
-    /// Does NOT return. Switches RSP to the saved stack, restores all 15
-    /// GPRs and RFLAGS, then `ret`s to the saved RIP.
-    pub fn context_restore(ctx: *const CpuContext) -> !;
-
-    /// Save current context, then restore and jump to next context.
-    ///
-    /// Equivalent to `context_save(current)` + `context_restore(next)` but
-    /// as a single assembly sequence with no compiler-managed code between.
-    /// Does not return from the current invocation. When the saved task is
-    /// later restored (by another `context_switch` or `context_restore`),
-    /// this function appears to return normally to its caller.
-    pub fn context_switch(current_ctx: *mut CpuContext, next_ctx: *const CpuContext) -> !;
-}
-
-#[cfg(not(any(fuzzing, test)))]
-core::arch::global_asm!(
-    // =================================================================
-    // context_save(ctx: *mut CpuContext)
-    // SysV ABI: rdi = ctx
-    // =================================================================
-    ".global context_save",
-    "context_save:",
-    // Callee-saved GPRs — the only ones meaningful in a function body
-    "mov [rdi + 8], rbx",
-    "mov [rdi + 48], rbp",
-    "mov [rdi + 88], r12",
-    "mov [rdi + 96], r13",
-    "mov [rdi + 104], r14",
-    "mov [rdi + 112], r15",
-    // RIP = return address sitting on the stack (pushed by `call`)
-    "mov rax, [rsp]",
-    "mov [rdi + 120], rax",
-    // RSP = caller's stack pointer (after `ret` pops the return address)
-    "lea rax, [rsp + 8]",
-    "mov [rdi + 128], rax",
-    // RFLAGS (pushfq/pop is balanced — net stack effect zero)
-    "pushfq",
-    "pop rax",
-    "mov [rdi + 136], rax",
-    // Zero caller-saved slots (not preserved by the calling convention)
-    "xor eax, eax",
-    "mov [rdi], rax",
-    "mov [rdi + 16], rax",
-    "mov [rdi + 24], rax",
-    "mov [rdi + 32], rax",
-    "mov [rdi + 40], rax",
-    "mov [rdi + 56], rax",
-    "mov [rdi + 64], rax",
-    "mov [rdi + 72], rax",
-    "mov [rdi + 80], rax",
-    "ret",
-
-    // =================================================================
-    // context_restore(ctx: *const CpuContext)
-    // SysV ABI: rdi = ctx.  Does not return.
-    //
-    // Strategy: switch RSP first, stage rip+rflags on the new stack,
-    // restore all GPRs (rdi last since it's our base pointer), popfq, ret.
-    // =================================================================
-    ".global context_restore",
-    "context_restore:",
-    "mov rsp, [rdi + 128]",       // Switch to target stack
-    "mov rax, [rdi + 120]",       // rip
-    "push rax",                    // [rsp] = target rip (for ret)
-    "mov rax, [rdi + 136]",       // rflags
-    "push rax",                    // [rsp] = rflags, [rsp+8] = rip
-    // Restore all 15 GPRs.  rdi is restored last because it holds ctx.
-    "mov rax, [rdi]",
-    "mov rbx, [rdi + 8]",
-    "mov rcx, [rdi + 16]",
-    "mov rdx, [rdi + 24]",
-    "mov rsi, [rdi + 32]",
-    // rdi restored below
-    "mov rbp, [rdi + 48]",
-    "mov r8,  [rdi + 56]",
-    "mov r9,  [rdi + 64]",
-    "mov r10, [rdi + 72]",
-    "mov r11, [rdi + 80]",
-    "mov r12, [rdi + 88]",
-    "mov r13, [rdi + 96]",
-    "mov r14, [rdi + 104]",
-    "mov r15, [rdi + 112]",
-    "mov rdi, [rdi + 40]",        // Destroys base pointer — must be last
-    "popfq",                       // Restore RFLAGS
-    "ret",                         // Pop rip, jump to target
-
-    // =================================================================
-    // context_switch(current: *mut CpuContext, next: *const CpuContext)
-    // SysV ABI: rdi = current, rsi = next.  Does not return.
-    // =================================================================
-    ".global context_switch",
-    "context_switch:",
-    // --- Save current task (rdi) ---
-    "mov [rdi + 8], rbx",
-    "mov [rdi + 48], rbp",
-    "mov [rdi + 88], r12",
-    "mov [rdi + 96], r13",
-    "mov [rdi + 104], r14",
-    "mov [rdi + 112], r15",
-    "mov rax, [rsp]",
-    "mov [rdi + 120], rax",
-    "lea rax, [rsp + 8]",
-    "mov [rdi + 128], rax",
-    "pushfq",
-    "pop rax",
-    "mov [rdi + 136], rax",
-    // --- Restore next task (rsi) ---
-    "mov rsp, [rsi + 128]",
-    "mov rax, [rsi + 120]",
-    "push rax",
-    "mov rax, [rsi + 136]",
-    "push rax",
-    "mov rax, [rsi]",
-    "mov rbx, [rsi + 8]",
-    "mov rcx, [rsi + 16]",
-    "mov rdx, [rsi + 24]",
-    "mov rdi, [rsi + 40]",
-    "mov rbp, [rsi + 48]",
-    "mov r8,  [rsi + 56]",
-    "mov r9,  [rsi + 64]",
-    "mov r10, [rsi + 72]",
-    "mov r11, [rsi + 80]",
-    "mov r12, [rsi + 88]",
-    "mov r13, [rsi + 96]",
-    "mov r14, [rsi + 104]",
-    "mov r15, [rsi + 112]",
-    "mov rsi, [rsi + 32]",        // Destroys base pointer — must be last
-    "popfq",
-    "ret",
-);
-
-// ============================================================================
 // Interrupt-driven context switching
 // ============================================================================
 
@@ -338,78 +175,6 @@ const _: () = assert!(core::mem::offset_of!(SavedContext, rip) == 136);
 const _: () = assert!(core::mem::offset_of!(SavedContext, ss) == 168);
 const _: () = assert!(core::mem::size_of::<SavedContext>() == 176);
 const _: () = assert!(core::mem::size_of::<SavedContext>().is_multiple_of(16));
-
-/// Pointer to the current task's SavedContext on its kernel stack.
-/// The timer ISR handler sets this to point to a different task's context
-/// when a context switch is needed.
-///
-/// Accessed from assembly — must be a fixed address.
-/// 0 = no context switch pending (restore from same stack).
-static SWITCH_CONTEXT_PTR: AtomicU64 = AtomicU64::new(0);
-
-/// Set the context pointer for the next iretq
-///
-/// Called by the Rust timer handler when a context switch is needed.
-/// The assembly ISR stub reads this to decide where to restore from.
-pub fn set_switch_context(ctx: *const SavedContext) {
-    SWITCH_CONTEXT_PTR.store(ctx as u64, Ordering::Release);
-}
-
-/// Clear the context switch pointer (no switch pending)
-pub fn clear_switch_context() {
-    SWITCH_CONTEXT_PTR.store(0, Ordering::Release);
-}
-
-/// Get the pending context switch pointer (0 = no switch)
-pub fn get_switch_context() -> u64 {
-    SWITCH_CONTEXT_PTR.load(Ordering::Acquire)
-}
-
-/// Copy a SavedContext into a CpuContext (for scheduler task tracking)
-pub fn saved_to_cpu_context(saved: &SavedContext, cpu: &mut CpuContext) {
-    cpu.rax = saved.rax;
-    cpu.rbx = saved.rbx;
-    cpu.rcx = saved.rcx;
-    cpu.rdx = saved.rdx;
-    cpu.rsi = saved.rsi;
-    cpu.rdi = saved.rdi;
-    cpu.rbp = saved.rbp;
-    cpu.r8 = saved.r8;
-    cpu.r9 = saved.r9;
-    cpu.r10 = saved.r10;
-    cpu.r11 = saved.r11;
-    cpu.r12 = saved.r12;
-    cpu.r13 = saved.r13;
-    cpu.r14 = saved.r14;
-    cpu.r15 = saved.r15;
-    cpu.rip = saved.rip;
-    cpu.rsp = saved.rsp;
-    cpu.rflags = saved.rflags;
-}
-
-/// Copy a CpuContext into a SavedContext (for restoring on iretq)
-pub fn cpu_to_saved_context(cpu: &CpuContext, saved: &mut SavedContext) {
-    saved.rax = cpu.rax;
-    saved.rbx = cpu.rbx;
-    saved.rcx = cpu.rcx;
-    saved.rdx = cpu.rdx;
-    saved.rsi = cpu.rsi;
-    saved.rdi = cpu.rdi;
-    saved.rbp = cpu.rbp;
-    saved.r8 = cpu.r8;
-    saved.r9 = cpu.r9;
-    saved.r10 = cpu.r10;
-    saved.r11 = cpu.r11;
-    saved.r12 = cpu.r12;
-    saved.r13 = cpu.r13;
-    saved.r14 = cpu.r14;
-    saved.r15 = cpu.r15;
-    saved.rip = cpu.rip;
-    saved.rsp = cpu.rsp;
-    saved.rflags = cpu.rflags;
-    saved.cs = gdt::KERNEL_CS as u64;
-    saved.ss = gdt::KERNEL_SS as u64;
-}
 
 /// ARCHITECTURAL: IPI vector for the cross-CPU reschedule kick. Sits
 /// just below the TLB-shootdown IPI (0xFE) and the spurious vector
@@ -726,24 +491,6 @@ core::arch::global_asm!(
 
 #[cfg(any(fuzzing, test))]
 mod fuzz_asm_stubs {
-    use crate::scheduler::CpuContext;
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn context_save(_ctx: *mut CpuContext) {}
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn context_restore(_ctx: *const CpuContext) -> ! {
-        unreachable!("context_restore called outside kernel target")
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn context_switch(
-        _current_ctx: *mut CpuContext,
-        _next_ctx: *const CpuContext,
-    ) -> ! {
-        unreachable!("context_switch called outside kernel target")
-    }
-
     /// The trap stub table (`trap::X86_TRAP_STUB_TABLE`): host builds read
     /// nothing from it, the linker only needs the symbol.
     #[unsafe(no_mangle)]

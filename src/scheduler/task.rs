@@ -272,266 +272,6 @@ std::thread_local! {
         const { core::cell::Cell::new(0) };
 }
 
-/// CPU context for a task (register state)
-///
-/// Stores saved registers for context switching.
-/// Architecture-specific: each target defines the register set, but all
-/// targets provide `new(entry_point, stack_pointer)` and `verify_integrity()`.
-#[derive(Debug, Clone, Copy)]
-#[repr(C)]
-#[cfg(target_arch = "x86_64")]
-pub struct CpuContext {
-    /// General purpose registers
-    pub rax: u64,
-    pub rbx: u64,
-    pub rcx: u64,
-    pub rdx: u64,
-    pub rsi: u64,
-    pub rdi: u64,
-    pub rbp: u64,
-    pub r8: u64,
-    pub r9: u64,
-    pub r10: u64,
-    pub r11: u64,
-    pub r12: u64,
-    pub r13: u64,
-    pub r14: u64,
-    pub r15: u64,
-    /// Instruction pointer
-    pub rip: u64,
-    /// Stack pointer
-    pub rsp: u64,
-    /// Flags register
-    pub rflags: u64,
-}
-
-/// CPU context for a task (AArch64 register state)
-///
-/// Stores callee-saved registers (x19-x30), SP, PC (ELR_EL1), and PSTATE
-/// (SPSR_EL1). Caller-saved registers (x0-x18) are not preserved across
-/// voluntary context switches (they are saved/restored by the ISR path in
-/// SavedContext instead).
-///
-/// ## Register layout (offsets for assembly)
-/// ```text
-/// x19=0, x20=8, x21=16, x22=24, x23=32, x24=40, x25=48, x26=56,
-/// x27=64, x28=72, x29(fp)=80, x30(lr)=88, sp=96, pc=104, pstate=112
-/// ```
-#[derive(Debug, Clone, Copy)]
-#[repr(C)]
-#[cfg(target_arch = "aarch64")]
-pub struct CpuContext {
-    /// Callee-saved general purpose registers
-    pub x19: u64,
-    pub x20: u64,
-    pub x21: u64,
-    pub x22: u64,
-    pub x23: u64,
-    pub x24: u64,
-    pub x25: u64,
-    pub x26: u64,
-    pub x27: u64,
-    pub x28: u64,
-    /// Frame pointer (x29)
-    pub x29: u64,
-    /// Link register (x30) — return address
-    pub x30: u64,
-    /// Stack pointer
-    pub sp: u64,
-    /// Program counter (ELR_EL1 on exception entry)
-    pub pc: u64,
-    /// Processor state (SPSR_EL1 on exception entry)
-    pub pstate: u64,
-}
-
-#[cfg(target_arch = "x86_64")]
-impl CpuContext {
-    /// Create a new task context for given entry point and stack
-    pub fn new(entry_point: u64, stack_pointer: u64) -> Self {
-        CpuContext {
-            rax: 0,
-            rbx: 0,
-            rcx: 0,
-            rdx: 0,
-            rsi: 0,
-            rdi: 0,
-            rbp: 0,
-            r8: 0,
-            r9: 0,
-            r10: 0,
-            r11: 0,
-            r12: 0,
-            r13: 0,
-            r14: 0,
-            r15: 0,
-            rip: entry_point,
-            rsp: stack_pointer,
-            rflags: 0x0202, // IF (interrupts enabled) and reserved bits
-        }
-    }
-
-    /// Verify context is in valid state
-    pub fn verify_integrity(&self) -> Result<(), &'static str> {
-        if self.rip == 0 {
-            return Err("RIP cannot be zero");
-        }
-        if self.rsp == 0 {
-            return Err("RSP cannot be zero");
-        }
-        if (self.rflags & 0x0202) == 0 {
-            return Err("IF flag must be set");
-        }
-        Ok(())
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-impl CpuContext {
-    /// Create a new task context for given entry point and stack
-    pub fn new(entry_point: u64, stack_pointer: u64) -> Self {
-        CpuContext {
-            x19: 0, x20: 0, x21: 0, x22: 0,
-            x23: 0, x24: 0, x25: 0, x26: 0,
-            x27: 0, x28: 0,
-            x29: 0,  // frame pointer
-            x30: entry_point,  // LR — context_restore will branch here
-            sp: stack_pointer,
-            pc: entry_point,
-            // EL0t: PSTATE with EL0, SP_EL0, interrupts enabled (DAIF clear)
-            pstate: 0x0,
-        }
-    }
-
-    /// Verify context is in valid state
-    pub fn verify_integrity(&self) -> Result<(), &'static str> {
-        if self.pc == 0 {
-            return Err("PC cannot be zero");
-        }
-        if self.sp == 0 {
-            return Err("SP cannot be zero");
-        }
-        Ok(())
-    }
-}
-
-/// CPU context for a task (RISC-V rv64 register state)
-///
-/// Stores the AAPCS-callee-saved set plus return path (ra + sp + pc) and
-/// an sstatus snapshot (for FP state bits once that's wired — today the
-/// kernel doesn't touch FP). Caller-saved registers (a0–a7, t0–t6) are
-/// not preserved across voluntary context switches; they live in
-/// SavedContext when preemption is the switch mechanism.
-///
-/// ## Register layout (offsets for assembly)
-/// ```text
-/// s0=0,  s1=8,  s2=16, s3=24, s4=32, s5=40, s6=48, s7=56,
-/// s8=64, s9=72, s10=80, s11=88,
-/// ra=96, sp=104, pc=112, sstatus=120
-/// ```
-/// Total size: 128 bytes (16 × 8), 8-byte aligned.
-#[derive(Debug, Clone, Copy)]
-#[repr(C)]
-#[cfg(target_arch = "riscv64")]
-pub struct CpuContext {
-    /// s0 (x8) — also the frame pointer on AAPCS.
-    pub s0: u64,
-    /// s1 (x9).
-    pub s1: u64,
-    /// s2 (x18).
-    pub s2: u64,
-    /// s3 (x19).
-    pub s3: u64,
-    /// s4 (x20).
-    pub s4: u64,
-    /// s5 (x21).
-    pub s5: u64,
-    /// s6 (x22).
-    pub s6: u64,
-    /// s7 (x23).
-    pub s7: u64,
-    /// s8 (x24).
-    pub s8: u64,
-    /// s9 (x25).
-    pub s9: u64,
-    /// s10 (x26).
-    pub s10: u64,
-    /// s11 (x27).
-    pub s11: u64,
-    /// Return address (x1) — preserved as the caller's post-call PC.
-    pub ra: u64,
-    /// Stack pointer (x2).
-    pub sp: u64,
-    /// Saved program counter (sepc on trap entry, or the saved `ra`
-    /// when `context_save` captured the frame). The target of the
-    /// resume `jr` / `sret`.
-    pub pc: u64,
-    /// Saved supervisor status. Today only FP-dirty bits would make
-    /// this non-trivial; kept for forward compatibility.
-    pub sstatus: u64,
-}
-
-#[cfg(target_arch = "riscv64")]
-impl CpuContext {
-    /// Create a new task context for a given entry point and stack.
-    ///
-    /// Zeros the callee-saved set; sets `ra = entry_point` so the
-    /// first `context_restore` branches to the entry via its `jr
-    /// saved.pc` path. `sstatus = 0` starts the task with S-mode
-    /// interrupts enabled only after the arch-side wrapper OR's in
-    /// SIE at restore time — today the voluntary-yield path in
-    /// `src/arch/riscv64/mod.rs` handles this via SPIE on sret.
-    pub fn new(entry_point: u64, stack_pointer: u64) -> Self {
-        CpuContext {
-            s0: 0, s1: 0, s2: 0, s3: 0, s4: 0, s5: 0, s6: 0, s7: 0,
-            s8: 0, s9: 0, s10: 0, s11: 0,
-            ra: entry_point, // so `ret` after context_restore branches here
-            sp: stack_pointer,
-            pc: entry_point,
-            sstatus: 0,
-        }
-    }
-
-    /// Verify context is in valid state
-    pub fn verify_integrity(&self) -> Result<(), &'static str> {
-        if self.pc == 0 {
-            return Err("PC cannot be zero");
-        }
-        if self.sp == 0 {
-            return Err("SP cannot be zero");
-        }
-        Ok(())
-    }
-}
-
-/// CpuContext compiled out — provide a fallback for test/other targets.
-#[cfg(not(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    target_arch = "riscv64",
-)))]
-#[derive(Debug, Clone, Copy)]
-#[repr(C)]
-pub struct CpuContext {
-    pub pc: u64,
-    pub sp: u64,
-}
-
-#[cfg(not(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    target_arch = "riscv64",
-)))]
-impl CpuContext {
-    pub fn new(entry_point: u64, stack_pointer: u64) -> Self {
-        CpuContext { pc: entry_point, sp: stack_pointer }
-    }
-    pub fn verify_integrity(&self) -> Result<(), &'static str> {
-        if self.pc == 0 { return Err("PC cannot be zero"); }
-        if self.sp == 0 { return Err("SP cannot be zero"); }
-        Ok(())
-    }
-}
-
 /// Task priority level (higher = more important)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Priority(pub u8);
@@ -630,7 +370,6 @@ pub struct Task {
     /// [`Task::transition_to`], so every change of state is checked
     /// against the transition table.
     state: TaskState,
-    pub context: CpuContext,
     pub priority: Priority,
     /// Time slice in timer ticks (for round-robin)
     pub time_slice: u32,
@@ -676,12 +415,13 @@ pub struct Task {
 }
 
 impl Task {
-    /// Create a new task
-    pub fn new(id: TaskId, entry_point: u64, stack_pointer: u64, priority: Priority) -> Self {
+    /// Create a task record with no saved context: the idle task, which is
+    /// already running when its scheduler is initialised, and test
+    /// fixtures. `saved_sp` is 0 until the first switch away from it.
+    pub fn new(id: TaskId, priority: Priority) -> Self {
         Task {
             id,
             state: TaskState::Ready,
-            context: CpuContext::new(entry_point, stack_pointer),
             priority,
             time_slice: slice_for(priority),
             time_remaining: slice_for(priority),
@@ -699,14 +439,16 @@ impl Task {
         }
     }
 
-    /// Create a task with a pre-initialized kernel stack for ISR-driven context switching.
+    /// Create a task whose kernel stack already holds its first
+    /// `SavedContext`. `saved_sp` is where that frame sits; the entry point
+    /// and the user stack pointer are fields of the frame, which the caller
+    /// built, and the task record does not repeat them.
     ///
     /// The task starts `Created`, not `Ready`: this is the constructor
     /// behind every spawned task, and a spawned task may not run until
     /// its process has its identity (ADR-018 § 5).
     pub fn new_with_stack(
         id: TaskId,
-        entry_point: u64,
         saved_sp: u64,
         kernel_stack_top: u64,
         priority: Priority,
@@ -714,7 +456,6 @@ impl Task {
         Task {
             id,
             state: TaskState::Created,
-            context: CpuContext::new(entry_point, kernel_stack_top),
             priority,
             time_slice: slice_for(priority),
             time_remaining: slice_for(priority),
@@ -769,22 +510,6 @@ impl Task {
     /// Whether the task is Blocked, on any reason.
     pub fn is_blocked(&self) -> bool {
         self.block_reason().is_some()
-    }
-
-    /// Verify task integrity for scheduler
-    pub fn verify_integrity(&self) -> Result<(), &'static str> {
-        self.context.verify_integrity()?;
-
-        match self.state {
-            TaskState::Created | TaskState::Ready | TaskState::Running | TaskState::Blocked(_) => {
-                // Valid states
-            }
-            TaskState::Terminated => {
-                // Cannot schedule terminated tasks
-            }
-        }
-
-        Ok(())
     }
 
     /// Handle a timer tick for this task

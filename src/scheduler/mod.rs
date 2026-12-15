@@ -9,7 +9,7 @@
 pub mod task;
 pub mod timer;
 
-pub use task::{Task, TaskId, TaskState, Priority, CpuContext, ScheduleError, BlockReason};
+pub use task::{Task, TaskId, TaskState, Priority, ScheduleError, BlockReason};
 pub use task::{TaskExitRing, TASK_EXIT_RING_SIZE};
 pub use timer::{Timer, TimerConfig, AdaptiveTickMode};
 use crate::ipc::capability::IdentityBound;
@@ -526,12 +526,10 @@ impl Scheduler {
     pub fn init(&mut self) -> Result<(), ScheduleError> {
         // Create idle task (always runnable, lowest priority)
         // Idle task MUST be always ready to service: blocking requires a ready task to exist.
-        let mut idle_task = Task::new(
-            TaskId::IDLE,
-            0x100000,  // Placeholder entry point (idle task runs kmain's loop)
-            0x200000,  // Placeholder stack (idle uses boot stack)
-            Priority::IDLE,
-        );
+        // The idle task is the flow already running (kmain's loop, on the
+        // boot stack), so it has no entry point or stack to record; its
+        // `saved_sp` is filled in at the first switch away from it.
+        let mut idle_task = Task::new(TaskId::IDLE, Priority::IDLE);
         // Mark idle task as Running since it IS executing right now (kmain).
         // `Task::new` constructs it Ready, and Ready → Running is in the
         // table.
@@ -556,19 +554,14 @@ impl Scheduler {
     /// `#[cfg(test)]` enforces that no production caller bypasses the global
     /// allocator.
     #[cfg(test)]
-    pub fn create_task(
-        &mut self,
-        entry_point: u64,
-        stack_pointer: u64,
-        priority: Priority,
-    ) -> Result<TaskId, ScheduleError> {
+    pub fn create_task(&mut self, priority: Priority) -> Result<TaskId, ScheduleError> {
         // Find first free slot (skip slot 0 = idle task)
         let slot = (1..MAX_TASKS)
             .find(|&i| self.tasks[i].is_none())
             .ok_or(ScheduleError::NoReadyTasks)?;
 
         let task_id = TaskId::new(slot as u32, crate::task_generation(slot as u32));
-        let mut task = Task::new(task_id, entry_point, stack_pointer, priority);
+        let mut task = Task::new(task_id, priority);
         task.in_ready_queue = true;
 
         let band = priority_to_band(priority);
@@ -583,8 +576,9 @@ impl Scheduler {
     /// Create a task with a pre-initialized kernel stack for ISR-driven context switching
     ///
     /// The caller must allocate a kernel stack, set up an initial SavedContext
-    /// on it, and pass the resulting saved_sp. On first dispatch via iretq,
-    /// the task starts at entry_point with its stack pointer at stack_top.
+    /// on it, and pass the resulting saved_sp. On first dispatch the task
+    /// starts wherever that frame says: the entry point is the frame's, not
+    /// an argument here.
     ///
     /// The task is placed in its slot in `TaskState::Created`: in no ready
     /// queue and not counted runnable, so no scheduling decision on this
@@ -595,7 +589,6 @@ impl Scheduler {
     pub fn create_isr_task(
         &mut self,
         slot: usize,
-        entry_point: u64,
         saved_sp: u64,
         stack_top: u64,
         priority: Priority,
@@ -624,7 +617,7 @@ impl Scheduler {
         }
 
         let task_id = TaskId::new(slot as u32, crate::task_generation(slot as u32));
-        let task = Task::new_with_stack(task_id, entry_point, saved_sp, stack_top, priority);
+        let task = Task::new_with_stack(task_id, saved_sp, stack_top, priority);
 
         // Created: the slot is occupied and counted, and that is all. No
         // ready-queue entry and no `runnable_count`: `admit` adds both.
@@ -1512,43 +1505,6 @@ impl Scheduler {
         }
     }
 
-    /// Perform real CPU context switch (jumps to next task, never returns)
-    ///
-    /// This function performs the actual x86-64 context switch:
-    /// 1. Saves current task's CPU context (registers, RIP, RSP, RFLAGS)
-    /// 2. Restores next task's CPU context
-    /// 3. Jumps to next task's instruction pointer
-    ///
-    /// ## Usage
-    /// This is for **explicit** (non-interrupt) context switches: voluntary yields,
-    /// blocking syscalls, etc. For interrupt-driven preemption, the timer ISR
-    /// (interrupts::timer_interrupt_handler) handles scheduling directly.
-    ///
-    /// ## Safety
-    /// - Both task IDs must be valid
-    /// - `from_task` must have its context saved before this call
-    /// - `to_task` must have a valid, initialized CpuContext
-    /// - This function does NOT return to the caller
-    pub unsafe fn perform_context_switch(&mut self, from_task: TaskId, to_task: TaskId) -> ! {
-        // Get mutable references to both task contexts
-        let current_ctx = if let Some(task) = self.get_task_mut(from_task) {
-            &mut task.context as *mut CpuContext
-        } else {
-            crate::halt();
-        };
-
-        let next_ctx = if let Some(task) = self.get_task(to_task) {
-            &task.context as *const CpuContext
-        } else {
-            crate::halt();
-        };
-
-        // SAFETY: Both task contexts are valid — from_task was just saved,
-        // to_task was initialized at creation. context_switch is an extern "C"
-        // assembly function that saves/restores register state.
-        unsafe { crate::arch::context_switch(current_ctx, next_ctx) };
-    }
-
     /// Purge every scheduler-held reference to `task_id`.
     ///
     /// Called by the task-exit path (`handle_exit`) to establish the
@@ -1905,7 +1861,7 @@ mod tests {
         let mut scheduler = Scheduler::new();
         scheduler.init().unwrap();
 
-        let task_id = scheduler.create_task(0x100000, 0x200000, Priority::NORMAL);
+        let task_id = scheduler.create_task(Priority::NORMAL);
         assert!(task_id.is_ok());
         assert_eq!(scheduler.task_count, 2);
     }
@@ -1924,7 +1880,7 @@ mod tests {
     /// process recorded on it.
     fn create_unadmitted(sched: &mut Scheduler, slot: usize, priority: Priority) -> TaskId {
         let tid = sched
-            .create_isr_task(slot, 0x1000, 0x100 * slot as u64 + 0x10, 0x1_0000, priority)
+            .create_isr_task(slot, 0x100 * slot as u64 + 0x10, 0x1_0000, priority)
             .unwrap();
         sched.get_task_mut(tid).unwrap().process_id = Some(test_process(slot));
         tid
@@ -1936,12 +1892,11 @@ mod tests {
     fn create_admitted(
         sched: &mut Scheduler,
         slot: usize,
-        entry: u64,
         saved_sp: u64,
         stack_top: u64,
         priority: Priority,
     ) -> TaskId {
-        let tid = sched.create_isr_task(slot, entry, saved_sp, stack_top, priority).unwrap();
+        let tid = sched.create_isr_task(slot, saved_sp, stack_top, priority).unwrap();
         sched.get_task_mut(tid).unwrap().process_id = Some(test_process(slot));
         sched.admit(tid, IdentityBound::for_test(test_process(slot))).unwrap();
         tid
@@ -2058,7 +2013,7 @@ mod tests {
             Err(ScheduleError::InvalidTaskState)
         );
         // A task the loader never gave a process.
-        let bare = sched.create_isr_task(2, 0x1000, 0x210, 0x1_0000, Priority::NORMAL).unwrap();
+        let bare = sched.create_isr_task(2, 0x210, 0x1_0000, Priority::NORMAL).unwrap();
         assert_eq!(
             sched.admit(bare, IdentityBound::for_test(test_process(2))),
             Err(ScheduleError::InvalidTaskState)
@@ -2089,7 +2044,7 @@ mod tests {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
         let created = create_unadmitted(&mut sched, 1, Priority::NORMAL);
-        let ready = create_admitted(&mut sched, 2, 0x1000, 0x210, 0x2_0000, Priority::NORMAL);
+        let ready = create_admitted(&mut sched, 2, 0x210, 0x2_0000, Priority::NORMAL);
 
         // A task that has been admitted may have run: never discarded.
         assert_eq!(
@@ -2117,7 +2072,7 @@ mod tests {
             Err(ScheduleError::TaskNotFound)
         );
         // The slot can be placed again.
-        assert!(sched.create_isr_task(1, 0x1000, 0x110, 0x1_0000, Priority::NORMAL).is_ok());
+        assert!(sched.create_isr_task(1, 0x110, 0x1_0000, Priority::NORMAL).is_ok());
     }
 
     #[test]
@@ -2170,7 +2125,7 @@ mod tests {
     fn test_transition_to_writes_a_permitted_state_and_refuses_the_rest() {
         use super::task::{TransitionRefused, REFUSED_TRANSITIONS};
         REFUSED_TRANSITIONS.with(|n| n.set(0));
-        let mut task = Task::new(TaskId::new(3, 0), 0x100000, 0x200000, Priority::NORMAL);
+        let mut task = Task::new(TaskId::new(3, 0), Priority::NORMAL);
         assert_eq!(task.state(), TaskState::Ready);
 
         assert_eq!(task.transition_to(TaskState::Running), Ok(()));
@@ -2206,7 +2161,7 @@ mod tests {
         REFUSED_TRANSITIONS.with(|n| n.set(0));
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         assert_eq!(sched.get_task_pub(tid).unwrap().state(), TaskState::Ready);
 
         // Ready -> Blocked: the transition the table did not list while
@@ -2223,7 +2178,7 @@ mod tests {
     fn test_wake_irq_waiters_wakes_matching() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
 
         // Block on IRQ 0
         sched.block_task(tid, BlockReason::IoWait(0)).unwrap();
@@ -2254,7 +2209,7 @@ mod tests {
         for _ in 0..N {
             tids.push(
                 sched
-                    .create_task(0x100000, 0x200000, Priority::NORMAL)
+                    .create_task(Priority::NORMAL)
                     .unwrap(),
             );
         }
@@ -2292,7 +2247,7 @@ mod tests {
     fn test_wake_irq_waiters_ignores_different_irq() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
 
         // Block on IRQ 1 (keyboard)
         sched.block_task(tid, BlockReason::IoWait(1)).unwrap();
@@ -2307,7 +2262,7 @@ mod tests {
     fn test_wake_irq_waiters_ignores_non_iowait() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
 
         // Block on message wait (not IoWait)
         sched.block_task(tid, BlockReason::MessageWait(5)).unwrap();
@@ -2322,9 +2277,9 @@ mod tests {
     fn test_wake_irq_waiters_multiple_tasks() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let t1 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        let t2 = sched.create_task(0x200000, 0x300000, Priority::NORMAL).unwrap();
-        let t3 = sched.create_task(0x300000, 0x400000, Priority::NORMAL).unwrap();
+        let t1 = sched.create_task(Priority::NORMAL).unwrap();
+        let t2 = sched.create_task(Priority::NORMAL).unwrap();
+        let t3 = sched.create_task(Priority::NORMAL).unwrap();
 
         // Block t1 and t3 on IRQ 4, t2 on IRQ 1
         sched.block_task(t1, BlockReason::IoWait(4)).unwrap();
@@ -2347,7 +2302,7 @@ mod tests {
     fn test_remove_task_ready() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         assert_eq!(sched.task_count(), 2); // idle + 1
 
         let task = sched.remove_task(tid).unwrap();
@@ -2361,7 +2316,7 @@ mod tests {
     fn test_remove_task_blocked() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         sched.block_task(tid, BlockReason::IoWait(1)).unwrap();
 
         let task = sched.remove_task(tid).unwrap();
@@ -2389,7 +2344,7 @@ mod tests {
     fn test_reap_slot_frees_terminated() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         sched.get_task_mut_pub(tid).unwrap().transition_to(TaskState::Terminated).unwrap();
         assert_eq!(sched.task_count(), 2); // idle + 1
 
@@ -2404,7 +2359,7 @@ mod tests {
     fn test_reap_slot_rejects_non_terminated() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         // Ready (not Terminated) → must not be reaped.
         assert!(!sched.reap_slot(tid));
         assert!(sched.get_task_pub(tid).is_some());
@@ -2414,7 +2369,7 @@ mod tests {
     fn test_reap_slot_rejects_stale_generation() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         sched.get_task_mut_pub(tid).unwrap().transition_to(TaskState::Terminated).unwrap();
         // Same slot, wrong generation → reap must refuse (a reused-slot guard).
         let stale = TaskId::new(tid.slot(), tid.generation().wrapping_add(7));
@@ -2426,7 +2381,7 @@ mod tests {
     fn test_wake_child_waiter_matching() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let parent = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let parent = sched.create_task(Priority::NORMAL).unwrap();
         sched.block_task(parent, BlockReason::ChildWait(42)).unwrap();
 
         assert!(sched.wake_child_waiter(parent, 42));
@@ -2437,7 +2392,7 @@ mod tests {
     fn test_wake_child_waiter_ignores_other_child() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let parent = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let parent = sched.create_task(Priority::NORMAL).unwrap();
         sched.block_task(parent, BlockReason::ChildWait(42)).unwrap();
 
         // A sibling (slot 7) exiting must not wake a parent waiting on slot 42.
@@ -2449,7 +2404,7 @@ mod tests {
     fn test_wake_child_waiter_ignores_unblocked() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let parent = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let parent = sched.create_task(Priority::NORMAL).unwrap();
         // Ready, not waiting on any child.
         assert!(!sched.wake_child_waiter(parent, 42));
     }
@@ -2498,7 +2453,7 @@ mod tests {
     fn test_purge_task_clears_current_task() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         // Manually set current_task to the created task to simulate it
         // being the Running task on this CPU.
         sched.current_task = Some(tid);
@@ -2511,8 +2466,8 @@ mod tests {
     fn test_purge_task_leaves_other_current_task_alone() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let keeper = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        let doomed = sched.create_task(0x110000, 0x210000, Priority::NORMAL).unwrap();
+        let keeper = sched.create_task(Priority::NORMAL).unwrap();
+        let doomed = sched.create_task(Priority::NORMAL).unwrap();
         sched.current_task = Some(keeper);
 
         sched.purge_task(doomed);
@@ -2523,7 +2478,7 @@ mod tests {
     fn test_purge_task_removes_from_ready_queue() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         // create_task puts the task in Ready state and enqueues it.
         // Sanity-check: the task is in some ready queue.
         let total_before: usize = sched.ready_queues.iter().map(|q| q.len()).sum();
@@ -2546,8 +2501,8 @@ mod tests {
     fn test_purge_task_preserves_other_queue_entries() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let keeper = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        let doomed = sched.create_task(0x110000, 0x210000, Priority::NORMAL).unwrap();
+        let keeper = sched.create_task(Priority::NORMAL).unwrap();
+        let doomed = sched.create_task(Priority::NORMAL).unwrap();
 
         sched.purge_task(doomed);
 
@@ -2568,7 +2523,7 @@ mod tests {
     fn test_purge_task_decrements_runnable_count_for_ready_task() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         let runnable_before = sched.runnable_count;
         assert!(runnable_before > 0);
 
@@ -2580,7 +2535,7 @@ mod tests {
     fn test_purge_task_idempotent() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         sched.current_task = Some(tid);
 
         // Two back-to-back purges must not panic or double-decrement anything.
@@ -2597,7 +2552,7 @@ mod tests {
         sched.init().unwrap();
         assert_eq!(sched.task_count(), 1);
 
-        let task = Task::new(TaskId::new(3, 0), 0x100000, 0x200000, Priority::NORMAL);
+        let task = Task::new(TaskId::new(3, 0), Priority::NORMAL);
         let tid = sched.accept_task(task).unwrap();
         assert_eq!(tid, TaskId::new(3, 0));
         assert_eq!(sched.task_count(), 2);
@@ -2608,10 +2563,10 @@ mod tests {
     fn test_accept_task_slot_occupied_fails() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
 
         // Try to accept a task at the same slot
-        let task = Task::new(tid, 0x200000, 0x300000, Priority::NORMAL);
+        let task = Task::new(tid, Priority::NORMAL);
         assert!(sched.accept_task(task).is_err());
     }
 
@@ -2620,7 +2575,7 @@ mod tests {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
 
-        let mut task = Task::new(TaskId::new(5, 0), 0x100000, 0x200000, Priority::NORMAL);
+        let mut task = Task::new(TaskId::new(5, 0), Priority::NORMAL);
         task.transition_to(TaskState::Running).unwrap();
         assert!(sched.accept_task(task).is_err());
     }
@@ -2629,7 +2584,7 @@ mod tests {
     fn test_migrate_task_between_schedulers() {
         let mut src = Scheduler::new();
         src.init().unwrap();
-        let tid = src.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = src.create_task(Priority::NORMAL).unwrap();
         assert_eq!(src.task_count(), 2);
 
         let mut dst = Scheduler::new();
@@ -2653,7 +2608,7 @@ mod tests {
     fn test_migrate_blocked_task() {
         let mut src = Scheduler::new();
         src.init().unwrap();
-        let tid = src.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = src.create_task(Priority::NORMAL).unwrap();
         src.block_task(tid, BlockReason::IoWait(4)).unwrap();
 
         let mut dst = Scheduler::new();
@@ -2671,7 +2626,7 @@ mod tests {
     fn test_migrate_preserves_task_properties() {
         let mut src = Scheduler::new();
         src.init().unwrap();
-        let tid = create_admitted(&mut src, 1, 0xDEAD, 0xBEEF, 0xCAFE, Priority::HIGH);
+        let tid = create_admitted(&mut src, 1, 0xBEEF, 0xCAFE, Priority::HIGH);
 
         let mut dst = Scheduler::new();
         dst.init().unwrap();
@@ -2693,7 +2648,7 @@ mod tests {
         sched.init().unwrap();
 
         let tid = sched
-            .create_isr_task(5, 0x1000, 0x2000, 0x3000, Priority::NORMAL)
+            .create_isr_task(5, 0x2000, 0x3000, Priority::NORMAL)
             .unwrap();
         assert_eq!(tid.slot(), 5);
 
@@ -2701,7 +2656,7 @@ mod tests {
         // (NOT NoReadyTasks), so the loader keeps the global bit SET rather than
         // releasing an in-use slot to another CPU.
         let err = sched
-            .create_isr_task(5, 0x4000, 0x5000, 0x6000, Priority::NORMAL)
+            .create_isr_task(5, 0x5000, 0x6000, Priority::NORMAL)
             .unwrap_err();
         assert_eq!(err, ScheduleError::SlotOccupied);
 
@@ -2709,13 +2664,13 @@ mod tests {
         // slot is left empty, so the loader is free to release: NoReadyTasks.
         assert_eq!(
             sched
-                .create_isr_task(0, 0x1000, 0x2000, 0x3000, Priority::NORMAL)
+                .create_isr_task(0, 0x2000, 0x3000, Priority::NORMAL)
                 .unwrap_err(),
             ScheduleError::NoReadyTasks
         );
         assert_eq!(
             sched
-                .create_isr_task(MAX_TASKS, 0x1000, 0x2000, 0x3000, Priority::NORMAL)
+                .create_isr_task(MAX_TASKS, 0x2000, 0x3000, Priority::NORMAL)
                 .unwrap_err(),
             ScheduleError::NoReadyTasks
         );
@@ -2726,8 +2681,8 @@ mod tests {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
 
-        let t1 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        let _t2 = sched.create_task(0x200000, 0x300000, Priority::NORMAL).unwrap();
+        let t1 = sched.create_task(Priority::NORMAL).unwrap();
+        let _t2 = sched.create_task(Priority::NORMAL).unwrap();
         assert_eq!(sched.task_count(), 3);
 
         // Remove t1 (frees slot 1)
@@ -2735,7 +2690,7 @@ mod tests {
         assert_eq!(sched.task_count(), 2);
 
         // Next create should reuse slot 1
-        let t3 = sched.create_task(0x300000, 0x400000, Priority::NORMAL).unwrap();
+        let t3 = sched.create_task(Priority::NORMAL).unwrap();
         assert_eq!(t3, TaskId::new(1, 0)); // Reused slot 1
         assert_eq!(sched.task_count(), 3);
     }
@@ -2762,8 +2717,8 @@ mod tests {
     fn test_active_runnable_count_with_ready_tasks() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let _t1 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        let _t2 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let _t1 = sched.create_task(Priority::NORMAL).unwrap();
+        let _t2 = sched.create_task(Priority::NORMAL).unwrap();
         // Idle=Running (excluded), t1=Ready, t2=Ready → 2
         assert_eq!(sched.active_runnable_count(), 2);
     }
@@ -2772,8 +2727,8 @@ mod tests {
     fn test_active_runnable_count_excludes_blocked() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let t1 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        let _t2 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let t1 = sched.create_task(Priority::NORMAL).unwrap();
+        let _t2 = sched.create_task(Priority::NORMAL).unwrap();
         sched.block_task(t1, BlockReason::IoWait(0)).unwrap();
         // t1=Blocked (excluded), t2=Ready → 1
         assert_eq!(sched.active_runnable_count(), 1);
@@ -2783,8 +2738,8 @@ mod tests {
     fn test_pick_migratable_task_returns_ready() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let t1 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        let _t2 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let t1 = sched.create_task(Priority::NORMAL).unwrap();
+        let _t2 = sched.create_task(Priority::NORMAL).unwrap();
         // Should pick the first Ready non-idle task
         let picked = sched.pick_migratable_task();
         assert!(picked == Some(t1));
@@ -2794,8 +2749,8 @@ mod tests {
     fn test_pick_migratable_task_skips_blocked() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let t1 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        let t2 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let t1 = sched.create_task(Priority::NORMAL).unwrap();
+        let t2 = sched.create_task(Priority::NORMAL).unwrap();
         sched.block_task(t1, BlockReason::IoWait(0)).unwrap();
         // t1 blocked, should pick t2
         assert_eq!(sched.pick_migratable_task(), Some(t2));
@@ -2813,7 +2768,7 @@ mod tests {
     fn test_pick_migratable_task_none_when_all_blocked() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let t1 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let t1 = sched.create_task(Priority::NORMAL).unwrap();
         sched.block_task(t1, BlockReason::IoWait(0)).unwrap();
         assert_eq!(sched.pick_migratable_task(), None);
     }
@@ -2822,8 +2777,8 @@ mod tests {
     fn test_pick_migratable_task_skips_pinned() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let t1 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        let t2 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let t1 = sched.create_task(Priority::NORMAL).unwrap();
+        let t2 = sched.create_task(Priority::NORMAL).unwrap();
         // Pin t1 (IRQ affinity) — should be skipped
         if let Some(task) = sched.get_task_mut_pub(t1) {
             task.pinned = true;
@@ -2836,7 +2791,7 @@ mod tests {
     fn test_pick_migratable_task_none_when_all_pinned() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let t1 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let t1 = sched.create_task(Priority::NORMAL).unwrap();
         if let Some(task) = sched.get_task_mut_pub(t1) {
             task.pinned = true;
         }
@@ -2856,8 +2811,8 @@ mod tests {
     fn sched_switched_from_first_to_second() -> (Scheduler, TaskId, TaskId) {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let first = create_admitted(&mut sched, 1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL);
-        let second = create_admitted(&mut sched, 2, 0x2000, 0x2222, 0x2_0000, Priority::NORMAL);
+        let first = create_admitted(&mut sched, 1, 0x1111, 0x1_0000, Priority::NORMAL);
+        let second = create_admitted(&mut sched, 2, 0x2222, 0x2_0000, Priority::NORMAL);
         let e = sched.note_entry();
         assert_eq!(sched.schedule(e), Ok(first));
         let e = sched.note_entry();
@@ -2876,7 +2831,7 @@ mod tests {
     fn test_schedule_repick_leaves_leaving_clear() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let only = create_admitted(&mut sched, 1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL);
+        let only = create_admitted(&mut sched, 1, 0x1111, 0x1_0000, Priority::NORMAL);
         let e = sched.note_entry();
         assert_eq!(sched.schedule(e), Ok(only));
         // Re-picked over the idle task: it stays current, which protects it.
@@ -2903,7 +2858,7 @@ mod tests {
         // the Terminated refusal is the only thing protecting that stack.
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let dying = create_admitted(&mut sched, 1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL);
+        let dying = create_admitted(&mut sched, 1, 0x1111, 0x1_0000, Priority::NORMAL);
         let e = sched.note_entry();
         assert_eq!(sched.schedule(e), Ok(dying));
         sched.get_task_mut_pub(dying).unwrap().transition_to(TaskState::Terminated).unwrap();
@@ -2924,7 +2879,7 @@ mod tests {
     fn test_remove_task_stale_generation_is_not_found() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_isr_task(1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL).unwrap();
+        let tid = sched.create_isr_task(1, 0x1111, 0x1_0000, Priority::NORMAL).unwrap();
         let stale = TaskId::new(tid.slot(), tid.generation().wrapping_add(1));
         assert_eq!(sched.remove_task(stale).err(), Some(ScheduleError::TaskNotFound));
         assert!(sched.get_task_pub(tid).is_some());
@@ -2937,7 +2892,7 @@ mod tests {
         // entry is popped. The entry carries the earlier generation.
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let occupant = create_admitted(&mut sched, 1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL);
+        let occupant = create_admitted(&mut sched, 1, 0x1111, 0x1_0000, Priority::NORMAL);
         let earlier = TaskId::new(occupant.slot(), occupant.generation().wrapping_add(1));
         let band = priority_to_band(Priority::NORMAL);
         sched.ready_queues[band].push_front(earlier);
@@ -2970,7 +2925,7 @@ mod tests {
         // once its CPU enters again, and pinned, which the pick did not see.
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let t = create_admitted(&mut sched, 1, 0x1000, 0x1111, 0x1_0000, Priority::NORMAL);
+        let t = create_admitted(&mut sched, 1, 0x1111, 0x1_0000, Priority::NORMAL);
         assert_eq!(sched.pick_migratable_task(), Some(t));
         let e = sched.note_entry();
         assert_eq!(sched.schedule(e), Ok(t));
@@ -3376,7 +3331,7 @@ mod tests {
     fn test_arm_quiesce_ready_parks_synchronously() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         // Task is Ready by construction; do not run schedule().
         assert_eq!(sched.get_task_pub(tid).unwrap().state(), TaskState::Ready);
 
@@ -3396,7 +3351,7 @@ mod tests {
     fn test_arm_quiesce_running_sets_hint_only() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         // Drive task to Running.
         let e = sched.note_entry();
         sched.schedule(e).unwrap();
@@ -3416,7 +3371,7 @@ mod tests {
     fn test_arm_quiesce_blocked_returns_already_off_cpu() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         sched.block_task(tid, BlockReason::MessageWait(5)).unwrap();
 
         let result = sched.arm_quiesce(tid, QUIESCE_TEST_CHANNEL_ID).unwrap();
@@ -3436,7 +3391,7 @@ mod tests {
         // moves it to Ready and re-enqueues into its priority band.
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         sched.arm_quiesce(tid, QUIESCE_TEST_CHANNEL_ID).unwrap();
         // Parked synchronously because Ready (not Running).
         assert!(sched.get_task_pub(tid).unwrap().is_blocked());
@@ -3454,7 +3409,7 @@ mod tests {
         // Task parked on channel A; wake_quiesce(B) is a no-op.
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         sched.arm_quiesce(tid, QUIESCE_TEST_CHANNEL_ID).unwrap();
 
         let other_channel: u64 = QUIESCE_TEST_CHANNEL_ID ^ 0xFFFF_FFFF_FFFF_FFFF;
@@ -3468,7 +3423,7 @@ mod tests {
         // Task blocked on MessageWait must not be touched.
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         sched.block_task(tid, BlockReason::MessageWait(5)).unwrap();
 
         let woken = sched.wake_quiesce(QUIESCE_TEST_CHANNEL_ID);
@@ -3482,7 +3437,7 @@ mod tests {
     fn test_voluntary_yield_parks_running_task_with_hint() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         let e = sched.note_entry();
         sched.schedule(e).unwrap();
         assert_eq!(sched.current_task, Some(tid));
@@ -3514,7 +3469,7 @@ mod tests {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
         assert_eq!(sched.current_task, Some(TaskId::new(0, 0)));
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         // Give the new task a context to resume, as the loader would.
         sched.get_task_mut(tid).unwrap().saved_sp = 0xCAFE;
 
@@ -3531,12 +3486,12 @@ mod tests {
     fn test_isr_kick_leaves_running_task_alone() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let t1 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let t1 = sched.create_task(Priority::NORMAL).unwrap();
         sched.get_task_mut(t1).unwrap().saved_sp = 0x1111;
         let e = sched.note_entry();
         sched.schedule(e).unwrap();
         assert_eq!(sched.current_task, Some(t1));
-        let t2 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let t2 = sched.create_task(Priority::NORMAL).unwrap();
         sched.get_task_mut(t2).unwrap().saved_sp = 0x2222;
 
         let e = sched.note_entry();
@@ -3564,7 +3519,7 @@ mod tests {
             sched.frame_of_scheduled(Ok(TaskId::new(77, 0))),
             Err(BrokenSwitch::NoTaskRecord { slot: 77 })
         );
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         assert_eq!(
             sched.frame_of_scheduled(Ok(tid)),
             Err(BrokenSwitch::NoSavedFrame { slot: tid.slot() })
@@ -3578,7 +3533,7 @@ mod tests {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
         // Idle is current; the new task has no frame to resume.
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
 
         let e = sched.note_entry();
         assert_eq!(
@@ -3592,11 +3547,11 @@ mod tests {
     fn test_isr_tick_reports_a_scheduled_task_with_no_frame() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let t1 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let t1 = sched.create_task(Priority::NORMAL).unwrap();
         let e = sched.note_entry();
         sched.schedule(e).unwrap();
         assert_eq!(sched.current_task, Some(t1));
-        let t2 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let t2 = sched.create_task(Priority::NORMAL).unwrap();
 
         // t1 runs out its slice; schedule() then rotates to t2, which has
         // no frame. Bounded by one slice.
@@ -3617,11 +3572,11 @@ mod tests {
     fn test_voluntary_yield_reports_a_scheduled_task_with_no_frame() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let t1 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let t1 = sched.create_task(Priority::NORMAL).unwrap();
         let e = sched.note_entry();
         sched.schedule(e).unwrap();
         assert_eq!(sched.current_task, Some(t1));
-        let t2 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let t2 = sched.create_task(Priority::NORMAL).unwrap();
         // t1 blocks (the Blocking pattern) and yields; schedule() picks
         // t2, which has no frame.
         sched.block_task(t1, BlockReason::MessageWait(5)).unwrap();
@@ -3640,7 +3595,7 @@ mod tests {
         // hasn't expired — otherwise the parked task stays current.
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         let e = sched.note_entry();
         sched.schedule(e).unwrap();
         assert_eq!(sched.current_task, Some(tid));
@@ -3668,7 +3623,7 @@ mod tests {
     fn test_yield_without_hint_does_not_park() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         let e = sched.note_entry();
         sched.schedule(e).unwrap();
         assert_eq!(sched.current_task, Some(tid));
@@ -3696,7 +3651,7 @@ mod tests {
         // the wake-path block reason.
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         let e = sched.note_entry();
         sched.schedule(e).unwrap();
         assert_eq!(sched.current_task, Some(tid));
@@ -3729,7 +3684,7 @@ mod tests {
         // tick after the wake doesn't re-park the task.
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         let e = sched.note_entry();
         sched.schedule(e).unwrap();
         sched.arm_quiesce(tid, QUIESCE_TEST_CHANNEL_ID).unwrap();
@@ -3751,7 +3706,7 @@ mod tests {
     fn test_wake_message_waiters_clears_pending_hint() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         let e = sched.note_entry();
         sched.schedule(e).unwrap();
         sched.arm_quiesce(tid, QUIESCE_TEST_CHANNEL_ID).unwrap();
@@ -3773,7 +3728,7 @@ mod tests {
     fn test_wake_irq_waiters_clears_pending_hint() {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         let e = sched.note_entry();
         sched.schedule(e).unwrap();
         sched.arm_quiesce(tid, QUIESCE_TEST_CHANNEL_ID).unwrap();
@@ -3807,8 +3762,8 @@ mod tests {
         use crate::ipc::ProcessId;
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let t1 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        let t2 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let t1 = sched.create_task(Priority::NORMAL).unwrap();
+        let t2 = sched.create_task(Priority::NORMAL).unwrap();
         let pid_a = ProcessId::new(7, 0);
         let pid_b = ProcessId::new(8, 0);
         sched.get_task_mut_pub(t1).unwrap().process_id = Some(pid_a);
@@ -3823,7 +3778,7 @@ mod tests {
         use crate::ipc::ProcessId;
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let _t = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let _t = sched.create_task(Priority::NORMAL).unwrap();
         // No task has process_id set — find_task_for_process scans for
         // the requested ProcessId and finds none.
         assert_eq!(
@@ -3840,7 +3795,7 @@ mod tests {
         use crate::ipc::ProcessId;
         let mut sched = Scheduler::new();
         sched.init().unwrap();
-        let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
+        let tid = sched.create_task(Priority::NORMAL).unwrap();
         let pid = ProcessId::new(11, 0);
         sched.get_task_mut_pub(tid).unwrap().process_id = Some(pid);
         // Task is Ready by construction → ParkedNow.
