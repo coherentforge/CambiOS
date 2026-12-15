@@ -367,6 +367,7 @@ fn handle_message(
 
     match tag {
         MsgTag::RegisterCompositor => handle_register_compositor(setup, binding, msg),
+        MsgTag::JoinCluster => handle_join_cluster(binding, msg),
         MsgTag::FrameReady => handle_frame_ready(setup, binding, msg),
         // ReleaseScanoutBuffer / RequestModeChange / cursor commands —
         // not supported in 4.b. compositor doesn't send them yet.
@@ -387,24 +388,6 @@ fn handle_register_compositor(
     let principal = *msg.sender().as_bytes();
     let reply_endpoint = msg.from_endpoint();
 
-    // ADR-027 Phase 2 step 7: decode the rendering-limb cluster_id
-    // from the message and join the cluster as the Scanout role. If
-    // decode fails (malformed / pre-cluster-migration message) or
-    // the compositor signaled no-cluster (u64::MAX sentinel), skip
-    // the join and continue with the existing handshake — cluster
-    // membership is structural in v1 and not load-bearing for the
-    // pairwise cap-token-passing path.
-    if let Some(cluster_id) = cambios_libscanout::decode_register_compositor(msg.payload()) {
-        if cluster_id != u64::MAX {
-            let rc = sys::cluster_join(cluster_id, sys::CLUSTER_ROLE_SCANOUT);
-            if rc < 0 {
-                sys::print(b"[SCANOUT-VGPU] cluster_join failed; continuing\r\n");
-            } else {
-                sys::print(b"[SCANOUT-VGPU] joined rendering-limb cluster\r\n");
-            }
-        }
-    }
-
     // Pairing first. The compositor blocks for this and nothing else:
     // it runs headless until a DisplayConnected arrives (ADR-014
     // § Fallback rules). So whatever happens below — no device, a DMA
@@ -423,6 +406,34 @@ fn handle_register_compositor(
         sys::print(b"[SCANOUT-VGPU] compositor paired; no display to announce\r\n");
     }
     *binding = Some(CompositorBinding { principal, reply_endpoint, display });
+}
+
+/// `JoinCluster`: the paired compositor created the rendering-limb
+/// cluster (ADR-027), naming this driver's Principal as its Scanout
+/// member, and sends the id. Join it. Accepted only from the
+/// compositor this driver is paired with; the kernel in turn admits
+/// this process only if the cluster names its Principal for the role.
+/// Nothing depends on the outcome yet (the cluster carries no
+/// capabilities and no channels), so a refusal is logged and the
+/// pairing stands.
+fn handle_join_cluster(binding: &Option<CompositorBinding>, msg: &VerifiedMessage) {
+    let Some(b) = binding.as_ref() else {
+        sys::print(b"[SCANOUT-VGPU] JoinCluster before RegisterCompositor; dropping\r\n");
+        return;
+    };
+    if msg.sender().as_bytes() != &b.principal {
+        sys::print(b"[SCANOUT-VGPU] JoinCluster from wrong sender; dropping\r\n");
+        return;
+    }
+    let Some(cluster_id) = cambios_libscanout::decode_join_cluster(msg.payload()) else {
+        sys::print(b"[SCANOUT-VGPU] malformed JoinCluster; dropping\r\n");
+        return;
+    };
+    if sys::cluster_join(cluster_id, sys::CLUSTER_ROLE_SCANOUT) < 0 {
+        sys::print(b"[SCANOUT-VGPU] cluster_join refused; continuing unclustered\r\n");
+    } else {
+        sys::print(b"[SCANOUT-VGPU] joined rendering-limb cluster\r\n");
+    }
 }
 
 /// Bring up scanout 0 for the compositor `principal` and announce it:

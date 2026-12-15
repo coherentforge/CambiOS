@@ -144,7 +144,7 @@ New `CapabilityKind` (lands when this protocol is implemented, not now):
 - `MapFramebuffer` (already exists, ADR-011) — required by the *fallback* `scanout-limine` driver, not by the compositor.
 - `MapMmio` / `AllocDma` / `WaitIrq` / `LegacyPortIo` — required by hardware-touching scanout drivers (virtio-gpu, intel) per their access needs. Compositor needs none of these.
 
-The compositor's complete kernel-syscall surface is: `RegisterEndpoint`, `RecvMsg`/`Write` (IPC), `ChannelCreate`/`Attach`/`Close` (for client surface buffers), `Yield`, `GetTime`, `Print`. No hardware access, no MMIO, no DMA. **This is a load-bearing property — if the compositor ever needs `MapMmio` or `MapFramebuffer`, the modular boundary has been violated.**
+The compositor's kernel-syscall surface is: `RegisterEndpoint`, `RecvMsg`/`TryRecvMsg`/`Write` (IPC), `ChannelCreate`/`Attach`/`Close`/`Info` and the two teardown calls (for client surface buffers), `GetPrincipal`, `ClusterCreate`/`ClusterJoin` (the rendering-limb cluster, [ADR-027](027-service-clusters.md) § Divergence 3), `AuditEmitInputFocus`, `Yield`, `Print`, `Exit`. No hardware access, no MMIO, no DMA. **This is a load-bearing property — if the compositor ever needs `MapMmio` or `MapFramebuffer`, the modular boundary has been violated.**
 
 ### Trait abstraction in the compositor (userspace dyn dispatch)
 
@@ -344,3 +344,18 @@ All four are SCAFFOLDING in `libgui-proto/src/lib.rs` with replace-when triggers
 - A trusted-overlay channel lands for auth UI (mentioned in ADR-011's spoofing follow-up) — that's a structurally different conversation between compositor and a privileged client and warrants its own protocol surface.
 
 Until then, this appendix is the ratified record + the libgui-proto crate is the implementation.
+
+### 2026-12-15 — The pairing handshake carries the cluster id in its own message
+
+**What changed.** § Connection topology says pairing is at startup and names no messages. As built since 2026-05-07 the compositor's `RegisterCompositor` carried a cluster id, which meant the compositor had to create the rendering-limb cluster before it knew who the driver was. It now pairs first and forms the cluster second ([ADR-027](027-service-clusters.md) § Divergence 3 has the order and the reason):
+
+- `RegisterCompositor = 0x1001` is the tag alone.
+- `JoinCluster = 0x1002` is `[tag:4][cluster_id:8]`, sent by the compositor after `WelcomeCompositor`. A driver acts on it only when the sender's Principal is the one it paired with, and sends no reply.
+
+[user/libscanout/src/lib.rs](../../user/libscanout/src/lib.rs) is authoritative for both. Both drivers (`scanout-virtio-gpu`, `scanout-limine`) implement it.
+
+**The compositor's syscall surface.** The § Capability model sentence listing it was rewritten to match what the compositor calls. It had listed `GetTime`, which the compositor does not call, and omitted `TryRecvMsg`, `ChannelInfo`, the channel teardown calls, `GetPrincipal`, `AuditEmitInputFocus`, `Exit` and the two cluster calls. Prior wording: "The compositor's complete kernel-syscall surface is: `RegisterEndpoint`, `RecvMsg`/`Write` (IPC), `ChannelCreate`/`Attach`/`Close` (for client surface buffers), `Yield`, `GetTime`, `Print`." The property the sentence protects is unchanged: no syscall that reaches hardware. The compositor's manifest row now holds one more system capability, `create-cluster`.
+
+**What did NOT diverge.** Pairing at startup, one compositor and one driver, endpoints 27 and 28, the display messages after pairing.
+
+**Revisit when:** the boot manifest declares clusters; `JoinCluster` and the compositor's cluster-create call are removed then (ADR-027 § Divergence 3).

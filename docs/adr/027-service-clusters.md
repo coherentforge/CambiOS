@@ -228,6 +228,8 @@ compositor → SYS_CHANNEL_ATTACH(channel_id)
 
 The geometry-and-format negotiation (`DisplayConnected` payload) can still travel via control IPC after attach — but it carries display metadata, not capability tokens. The cap is structural.
 
+**As built, this is not yet the shape.** The compositor creates the cluster after it has paired with the scanout driver, and the handshake carries the cluster id: [§ Divergence 3](#divergence). The shape above is the one to build when the boot manifest declares clusters.
+
 Net change: ~4 control-IPC sends + ~4 receives eliminated per cluster bring-up. More importantly: the control-IPC sequencing is no longer load-bearing for *correctness*, only for *coordination*. A buggy or absent `WelcomeCompositor` no longer breaks the trust relationship — that lives in the cluster manifest, signed by the kernel.
 
 ### Compositor #PF on client exit — what the unified quiesce protocol gives us
@@ -372,7 +374,7 @@ When this ADR's implementation lands, the following CLAUDE.md sections must be u
 
 ## Divergence
 
-The cluster-implementation chain (skeleton at [src/ipc/cluster.rs](../../src/ipc/cluster.rs) landed 2026-05-06 at `c9e31fe`; ABI reservation landed 2026-05-07 at `779e47b`) diverges from this ADR in two ways. The original Decisions stay as immutable history; entries below name what changed and why.
+The cluster-implementation chain (skeleton at [src/ipc/cluster.rs](../../src/ipc/cluster.rs) landed 2026-05-06 at `c9e31fe`; ABI reservation landed 2026-05-07 at `779e47b`) diverges from this ADR in three ways. The original Decisions stay as immutable history; entries below name what changed and why.
 
 1. **Cluster syscall slots renumbered from 41–45 to 44–47 (cooperative ack stays at 43).** The original § Syscalls table reserves 41–45 for `SYS_CLUSTER_CREATE` / `_JOIN` / `_QUIESCE_ACK` / `_REVOKE` / `_INFO`. Slots 41/42/43 shipped before this ADR ratified — `AuditEmitInputFocus = 41` (input-focus audit emit), `GetProcessPrincipal = 42` ([ADR-023](023-audit-consumer-capability.md) audit consumer principal lookup), and `ChannelQuiesceAck = 43` (per-channel quiesce ack at `58175eb`; this ADR's § Decision 5 already folded cluster cooperative ack into the same slot, and the implementation honors that unification). The remaining cluster handles therefore reserve at the next free slots: `ClusterCreate = 44`, `ClusterJoin = 45`, `ClusterRevoke = 46`, `ClusterInfo = 47`. The § See Also in CLAUDE.md note that says "add SYS_CLUSTER_\* (41–45) when implementation lands" inherits this renumber.
 
@@ -392,3 +394,28 @@ The cluster-implementation chain (skeleton at [src/ipc/cluster.rs](../../src/ipc
    Cluster revoke can flip to path B (run quiesce per RW channel during the cluster's per-channel walk) by adding a single `arm_quiesce_for_process` + `complete_teardown` call inside the handler — the bookkeeping skeleton at [src/ipc/cluster.rs](../../src/ipc/cluster.rs) is already shaped for it (the `RevokingClusterSnapshot` carries everything the per-channel walk needs).
 
    **Replace when:** an SMP-tier service legitimately runs an RW channel writer + consumer on different CPUs and survives the consumer's death. Concrete triggers: GPU compute pipeline where a writer service feeds a consumer that may be revoked under live workload; persistent-storage write-back path where a writer is mid-flush when the storage limb's consumer is revoked. Until either lands, path A is the v1 stance.
+
+3. **The compositor, not init, creates the rendering-limb cluster, after it has paired with the scanout driver (interim; 2026-12-15).** The § Worked example has init call `SYS_CLUSTER_CREATE` before it spawns the members, and each member joins at startup. What was built on 2026-05-07 (`8cc3c26`), when the kernel still started every boot module itself, was smaller: the compositor created the cluster at startup and carried the id to the driver in an extended `RegisterCompositor`. That was not recorded here.
+
+   [ADR-018](018-init-process-and-boot-manifest.md) step 9 (2026-09-15, `77f1616`) broke it in two ways, and nothing failed loudly. The boot grant of `CreateCluster` to every module went away and no manifest row asked for the capability, so the create was refused. And the compositor named the Scanout member with its own Principal, which matched the driver only while every boot module ran under one Principal; once each row had its own AID (Autonomic Identifier, [ADR-025](025-principal-as-aid.md)) the driver's join would have failed the member check. From then until 2026-12-15 no cluster formed at any boot. The compositor logged the refusal and the limb ran unclustered; the refusal first appeared in the audit stream on 2026-12-15 (`ec7f342`).
+
+   The order as of 2026-12-15:
+
+   ```
+   compositor → SYS_WRITE(SCANOUT_DRIVER_ENDPOINT, RegisterCompositor)      // the tag alone
+   scanout-driver → WelcomeCompositor
+   compositor → recv_verified: the driver's Principal, stamped by the kernel
+   compositor → SYS_CLUSTER_CREATE(RenderingLimb { (own, Compositor), (driver, Scanout) })
+   compositor → SYS_CLUSTER_JOIN(id, Compositor)
+   compositor → SYS_WRITE(SCANOUT_DRIVER_ENDPOINT, JoinCluster { id })      // 0x1002
+   scanout-driver → accepts it only from the Principal it paired with
+   scanout-driver → SYS_CLUSTER_JOIN(id, Scanout)
+   ```
+
+   The compositor's manifest row holds `create-cluster`. [user/libscanout/src/lib.rs](../../user/libscanout/src/lib.rs) carries the message. When a step is refused, the side that saw it logs it and the limb runs unclustered. That loses the shared revoke and permits nothing: no authorization decision reads cluster membership today, because the per-role capability lists in `cluster_policy` are empty and no channel is tagged with a cluster.
+
+   **Why not the worked example's shape now.** Init can create the cluster only if the manifest declares it (policy, member rows, roles) and a member can learn its cluster id at startup. Neither exists and ADR-018 describes neither. That is the v1 shape; it is design work that has not been done.
+
+   **What the interim costs.** The compositor holds a system capability it would not hold under the worked example. The pairing handshake carries the cluster id, which the worked example exists to remove. virtio-input cannot join, since it has no inbound endpoint to receive the id on. And a manifest row holding `create-cluster` makes three bookkeeping gaps reachable that were dormant (review of 2026-11-21, finding R19; STATUS.md Known issues lists them).
+
+   **Replace when:** the boot manifest declares clusters. Then init creates the cluster and members join at startup, and three things are removed: the compositor's `cluster_create` call, its `create-cluster` grant, and the `JoinCluster` message.

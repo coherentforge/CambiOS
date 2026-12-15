@@ -153,11 +153,40 @@ fn handle_message(state: &mut DriverState, msg: &VerifiedMessage) {
 
     match tag {
         MsgTag::RegisterCompositor => handle_register_compositor(state, msg),
+        MsgTag::JoinCluster => handle_join_cluster(state, msg),
         MsgTag::FrameReady => handle_frame_ready(state, msg),
         // ReleaseScanoutBuffer / RequestModeChange not supported by this
         // fallback today. A real backend (virtio-gpu, intel) implements
         // these; for the Limine FB they have no meaning beyond shutdown.
         _ => {}
+    }
+}
+
+/// `JoinCluster`: the paired compositor created the rendering-limb
+/// cluster (ADR-027), naming this driver's Principal as its Scanout
+/// member, and sends the id. Join it. Accepted only from the
+/// compositor this driver is paired with; the kernel in turn admits
+/// this process only if the cluster names its Principal for the role.
+/// Nothing depends on the outcome yet (the cluster carries no
+/// capabilities and no channels), so a refusal is logged and the
+/// pairing stands.
+fn handle_join_cluster(state: &DriverState, msg: &VerifiedMessage) {
+    let Some(compositor) = state.compositor.as_ref() else {
+        sys::print(b"[SCANOUT-LIMINE] JoinCluster before RegisterCompositor; dropping\r\n");
+        return;
+    };
+    if msg.sender().as_bytes() != compositor {
+        sys::print(b"[SCANOUT-LIMINE] JoinCluster from wrong sender; dropping\r\n");
+        return;
+    }
+    let Some(cluster_id) = cambios_libscanout::decode_join_cluster(msg.payload()) else {
+        sys::print(b"[SCANOUT-LIMINE] malformed JoinCluster; dropping\r\n");
+        return;
+    };
+    if sys::cluster_join(cluster_id, sys::CLUSTER_ROLE_SCANOUT) < 0 {
+        sys::print(b"[SCANOUT-LIMINE] cluster_join refused; continuing unclustered\r\n");
+    } else {
+        sys::print(b"[SCANOUT-LIMINE] joined rendering-limb cluster\r\n");
     }
 }
 
@@ -171,23 +200,6 @@ fn handle_register_compositor(state: &mut DriverState, msg: &VerifiedMessage) {
     state.compositor = Some(principal);
     state.compositor_endpoint = msg.from_endpoint();
     sys::print(b"[SCANOUT-LIMINE] compositor registered\r\n");
-
-    // ADR-027 Phase 2 step 7: join the rendering-limb cluster
-    // (decoded from the RegisterCompositor message). u64::MAX is the
-    // "no cluster" sentinel for backward compat / cluster_create
-    // failure — skip cluster_join and continue with the pairwise
-    // handshake. Cluster membership is structural in v1; cap
-    // promotion (cluster_policy::caps_for_role) is still a stub.
-    if let Some(cluster_id) = cambios_libscanout::decode_register_compositor(msg.payload()) {
-        if cluster_id != u64::MAX {
-            let rc = sys::cluster_join(cluster_id, sys::CLUSTER_ROLE_SCANOUT);
-            if rc < 0 {
-                sys::print(b"[SCANOUT-LIMINE] cluster_join failed; continuing\r\n");
-            } else {
-                sys::print(b"[SCANOUT-LIMINE] joined rendering-limb cluster\r\n");
-            }
-        }
-    }
 
     // Pairing first. The compositor blocks for this and nothing else:
     // it runs headless until a DisplayConnected arrives (ADR-014

@@ -642,11 +642,17 @@ run: iso disk-img
 # shell with a headless compositor (ADR-014 § Fallback rules) — right
 # for the machine, but this recipe attaches `-vga virtio`, so a boot
 # that finds no display here is a regression (the 2026-10-31
-# "every driver reports no device" shape) and must not pass. CI adds
+# "every driver reports no device" shape) and must not pass. The third
+# is the kernel admitting the scanout driver to the rendering-limb
+# cluster (ADR-027), which takes the compositor's create, the driver's
+# Principal named for the role, and the driver's join: the cluster was
+# refused at every boot from 2026-09-15 to 2026-12-15 and the only sign
+# was a line saying the compositor would continue without it. CI adds
 # the enforcement counters via EXTRA_REQUIRES (see
 # .github/workflows/boot-smoke.yml).
 RUN_QUIET_REQUIRES ?= --require 'boot wave settled: [0-9]+ ready, 0 spawn-failed, 0 dep-failed' \
-	--require 'COMPOSITOR\] display connected: [0-9]+x[0-9]+'
+	--require 'COMPOSITOR\] display connected: [0-9]+x[0-9]+' \
+	--require '\[ClusterJoin\] pid=[0-9]+ cluster=0x[0-9a-f]+ role=Scanout'
 EXTRA_REQUIRES ?=
 
 run-quiet: iso disk-img

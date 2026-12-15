@@ -19,6 +19,7 @@ The decisions are [ADR-011](../../docs/adr/011-graphics-architecture-and-scaling
 
 - **`scanout-virtio-gpu` is the default driver; `scanout-limine` is the fallback.** The virtio-gpu driver uses five 2D operations: CREATE_2D, ATTACH_BACKING, SET_SCANOUT, TRANSFER_TO_HOST_2D, RESOURCE_FLUSH.
 - **Scanout transport** is ADR-014 § Divergence 2026-04-20: `SYS_VIRTIO_MODERN_CAPS = 38`, a double-copy frame path, `-vga virtio` under QEMU.
+- **Pairing comes before the cluster.** The compositor sends `RegisterCompositor`, takes the driver's Principal from the verified `WelcomeCompositor`, creates the rendering-limb cluster naming that Principal, and sends the id in `JoinCluster`; a driver joins only on `JoinCluster` from the compositor it paired with. [user/libscanout/src/lib.rs](../../user/libscanout/src/lib.rs) is authoritative for the tags. The shape is interim (ADR-027 § Divergence 3), and `make run-quiet` requires the driver's `[ClusterJoin]` line.
 - **The client-compositor protocol** is ADR-014 § Divergence 2026-05-08: ten wire messages in the 0x3xxx and 0x4xxx ranges, with [user/libgui-proto/src/lib.rs](../../user/libgui-proto/src/lib.rs) authoritative for the wire format and the authority model.
 
 ## GUI client library (libgui)

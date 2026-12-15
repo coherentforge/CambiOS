@@ -170,7 +170,10 @@ profile = ["default"]
 name = "compositor"
 syscalls = ["audit-emit-input-focus", "channel-attach", "channel-begin-teardown", "channel-close", "channel-complete-teardown", "channel-create", "channel-info", "cluster-create", "cluster-join", "exit", "get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write", "yield"]
 endpoints = [28, 30]
-system = ["create-channel", "emit-input-audit"]
+# create-cluster: the compositor creates the rendering-limb cluster once
+# it has paired with the scanout driver (ADR-027 § Divergence 3).
+# Revisit when: the manifest declares clusters; the grant goes then.
+system = ["create-channel", "create-cluster", "emit-input-audit"]
 # Depends on whoever serves endpoint 27 (RegisterCompositor goes
 # there), not on a driver by name — see the header comment.
 depends_on_endpoints = [27]

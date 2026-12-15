@@ -29,10 +29,13 @@
 //!
 //! What this binary explicitly does NOT do:
 //!
-//! - No hardware access. The compositor's complete kernel-syscall
-//!   surface is `RegisterEndpoint`, `Print`, `Yield`, `RecvMsg`/`Write`,
-//!   `Channel*`, `GetTime`. If any future change adds a hardware
-//!   syscall here, the modular boundary from ADR-014 has been violated.
+//! - No hardware access. What the compositor calls: `RegisterEndpoint`,
+//!   `RecvMsg`/`TryRecvMsg`/`Write`, `Channel*`, `GetPrincipal`,
+//!   `ClusterCreate`/`ClusterJoin` (ADR-027 § Divergence 3),
+//!   `AuditEmitInputFocus`, `Yield`, `Print`, `Exit`. If any future
+//!   change adds a hardware syscall here (`MapMmio`, `MapFramebuffer`,
+//!   `AllocDma`, `WaitIrq`), the modular boundary from ADR-014 has
+//!   been violated.
 //! - No z-order, no focus, no input routing, no damage-tracked partial
 //!   composition — those land in Scanout-4+. Scanout-3 is: one window,
 //!   full-surface blit, prove the pipe.
@@ -56,7 +59,8 @@ use cambios_libgui_proto::{
 use cambios_libinput_proto::{button, decode_event, DeviceClass, EventType};
 use cambios_libsys as sys;
 use cambios_libscanout::{
-    encode_register_compositor, MsgTag, COMPOSITOR_ENDPOINT, SCANOUT_DRIVER_ENDPOINT,
+    encode_join_cluster, encode_register_compositor, MsgTag, COMPOSITOR_ENDPOINT,
+    SCANOUT_DRIVER_ENDPOINT,
 };
 
 mod scanout;
@@ -102,31 +106,6 @@ fn run() -> ! {
         sys::print(b"[COMPOSITOR] registered endpoint 30 (input)\r\n");
     }
 
-    // ADR-027 Phase 2 step 7: register the rendering limb as a
-    // service cluster *before* the scanout handshake, so the
-    // scanout-driver can call `cluster_join` when it receives our
-    // `RegisterCompositor` message. Compositor is the natural
-    // creator (see ADR-027 § Migration Path step 7 — compositor is
-    // the coordinator role that detects cluster-fatal conditions).
-    //
-    // Manifest: 2 members in v1 — compositor + scanout.
-    // virtio-input membership deferred — see register_rendering_limb_cluster.
-    // Revisit when: virtio-input gains an inbound endpoint to receive cluster_id.
-    // All three boot modules share the bootstrap Principal today
-    // (Frame-A vestige); the manifest names them by role for
-    // structural membership tracking.
-    let cluster_id = match register_rendering_limb_cluster() {
-        Some(id) => id,
-        None => {
-            sys::print(b"[COMPOSITOR] cluster_create failed; continuing without cluster\r\n");
-            // 0 is a valid ClusterId (idx=0 gen=0). Use u64::MAX as
-            // the "no cluster" sentinel in our wire field; the
-            // scanout-driver's decode skips cluster_join when it
-            // sees this value.
-            u64::MAX
-        }
-    };
-
     // Readiness ordering: pair with the scanout-driver BEFORE calling
     // `ready()`. Two reasons. Clients are spawned only after our ready
     // ping and send `CreateWindow` to ep28 at once; a client message
@@ -142,9 +121,16 @@ fn run() -> ! {
     // driver with nothing to drive never does (ADR-014 § Fallback
     // rules). Blocking here for a `DisplayConnected` is what used to
     // stall the whole boot wave on a machine with no display.
-    let driver = pair_with_scanout_driver(cluster_id);
-    if driver.is_some() {
+    let driver = pair_with_scanout_driver();
+    if let Some(driver_principal) = driver.as_ref() {
         sys::print(b"[COMPOSITOR] paired with scanout-driver; headless until a display connects\r\n");
+        // ADR-027: the rendering limb as a service cluster. It is
+        // formed after the pairing because a cluster names its members
+        // by Principal, and the pairing is where the driver's Principal
+        // becomes known. Nothing below depends on it: the cluster
+        // carries no capabilities and no channels yet, so a limb that
+        // fails to form one runs as before.
+        form_rendering_limb_cluster(driver_principal);
     } else {
         sys::print(b"[COMPOSITOR] no scanout-driver paired; headless\r\n");
     }
@@ -1261,62 +1247,55 @@ fn paint_cursor(scanout: &ScanoutBuffer, px: i32, py: i32) {
 /// Today only the `LimineFbBackend` is built — when virtio-gpu / Intel
 /// land, the `WelcomeCompositor` reply gains a backend-kind hint and
 /// this function fans out by kind.
-/// Build the rendering-limb manifest and register the cluster with
-/// the kernel (ADR-027 § Migration Path step 7).
+/// Form the rendering-limb cluster (ADR-027) with the scanout driver
+/// that answered the pairing: create it naming this process as the
+/// Compositor member and `driver_principal` as the Scanout member, join
+/// it, and send the driver the id so it can join too. The kernel admits
+/// to a role only the Principal named for it, so the driver's join
+/// succeeds only for the process that sent `WelcomeCompositor`.
 ///
-/// Returns the `ClusterId` (raw u64) on success. `None` on failure
-/// — the caller falls back to a "no cluster" sentinel in the
-/// `RegisterCompositor` wire payload, and the scanout-driver skips
-/// `cluster_join` accordingly.
-///
-/// Manifest in v1: compositor + scanout, both bound to the bootstrap
-/// Principal (all three rendering modules share it today — Frame-A
-/// vestige).
+/// Every failure is logged and leaves the limb unclustered; the id is
+/// not sent unless the cluster exists and this process is in it.
 //
-// Deferred: include virtio-input as a third manifest member.
-// Why: virtio-input has no inbound endpoint to receive cluster_id.
-// Revisit when: virtio-input gains an inbound endpoint, OR a
-//      different mechanism for cluster_id handoff lands (env var /
-//      boot manifest field).
-fn register_rendering_limb_cluster() -> Option<u64> {
+// Deferred: virtio-input as a third member.
+// Why: virtio-input has no inbound endpoint to receive a cluster id on.
+// Revisit when: the boot manifest declares clusters (members then join
+//      by policy and role, with no id to pass; ADR-027 § Divergence 3),
+//      or virtio-input gains an inbound endpoint.
+fn form_rendering_limb_cluster(driver_principal: &[u8; 32]) {
     use sys::{ClusterMember, CLUSTER_POLICY_RENDERING_LIMB,
               CLUSTER_ROLE_COMPOSITOR, CLUSTER_ROLE_SCANOUT};
 
     let mut own_principal = [0u8; 32];
     if sys::get_principal(&mut own_principal) < 0 {
-        sys::print(b"[COMPOSITOR] get_principal failed; cluster_create skipped\r\n");
-        return None;
+        sys::print(b"[COMPOSITOR] get_principal failed; no cluster\r\n");
+        return;
     }
 
-    // All RenderingLimb members share the bootstrap Principal in v1
-    // (per `src/microkernel/main.rs::register_process_capabilities`).
-    // The manifest names them distinctly by role for structural
-    // membership tracking; Principal-matching at join is currently
-    // vacuous as a trust boundary (kernel re-checks at SYS_CLUSTER_JOIN
-    // anyway, defense-in-depth).
-    let manifest = [
+    let members = [
         ClusterMember { principal: own_principal, role: CLUSTER_ROLE_COMPOSITOR },
-        ClusterMember { principal: own_principal, role: CLUSTER_ROLE_SCANOUT },
+        ClusterMember { principal: *driver_principal, role: CLUSTER_ROLE_SCANOUT },
     ];
-
-    let rc = sys::cluster_create(CLUSTER_POLICY_RENDERING_LIMB, &manifest);
+    let rc = sys::cluster_create(CLUSTER_POLICY_RENDERING_LIMB, &members);
     if rc < 0 {
-        sys::print(b"[COMPOSITOR] cluster_create returned negative rc\r\n");
-        return None;
+        sys::print(b"[COMPOSITOR] cluster_create refused; no cluster\r\n");
+        return;
     }
+    let cluster_id = rc as u64;
     sys::print(b"[COMPOSITOR] rendering-limb cluster created\r\n");
 
-    // Compositor itself joins as the Compositor role. Scanout joins
-    // when it receives RegisterCompositor with the cluster_id below.
-    let cluster_id = rc as u64;
     if sys::cluster_join(cluster_id, CLUSTER_ROLE_COMPOSITOR) < 0 {
-        sys::print(b"[COMPOSITOR] self cluster_join failed\r\n");
-        // Cluster exists but we couldn't join — return None so the
-        // wire payload signals "no cluster" and scanout doesn't try
-        // to join an asymmetric cluster either.
-        return None;
+        // The cluster exists with no member. Do not invite the driver
+        // into a cluster its creator is not in.
+        sys::print(b"[COMPOSITOR] cluster_join refused; cluster left unformed\r\n");
+        return;
     }
-    Some(cluster_id)
+
+    let mut send_buf = [0u8; 16];
+    let Some(n) = encode_join_cluster(&mut send_buf, cluster_id) else { return };
+    if sys::write(SCANOUT_DRIVER_ENDPOINT, &send_buf[..n]) < 0 {
+        sys::print(b"[COMPOSITOR] JoinCluster not delivered to scanout-driver\r\n");
+    }
 }
 
 /// Pair with the scanout-driver (ADR-014 § Connection topology:
@@ -1326,16 +1305,11 @@ fn register_rendering_limb_cluster() -> Option<u64> {
 ///
 /// Says nothing about displays. A driver with a display follows the
 /// welcome with `DisplayConnected`; a driver without one does not.
-fn pair_with_scanout_driver(cluster_id: u64) -> Option<[u8; 32]> {
-    // 1. Send RegisterCompositor (with cluster_id) to the driver's
-    //    endpoint. The driver decodes the cluster_id and calls
-    //    SYS_CLUSTER_JOIN itself — the cap-token-passing role of the
-    //    pairwise handshake is unchanged in v1 (cluster_policy::
-    //    caps_for_role is still a stub), so this is structural
-    //    membership wiring on top of the existing protocol, not a
-    //    replacement of it.
+fn pair_with_scanout_driver() -> Option<[u8; 32]> {
+    // 1. Send RegisterCompositor to the driver's endpoint. The driver
+    //    binds to the kernel-stamped sender of this message.
     let mut send_buf = [0u8; 16];
-    let n = encode_register_compositor(&mut send_buf, cluster_id)?;
+    let n = encode_register_compositor(&mut send_buf)?;
     let rc = sys::write(SCANOUT_DRIVER_ENDPOINT, &send_buf[..n]);
     if rc < 0 {
         sys::print(b"[COMPOSITOR] write to scanout-driver failed\r\n");

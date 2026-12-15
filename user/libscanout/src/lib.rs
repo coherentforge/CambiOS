@@ -200,6 +200,7 @@ impl ScanoutError {
 pub enum MsgTag {
     // Compositor → scanout-driver
     RegisterCompositor = 0x1001,
+    JoinCluster = 0x1002,
     FrameReady = 0x1010,
     RequestModeChange = 0x1020,
     ReleaseScanoutBuffer = 0x1030,
@@ -218,6 +219,7 @@ impl MsgTag {
     pub fn from_u32(v: u32) -> Option<Self> {
         match v {
             0x1001 => Some(Self::RegisterCompositor),
+            0x1002 => Some(Self::JoinCluster),
             0x1010 => Some(Self::FrameReady),
             0x1020 => Some(Self::RequestModeChange),
             0x1030 => Some(Self::ReleaseScanoutBuffer),
@@ -250,34 +252,55 @@ pub const MAX_MESSAGE_SIZE: usize = 256;
 // input (truncation, unknown enum discriminant, mismatched tag).
 // ----------------------------------------------------------------------------
 
-/// `RegisterCompositor` — compositor → driver. Carries the
-/// rendering-limb `cluster_id` (ADR-027 § Decision 1) so the driver
-/// can join the kernel-arbitrated cluster the compositor created at
-/// startup. Sender Principal (stamped by the kernel) is still the
-/// authorization for the driver-side bind; the cluster handle adds
-/// structural membership tracking on top.
+/// `RegisterCompositor` — compositor → driver. The tag alone: the
+/// kernel-stamped sender Principal is what the driver binds to.
 ///
-/// Layout: `[tag:4][cluster_id:8]` = 12 bytes.
-pub fn encode_register_compositor(buf: &mut [u8], cluster_id: u64) -> Option<usize> {
-    if buf.len() < 12 {
+/// Layout: `[tag:4]`. From 2026-05-07 to 2026-12-15 it also carried a
+/// cluster id, which the compositor had to mint before it knew the
+/// driver's Principal; [`encode_join_cluster`] carries it now.
+pub fn encode_register_compositor(buf: &mut [u8]) -> Option<usize> {
+    if buf.len() < 4 {
         return None;
     }
     buf[..4].copy_from_slice(&MsgTag::RegisterCompositor.as_u32().to_le_bytes());
+    Some(4)
+}
+
+/// `JoinCluster` — compositor → driver, after the pairing. Carries the
+/// id of the rendering-limb cluster (ADR-027) the compositor created
+/// once `WelcomeCompositor` told it the driver's Principal: a cluster
+/// names its members by Principal, and the kernel admits to the
+/// Scanout role only the Principal named for it. The driver answers by
+/// calling `SYS_CLUSTER_JOIN`; there is no reply message. A driver
+/// accepts this only from the compositor it is paired with.
+///
+/// Layout: `[tag:4][cluster_id:8]` = 12 bytes.
+//
+// Deferred: this message, and the compositor creating the cluster at
+//      all.
+// Why: ADR-027's design has the cluster declared ahead of its members
+//      and joined by policy and role; the boot manifest does not
+//      declare clusters yet, so the compositor creates one and passes
+//      its id by hand.
+// Revisit when: the boot manifest declares clusters (ADR-027
+//      § Divergence 3).
+pub fn encode_join_cluster(buf: &mut [u8], cluster_id: u64) -> Option<usize> {
+    if buf.len() < 12 {
+        return None;
+    }
+    buf[..4].copy_from_slice(&MsgTag::JoinCluster.as_u32().to_le_bytes());
     buf[4..12].copy_from_slice(&cluster_id.to_le_bytes());
     Some(12)
 }
 
-/// Decode a `RegisterCompositor` message and extract the
-/// rendering-limb `cluster_id`.
-///
-/// Returns the `cluster_id` on success; `None` if the buffer is too
-/// short or the tag mismatches.
-pub fn decode_register_compositor(buf: &[u8]) -> Option<u64> {
+/// Decode a `JoinCluster` message. `None` if the buffer is too short
+/// or the tag is another message's.
+pub fn decode_join_cluster(buf: &[u8]) -> Option<u64> {
     if buf.len() < 12 {
         return None;
     }
     let tag = u32::from_le_bytes(buf[0..4].try_into().ok()?);
-    if tag != MsgTag::RegisterCompositor.as_u32() {
+    if tag != MsgTag::JoinCluster.as_u32() {
         return None;
     }
     Some(u64::from_le_bytes(buf[4..12].try_into().ok()?))
@@ -517,14 +540,35 @@ mod tests {
     }
 
     #[test]
-    fn register_compositor_roundtrip() {
+    fn register_compositor_is_the_tag_alone() {
         let mut buf = [0u8; 16];
-        let cluster_id = 0x0123_4567_89AB_CDEF;
-        let n = encode_register_compositor(&mut buf, cluster_id).unwrap();
-        assert_eq!(n, 12);
+        let n = encode_register_compositor(&mut buf).unwrap();
+        assert_eq!(n, 4);
         assert_eq!(MsgTag::from_u32(u32::from_le_bytes(buf[0..4].try_into().unwrap())),
                    Some(MsgTag::RegisterCompositor));
-        assert_eq!(decode_register_compositor(&buf[..n]), Some(cluster_id));
+        assert_eq!(encode_register_compositor(&mut buf[..3]), None);
+    }
+
+    #[test]
+    fn join_cluster_roundtrip() {
+        let mut buf = [0u8; 16];
+        let cluster_id = 0x0123_4567_89AB_CDEF;
+        let n = encode_join_cluster(&mut buf, cluster_id).unwrap();
+        assert_eq!(n, 12);
+        assert_eq!(MsgTag::from_u32(u32::from_le_bytes(buf[0..4].try_into().unwrap())),
+                   Some(MsgTag::JoinCluster));
+        assert_eq!(decode_join_cluster(&buf[..n]), Some(cluster_id));
+    }
+
+    #[test]
+    fn join_cluster_refuses_a_short_buffer_and_another_tag() {
+        let mut buf = [0u8; 16];
+        assert_eq!(encode_join_cluster(&mut buf[..11], 7), None);
+        let n = encode_join_cluster(&mut buf, 7).unwrap();
+        assert_eq!(decode_join_cluster(&buf[..n - 1]), None);
+        // A RegisterCompositor padded to the same length is not a JoinCluster.
+        buf[..4].copy_from_slice(&MsgTag::RegisterCompositor.as_u32().to_le_bytes());
+        assert_eq!(decode_join_cluster(&buf[..n]), None);
     }
 
     #[test]
