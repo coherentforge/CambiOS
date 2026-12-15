@@ -182,6 +182,10 @@ There are exactly two paths:
 
 2. **Delegation** — A process that holds a capability with `delegate = true` can grant a subset of its rights to another process. You cannot delegate more rights than you hold. You cannot delegate without the delegate right.
 
+### The Reply Right
+
+A send is also admitted to an ordinary endpoint whose current registrant has written to the sender ([ADR-005](adr/005-ipc-primitives-control-and-bulk.md)). The kernel records this when the message is enqueued, in the process that holds the receiving endpoint, for the endpoint the kernel wrote as the message's `from`. It is not a capability: it is not in the table, cannot be delegated, and admits nothing but a send to that one endpoint. It is cleared in every process when that endpoint's registrant exits or is replaced, and a new process has none. The kernel's own messages record nothing, and the four endpoints with the kernel at one end are never reached by it.
+
 ### What Prevents Forgery
 
 - `ProcessCapabilities` is a struct in `capability.rs` with all internal fields private. No public constructor — only `CapabilityManager` methods can create or mutate instances.

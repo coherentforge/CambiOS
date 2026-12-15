@@ -13,6 +13,9 @@ pub mod cluster;
 pub mod cluster_policy;
 pub mod endpoint_reservation;
 pub mod interceptor;
+pub mod kernel_endpoint;
+
+pub use kernel_endpoint::KernelEndpoint;
 
 extern crate alloc;
 use alloc::boxed::Box;
@@ -34,6 +37,23 @@ use interceptor::IpcInterceptor as _;
 /// array becomes a contention point at higher process counts; eventually this
 /// should track `config::num_slots()` the same way. See docs/ASSUMPTIONS.md.
 pub const MAX_ENDPOINTS: usize = 64;
+
+/// ARCHITECTURAL: the four endpoints with the kernel at one end (ADR-002
+/// § Mandatory Enforcement), each id taken from the module that owns it:
+/// the policy pair from `crate::policy`, the block pair from
+/// `cambios-blk-proto`, which the drivers share. Not numbers of this
+/// module's choosing; [`KernelEndpoint::of`] classifies against them.
+pub const KERNEL_ENDPOINT_IDS: kernel_endpoint::KernelEndpointIds =
+    kernel_endpoint::KernelEndpointIds {
+        policy_query: crate::policy::POLICY_QUERY_ENDPOINT,
+        policy_reply: crate::policy::POLICY_RESP_ENDPOINT,
+        block_command: cambios_blk_proto::BLK_KERNEL_CMD_ENDPOINT,
+        block_reply: cambios_blk_proto::BLK_KERNEL_RESP_ENDPOINT,
+    };
+
+// Four distinct endpoint ids, none of them 0: a clash would give one
+// endpoint two gates and leave another with none.
+const _: () = assert!(KERNEL_ENDPOINT_IDS.well_formed(MAX_ENDPOINTS));
 
 /// Message endpoint identifier
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -834,21 +854,32 @@ impl IpcManager {
     /// it, and so nothing sent there could ever be received. A service
     /// that answers a message whose `from` is 0 is told there is nobody
     /// to answer.
+    ///
+    /// The capability check is `CapabilityManager::verify_send`: an
+    /// endpoint with the kernel at one end is refused here whatever the
+    /// sender holds (those have their own gates in `handle_write`, which
+    /// never routes them to this function); for any other endpoint the
+    /// sender needs a send grant or the reply right. After the enqueue,
+    /// the receiving endpoint's registrant gains the right to answer
+    /// `from` (`CapabilityManager::note_user_enqueue`). This is the only
+    /// path that records a reply right, and the kernel's own sends do not
+    /// take it.
     pub fn send_message_with_capability(
         &mut self,
         from_process: ProcessId,
         endpoint: EndpointId,
         from: capability::FromEndpoint,
         payload: &[u8],
-        cap_mgr: &capability::CapabilityManager,
+        cap_mgr: &mut capability::CapabilityManager,
     ) -> Result<(), IpcError> {
         if endpoint == capability::FromEndpoint::NONE.endpoint() {
             return Err(IpcError::EndpointNotFound);
         }
 
-        // Layer 1: Capability check
+        // Layer 1: Capability check (kernel-endpoint gate, then grant or
+        // reply right)
         cap_mgr
-            .verify_access(from_process, endpoint, CapabilityRights::SEND_ONLY)
+            .verify_send(from_process, endpoint)
             .map_err(|_| IpcError::PermissionDenied)?;
 
         // Stamp sender identity (unforgeable — kernel sets this, never user code)
@@ -868,7 +899,13 @@ impl IpcManager {
         }
 
         // Perform the send
-        self.send_message(endpoint, msg)
+        self.send_message(endpoint, msg)?;
+
+        // The message is in the queue: whoever holds `endpoint` may now
+        // answer `from`. Only after a successful enqueue, so a refused or
+        // dropped send grants nothing.
+        let _ = cap_mgr.note_user_enqueue(from_process, from, endpoint);
+        Ok(())
     }
 
     /// Receive a message with capability enforcement and interceptor check.
@@ -1506,7 +1543,7 @@ mod tests {
         let _bound = cap_mgr.bind_principal(proc_id, principal).unwrap();
 
         // Send a message through the capability-checked path
-        mgr.send_message_with_capability(proc_id, endpoint, capability::FromEndpoint::NONE, b"x", &cap_mgr)
+        mgr.send_message_with_capability(proc_id, endpoint, capability::FromEndpoint::NONE, b"x", &mut cap_mgr)
             .unwrap();
 
         // Verify: the received message is stamped with the bound Principal
@@ -1519,7 +1556,8 @@ mod tests {
     fn test_send_with_capability_stamps_every_endpoint_as_the_process() {
         // The user-write path never produces a kernel-origin message, on
         // any endpoint id: closure 2 of identity.md's forgery argument at
-        // the IPC layer (the dispatcher adds the KernelEndpoint refusals).
+        // the IPC layer. On the four endpoints with the kernel at one end
+        // it produces no message at all, whatever the sender holds.
         use crate::ipc::capability::CapabilityManager;
 
         let mut mgr = IpcManager::new();
@@ -1534,8 +1572,15 @@ mod tests {
             cap_mgr.grant_capability(proc_id, endpoint, CapabilityRights::FULL).unwrap();
             // The interceptor's no-self-send rule does not apply: no
             // interceptor is installed on a test manager.
-            mgr.send_message_with_capability(proc_id, endpoint, capability::FromEndpoint::NONE, b"x", &cap_mgr)
-                .unwrap();
+            let sent = mgr.send_message_with_capability(
+                proc_id, endpoint, capability::FromEndpoint::NONE, b"x", &mut cap_mgr,
+            );
+            if !KernelEndpoint::of(ep).is_ordinary() {
+                assert_eq!(sent, Err(IpcError::PermissionDenied), "endpoint {ep}");
+                assert!(!mgr.has_message(endpoint), "endpoint {ep}");
+                continue;
+            }
+            sent.unwrap();
             let received = mgr.recv_message(endpoint).unwrap();
             assert_eq!(received.sender(), Sender::Process(principal), "endpoint {ep}");
             assert_ne!(received.sender().wire(), cambios_abi::KERNEL_ORIGIN_SENDER);
@@ -1561,7 +1606,7 @@ mod tests {
 
         assert_eq!(
             mgr.send_message_with_capability(
-                proc_id, EndpointId(0), capability::FromEndpoint::NONE, b"x", &cap_mgr,
+                proc_id, EndpointId(0), capability::FromEndpoint::NONE, b"x", &mut cap_mgr,
             ),
             Err(IpcError::EndpointNotFound),
         );
@@ -1587,18 +1632,18 @@ mod tests {
 
         // No endpoint registered: 0, not the process slot (7).
         let from = cap_mgr.sender_endpoint(sender, None).unwrap();
-        mgr.send_message_with_capability(sender, dest, from, b"a", &cap_mgr).unwrap();
+        mgr.send_message_with_capability(sender, dest, from, b"a", &mut cap_mgr).unwrap();
         assert_eq!(mgr.recv_message(dest).unwrap().from, EndpointId(0));
 
         cap_mgr.register_endpoint(sender, EndpointId(40), None).unwrap();
         cap_mgr.register_endpoint(sender, EndpointId(41), None).unwrap();
 
         let from = cap_mgr.sender_endpoint(sender, None).unwrap();
-        mgr.send_message_with_capability(sender, dest, from, b"b", &cap_mgr).unwrap();
+        mgr.send_message_with_capability(sender, dest, from, b"b", &mut cap_mgr).unwrap();
         assert_eq!(mgr.recv_message(dest).unwrap().from, EndpointId(40));
 
         let from = cap_mgr.sender_endpoint(sender, Some(EndpointId(41))).unwrap();
-        mgr.send_message_with_capability(sender, dest, from, b"c", &cap_mgr).unwrap();
+        mgr.send_message_with_capability(sender, dest, from, b"c", &mut cap_mgr).unwrap();
         assert_eq!(mgr.recv_message(dest).unwrap().from, EndpointId(41));
     }
 
@@ -1666,10 +1711,188 @@ mod tests {
 
         // No Principal bound: there is no anonymous message to send.
         assert_eq!(
-            mgr.send_message_with_capability(proc_id, endpoint, capability::FromEndpoint::NONE, b"x", &cap_mgr),
+            mgr.send_message_with_capability(proc_id, endpoint, capability::FromEndpoint::NONE, b"x", &mut cap_mgr),
             Err(IpcError::PermissionDenied),
         );
         assert!(!mgr.has_message(endpoint));
+    }
+
+    /// A client (slot 1) that registered endpoint 40 and holds send on
+    /// the service's endpoint 41, and a service (slot 2) that registered
+    /// 41 and holds nothing on 40. Both have a Principal.
+    fn reply_pair() -> (
+        alloc::boxed::Box<capability::CapabilityManager>,
+        ProcessId,
+        ProcessId,
+        EndpointId,
+        EndpointId,
+    ) {
+        let mut cap_mgr = capability::CapabilityManager::new_for_test();
+        let client = ProcessId::new(1, 0);
+        let service = ProcessId::new(2, 0);
+        let client_endpoint = EndpointId(40);
+        let service_endpoint = EndpointId(41);
+        for (pid, aid) in [(client, [0x11; 32]), (service, [0x22; 32])] {
+            cap_mgr.register_process(pid).unwrap();
+            let _bound = cap_mgr.bind_principal(pid, Principal::from_aid(aid)).unwrap();
+        }
+        cap_mgr.register_endpoint(client, client_endpoint, None).unwrap();
+        cap_mgr.register_endpoint(service, service_endpoint, None).unwrap();
+        cap_mgr
+            .grant_capability(client, service_endpoint, CapabilityRights::SEND_ONLY)
+            .unwrap();
+        (cap_mgr, client, service, client_endpoint, service_endpoint)
+    }
+
+    #[test]
+    fn test_send_with_capability_lets_the_receiver_answer() {
+        // ADR-005 § 1: the service holds no grant on the client's
+        // endpoint. It may write there once the client has written to
+        // it, and not before.
+        let mut mgr = IpcManager::new();
+        let (mut cap_mgr, client, service, client_endpoint, service_endpoint) = reply_pair();
+
+        let service_from = cap_mgr.sender_endpoint(service, None).unwrap();
+        assert_eq!(
+            mgr.send_message_with_capability(service, client_endpoint, service_from, b"early", &mut cap_mgr),
+            Err(IpcError::PermissionDenied),
+        );
+        assert!(!mgr.has_message(client_endpoint));
+
+        let client_from = cap_mgr.sender_endpoint(client, None).unwrap();
+        mgr.send_message_with_capability(client, service_endpoint, client_from, b"request", &mut cap_mgr)
+            .unwrap();
+        let request = mgr
+            .recv_message_with_capability(service, service_endpoint, &cap_mgr)
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.from, client_endpoint);
+
+        // The service answers the endpoint the message named.
+        mgr.send_message_with_capability(service, request.from, service_from, b"reply", &mut cap_mgr)
+            .unwrap();
+        let reply = mgr
+            .recv_message_with_capability(client, client_endpoint, &cap_mgr)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.payload(), b"reply");
+        assert_eq!(reply.from, service_endpoint);
+
+        // The right is for that endpoint only.
+        assert_eq!(
+            mgr.send_message_with_capability(service, EndpointId(42), service_from, b"x", &mut cap_mgr),
+            Err(IpcError::PermissionDenied),
+        );
+    }
+
+    #[test]
+    fn test_send_with_capability_reply_right_ends_with_the_client() {
+        let mut mgr = IpcManager::new();
+        let (mut cap_mgr, client, service, client_endpoint, service_endpoint) = reply_pair();
+        let service_from = cap_mgr.sender_endpoint(service, None).unwrap();
+        let client_from = cap_mgr.sender_endpoint(client, None).unwrap();
+        mgr.send_message_with_capability(client, service_endpoint, client_from, b"request", &mut cap_mgr)
+            .unwrap();
+
+        // The client exits; another process registers its number.
+        cap_mgr.unregister_process(client).unwrap();
+        let next = ProcessId::new(3, 0);
+        cap_mgr.register_process(next).unwrap();
+        cap_mgr.register_endpoint(next, client_endpoint, None).unwrap();
+
+        // The service still has the request, and its answer goes nowhere.
+        assert_eq!(
+            mgr.send_message_with_capability(service, client_endpoint, service_from, b"reply", &mut cap_mgr),
+            Err(IpcError::PermissionDenied),
+        );
+        assert!(!mgr.has_message(client_endpoint));
+    }
+
+    #[test]
+    fn test_send_with_capability_grants_nothing_when_the_send_fails() {
+        // The reply right is recorded after the enqueue. A send that did
+        // not put a message in the queue leaves the receiver with none.
+        let (mut cap_mgr, client, service, client_endpoint, service_endpoint) = reply_pair();
+        let client_from = cap_mgr.sender_endpoint(client, None).unwrap();
+
+        // A full queue.
+        let mut mgr = IpcManager::new();
+        let filler = Principal::from_aid([0x77; 32]);
+        let mut queued = 0usize;
+        while mgr
+            .send_message(service_endpoint, Message::new(EndpointId(0), service_endpoint, filler))
+            .is_ok()
+        {
+            queued += 1;
+            assert!(queued <= 1024, "the queue never filled");
+        }
+        assert_eq!(
+            mgr.send_message_with_capability(client, service_endpoint, client_from, b"x", &mut cap_mgr),
+            Err(IpcError::QueueFull),
+        );
+        assert!(!cap_mgr.has_reply_right(service, client_endpoint));
+
+        // A payload that does not fit a message.
+        let mut mgr = IpcManager::new();
+        let oversized = [0u8; 4096];
+        assert!(mgr
+            .send_message_with_capability(client, service_endpoint, client_from, &oversized, &mut cap_mgr)
+            .is_err());
+        assert!(!mgr.has_message(service_endpoint));
+        assert!(!cap_mgr.has_reply_right(service, client_endpoint));
+
+        // A send the capability check refused: the client holds nothing
+        // on endpoint 42, which a third process registered.
+        let other = ProcessId::new(3, 0);
+        cap_mgr.register_process(other).unwrap();
+        cap_mgr.register_endpoint(other, EndpointId(42), None).unwrap();
+        assert_eq!(
+            mgr.send_message_with_capability(client, EndpointId(42), client_from, b"x", &mut cap_mgr),
+            Err(IpcError::PermissionDenied),
+        );
+        assert!(!cap_mgr.has_reply_right(other, client_endpoint));
+
+        // And a send that succeeds records it.
+        mgr.send_message_with_capability(client, service_endpoint, client_from, b"x", &mut cap_mgr)
+            .unwrap();
+        assert!(cap_mgr.has_reply_right(service, client_endpoint));
+    }
+
+    #[test]
+    fn test_send_with_capability_refuses_kernel_endpoints_to_a_reply_right_holder() {
+        // The policy service holds 22 and may name it as its `from`. No
+        // receiver gains a right to write to 22 by that, and a grant on
+        // any of the four endpoints admits nothing through this pipeline.
+        let mut mgr = IpcManager::new();
+        let (mut cap_mgr, client, service, client_endpoint, _service_endpoint) = reply_pair();
+        let ids = KERNEL_ENDPOINT_IDS;
+        cap_mgr
+            .register_endpoint(service, EndpointId(ids.policy_query), None)
+            .unwrap();
+        cap_mgr
+            .grant_capability(service, client_endpoint, CapabilityRights::SEND_ONLY)
+            .unwrap();
+        let from = cap_mgr
+            .sender_endpoint(service, Some(EndpointId(ids.policy_query)))
+            .unwrap();
+        mgr.send_message_with_capability(service, client_endpoint, from, b"x", &mut cap_mgr)
+            .unwrap();
+        assert!(!cap_mgr.has_reply_right(client, EndpointId(ids.policy_query)));
+
+        let client_from = cap_mgr.sender_endpoint(client, None).unwrap();
+        for kernel_endpoint in [ids.policy_query, ids.policy_reply, ids.block_command, ids.block_reply] {
+            let kernel_endpoint = EndpointId(kernel_endpoint);
+            cap_mgr
+                .grant_capability(client, kernel_endpoint, CapabilityRights::FULL)
+                .unwrap();
+            assert_eq!(
+                mgr.send_message_with_capability(client, kernel_endpoint, client_from, b"x", &mut cap_mgr),
+                Err(IpcError::PermissionDenied),
+                "endpoint {}",
+                kernel_endpoint.0,
+            );
+            assert!(!mgr.has_message(kernel_endpoint));
+        }
     }
 
     #[test]

@@ -178,6 +178,26 @@ pub mod ipc {
     // root sidesteps that while still letting callers use the expected
     // `crate::ipc::capability::...` import.
     pub use crate::_capability_src as capability;
+
+    // The endpoints with the kernel at one end: the kernel's own
+    // classification (`src/ipc/kernel_endpoint.rs`), included the same
+    // way, with ids inside this crate's eight-endpoint space. The send
+    // decision is over which ids are in the table, not over their
+    // values: 1, 2 and 3 stay ordinary, and 0 is "no endpoint".
+    pub use crate::_kernel_endpoint_src as kernel_endpoint;
+    pub use kernel_endpoint::KernelEndpoint;
+
+    /// Stand-in for the kernel's `KERNEL_ENDPOINT_IDS` (22, 23, 26, 25).
+    pub const KERNEL_ENDPOINT_IDS: kernel_endpoint::KernelEndpointIds =
+        kernel_endpoint::KernelEndpointIds {
+            policy_query: 4,
+            policy_reply: 5,
+            block_command: 6,
+            block_reply: 7,
+        };
+
+    // The same well-formedness the kernel asserts of its own ids.
+    const _: () = assert!(KERNEL_ENDPOINT_IDS.well_formed(MAX_ENDPOINTS));
 }
 
 // Proven kernel source, included verbatim. Declared at the crate root so
@@ -188,10 +208,15 @@ pub mod ipc {
 #[path = "../../../src/ipc/capability.rs"]
 pub mod _capability_src;
 
+// The kernel-endpoint classification `capability.rs` consults, included
+// verbatim for the same reason.
+#[path = "../../../src/ipc/kernel_endpoint.rs"]
+pub mod _kernel_endpoint_src;
+
 #[cfg(kani)]
 mod proofs {
     use super::ipc::capability::*;
-    use super::ipc::{CapabilityRights, EndpointId, ProcessId, MAX_ENDPOINTS};
+    use super::ipc::{CapabilityRights, EndpointId, KernelEndpoint, ProcessId, MAX_ENDPOINTS};
     extern crate alloc;
     use alloc::boxed::Box;
 
@@ -837,8 +862,9 @@ mod proofs {
     /// takes the AID comparison, whose 34-iteration bound on every loop
     /// made this harness 35 million solver variables.
     ///
-    /// Unwind covers: the `make_manager` init loop (3 iterations) and
-    /// the capability scans (one capability each).
+    /// Unwind covers: the `make_manager` init loop and the pass over the
+    /// process table in the registration (3 iterations each) and the
+    /// capability scans (one capability each).
     #[kani::proof]
     #[kani::unwind(5)]
     fn proof_receive_admits_only_the_registrant() {
@@ -972,6 +998,272 @@ mod proofs {
         // A process with no endpoint has no reply path, and says so.
         let none = mgr.sender_endpoint(bare, None);
         assert!(matches!(none, Ok(from) if from.is_none() && from.endpoint() == EndpointId(0)));
+    }
+
+    // ========================================================================
+    // Tier E — the send decision and the reply right
+    //
+    // ADR-005 § 1: a process may send to an endpoint its table grants
+    // send on, or to one whose current registrant has written to it. An
+    // endpoint with the kernel at one end is refused first, whatever is
+    // held (ADR-002 § Mandatory Enforcement).
+    //
+    // The invariant: P's reply right for E is set only if E's current
+    // registrant has enqueued a message to an endpoint P is the
+    // registrant of, since becoming E's registrant. The harnesses below
+    // are its three parts: only that enqueue sets it, a change of E's
+    // registrant clears it everywhere, and a process starts with none.
+    // ========================================================================
+
+    /// C-23 — the send decision is the kernel-endpoint gate, then a grant
+    /// or a reply right, and nothing else. A service holds one endpoint
+    /// and, possibly, a capability with any rights on any endpoint
+    /// (kernel endpoints included); a client holding another endpoint
+    /// has possibly written to the service. For every target endpoint id:
+    ///
+    /// - `verify_send` is `Ok` exactly when the target is not a kernel
+    ///   endpoint and the table grants send on it or the reply right for
+    ///   it is set;
+    /// - the basis reported is `Grant` exactly when the table grants it;
+    /// - every refusal is `AccessDenied`;
+    /// - no reply right is held for a kernel endpoint.
+    ///
+    /// Unwind covers: the `make_manager` init loop and the pass over the
+    /// process table in `register_endpoint` (2 iterations each) and the
+    /// capability scans (at most two capabilities).
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn proof_send_decision_is_the_gate_then_grant_or_reply_right() {
+        let mut mgr = make_manager(2);
+        let client = ProcessId::new(0, 0);
+        let service = ProcessId::new(1, 0);
+        mgr.register_process(client).unwrap();
+        mgr.register_process(service).unwrap();
+
+        let c: u32 = kani::any();
+        let s: u32 = kani::any();
+        kani::assume(c != 0 && (c as usize) < MAX_ENDPOINTS);
+        kani::assume(s != 0 && (s as usize) < MAX_ENDPOINTS);
+        kani::assume(c != s);
+        assert!(mgr.register_endpoint(client, EndpointId(c), None).is_ok());
+        assert!(mgr.register_endpoint(service, EndpointId(s), None).is_ok());
+
+        if kani::any() {
+            let granted: u32 = kani::any();
+            kani::assume((granted as usize) < MAX_ENDPOINTS);
+            let _ = mgr.grant_capability(service, EndpointId(granted), any_rights());
+        }
+        if kani::any() {
+            let from = mgr.sender_endpoint(client, None).unwrap();
+            let _ = mgr.note_user_enqueue(client, from, EndpointId(s));
+        }
+
+        let target = EndpointId(kani::any());
+        let ordinary = KernelEndpoint::of(target.0).is_ordinary();
+        let granted = mgr.verify_access(service, target, CapabilityRights::SEND_ONLY).is_ok();
+        let replying = mgr.has_reply_right(service, target);
+        match mgr.verify_send(service, target) {
+            Ok(basis) => {
+                assert!(ordinary && (granted || replying));
+                assert!(matches!(basis, SendBasis::Grant) == granted);
+            }
+            Err(e) => {
+                assert!(!ordinary || (!granted && !replying));
+                assert!(matches!(e, CapabilityError::AccessDenied));
+            }
+        }
+        assert!(!replying || ordinary);
+    }
+
+    /// C-23 — a reply right is set only by the enqueue the invariant
+    /// names, and that enqueue sets exactly one. Two processes each hold
+    /// an endpoint or none (any two distinct ids, kernel endpoints
+    /// included). The `from` is whatever the kernel computes for the
+    /// sender or for the other process, naming any endpoint or none; the
+    /// destination is any endpoint id. After `note_user_enqueue`:
+    ///
+    /// - a right was recorded exactly when `from` is an endpoint, the
+    ///   sender is its registrant, neither it nor the destination is a
+    ///   kernel endpoint, and the destination has a registrant;
+    /// - it was recorded in that registrant, for `from`;
+    /// - neither process holds any other reply right (the frame
+    ///   condition, from a state with none set).
+    ///
+    /// Unwind covers: the `make_manager` init loop and the pass over the
+    /// process table in `register_endpoint` (2 iterations each) and the
+    /// capability scans (at most one capability each).
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn proof_reply_right_is_set_only_by_the_registrants_enqueue() {
+        let mut mgr = make_manager(2);
+        let sender = ProcessId::new(0, 0);
+        let receiver = ProcessId::new(1, 0);
+        mgr.register_process(sender).unwrap();
+        mgr.register_process(receiver).unwrap();
+
+        let s: u32 = kani::any();
+        let r: u32 = kani::any();
+        kani::assume(s != 0 && (s as usize) < MAX_ENDPOINTS);
+        kani::assume(r != 0 && (r as usize) < MAX_ENDPOINTS);
+        kani::assume(s != r);
+        if kani::any() {
+            assert!(mgr.register_endpoint(sender, EndpointId(s), None).is_ok());
+        }
+        if kani::any() {
+            assert!(mgr.register_endpoint(receiver, EndpointId(r), None).is_ok());
+        }
+
+        // The recording step does not rest on its caller passing the
+        // sender's own `from`: it is handed another process's too.
+        let from_owner = if kani::any() { sender } else { receiver };
+        let named = if kani::any() { Some(EndpointId(kani::any())) } else { None };
+        let from = match mgr.sender_endpoint(from_owner, named) {
+            Ok(from) => from,
+            Err(_) => FromEndpoint::NONE,
+        };
+        let to = EndpointId(kani::any());
+
+        let recorded = mgr.note_user_enqueue(sender, from, to);
+
+        let reply_to = from.endpoint();
+        let qualifies = !from.is_none()
+            && mgr.endpoint_registrant(reply_to) == EndpointRegistrant::Held(sender)
+            && KernelEndpoint::of(reply_to.0).is_ordinary()
+            && KernelEndpoint::of(to.0).is_ordinary();
+        match recorded {
+            Some(holder) => {
+                assert!(qualifies);
+                assert!(mgr.endpoint_registrant(to) == EndpointRegistrant::Held(holder));
+                assert!(mgr.has_reply_right(holder, reply_to));
+            }
+            None => {
+                assert!(!qualifies || mgr.endpoint_registrant(to) == EndpointRegistrant::Free);
+            }
+        }
+
+        // Frame: that one right and no other, in either process.
+        let who = if kani::any() { sender } else { receiver };
+        let which = EndpointId(kani::any());
+        let is_the_recorded_one = recorded == Some(who) && which == reply_to;
+        assert!(mgr.has_reply_right(who, which) == is_the_recorded_one);
+    }
+
+    /// C-23 — a reply right ends when the endpoint's registrant exits,
+    /// and a process starts with none. A client and a service each hold
+    /// an ordinary endpoint and have written to each other, so each
+    /// holds the right to answer the other. Once the client is
+    /// unregistered: the service holds no reply right for the client's
+    /// endpoint and its send there is refused. The client's slot is then
+    /// given to a new process: for every endpoint id the new process
+    /// holds no reply right and its send is refused, and the old id
+    /// holds none.
+    ///
+    /// Unwind covers: `unregister_process`'s pass over the registrant
+    /// table (this crate's `MAX_ENDPOINTS` = 8 iterations).
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn proof_reply_right_ends_when_the_registrant_exits() {
+        let mut mgr = make_manager(2);
+        let client = ProcessId::new(0, 0);
+        let service = ProcessId::new(1, 0);
+        mgr.register_process(client).unwrap();
+        mgr.register_process(service).unwrap();
+
+        let c: u32 = kani::any();
+        let s: u32 = kani::any();
+        kani::assume((c as usize) < MAX_ENDPOINTS && (s as usize) < MAX_ENDPOINTS);
+        kani::assume(c != 0 && s != 0 && c != s);
+        kani::assume(KernelEndpoint::of(c).is_ordinary() && KernelEndpoint::of(s).is_ordinary());
+        let (client_ep, service_ep) = (EndpointId(c), EndpointId(s));
+        assert!(mgr.register_endpoint(client, client_ep, None).is_ok());
+        assert!(mgr.register_endpoint(service, service_ep, None).is_ok());
+
+        let from = mgr.sender_endpoint(client, None).unwrap();
+        assert!(mgr.note_user_enqueue(client, from, service_ep) == Some(service));
+        let from = mgr.sender_endpoint(service, None).unwrap();
+        assert!(mgr.note_user_enqueue(service, from, client_ep) == Some(client));
+        assert!(matches!(mgr.verify_send(service, client_ep), Ok(SendBasis::ReplyRight)));
+        assert!(mgr.has_reply_right(client, service_ep));
+
+        assert!(mgr.unregister_process(client).is_ok());
+
+        assert!(!mgr.has_reply_right(service, client_ep));
+        assert!(mgr.verify_send(service, client_ep).is_err());
+
+        // The slot's next process inherits nothing.
+        let reborn = ProcessId::new(client.slot(), client.generation() + 1);
+        mgr.register_process(reborn).unwrap();
+        let which = EndpointId(kani::any());
+        assert!(!mgr.has_reply_right(reborn, which));
+        assert!(mgr.verify_send(reborn, which).is_err());
+        assert!(!mgr.has_reply_right(client, which));
+    }
+
+    /// C-23 — a reply right ends when the endpoint's registrant is
+    /// replaced. An endpoint is held by one process and taken over by a
+    /// second (a restarted service whose predecessor is not reaped yet);
+    /// the first and a service had written to each other. After the
+    /// takeover: no process holds a reply right for the endpoint, the
+    /// replaced process holds no reply right at all (it earned its own
+    /// through the endpoint it lost), the new registrant holds none, and
+    /// the service's send to the endpoint is refused until the new
+    /// registrant writes to it.
+    ///
+    /// The takeover enters at the effect step
+    /// (`install_registrant_for_proof`), for the reason given at
+    /// `proof_receive_admits_only_the_registrant`. Who the decision step
+    /// admits to a held endpoint is
+    /// `proof_reserved_endpoint_admits_only_its_aid` and
+    /// `proof_unreserved_endpoint_admits_one_registrant`.
+    ///
+    /// Unwind covers: the `make_manager` init loop and the pass over the
+    /// process table in the registration (3 iterations each) and the
+    /// capability scans (one capability each).
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_reply_right_ends_when_the_registrant_is_replaced() {
+        let mut mgr = make_manager(3);
+        let old = ProcessId::new(0, 0);
+        let new = ProcessId::new(1, 0);
+        let service = ProcessId::new(2, 0);
+        mgr.register_process(old).unwrap();
+        mgr.register_process(new).unwrap();
+        mgr.register_process(service).unwrap();
+
+        let e: u32 = kani::any();
+        let s: u32 = kani::any();
+        kani::assume((e as usize) < MAX_ENDPOINTS && (s as usize) < MAX_ENDPOINTS);
+        kani::assume(e != 0 && s != 0 && e != s);
+        kani::assume(KernelEndpoint::of(e).is_ordinary() && KernelEndpoint::of(s).is_ordinary());
+        let (reserved, service_ep) = (EndpointId(e), EndpointId(s));
+        assert!(mgr.register_endpoint(old, reserved, None).is_ok());
+        assert!(mgr.register_endpoint(service, service_ep, None).is_ok());
+
+        let from = mgr.sender_endpoint(old, None).unwrap();
+        assert!(mgr.note_user_enqueue(old, from, service_ep) == Some(service));
+        let from = mgr.sender_endpoint(service, None).unwrap();
+        assert!(mgr.note_user_enqueue(service, from, reserved) == Some(old));
+        assert!(mgr.has_reply_right(service, reserved));
+        assert!(mgr.has_reply_right(old, service_ep));
+
+        assert!(mgr.install_registrant_for_proof(new, reserved).is_ok());
+        assert!(mgr.endpoint_registrant(reserved) == EndpointRegistrant::Held(new));
+
+        let who = match kani::any::<u8>() % 3 {
+            0 => old,
+            1 => new,
+            _ => service,
+        };
+        assert!(!mgr.has_reply_right(who, reserved));
+        let which = EndpointId(kani::any());
+        assert!(!mgr.has_reply_right(old, which));
+        assert!(!mgr.has_reply_right(new, which));
+        assert!(mgr.verify_send(service, reserved).is_err());
+
+        // The new registrant earns the service's answer by writing to it.
+        let from = mgr.sender_endpoint(new, None).unwrap();
+        assert!(mgr.note_user_enqueue(new, from, service_ep) == Some(service));
+        assert!(matches!(mgr.verify_send(service, reserved), Ok(SendBasis::ReplyRight)));
     }
 
     // ------------------------------------------------------------------------

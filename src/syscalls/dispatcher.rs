@@ -165,45 +165,11 @@ impl core::fmt::Display for Latin1<'_> {
     }
 }
 
-/// The endpoints with the kernel at one end, and what `handle_write` does
-/// with a user write to each. ADR-002 § Mandatory Enforcement: this is the
-/// whole list. A new endpoint with the kernel at one end is a new variant
-/// here, and the exhaustive match in `handle_write` will not compile until
-/// it is given a gate or a refusal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum KernelEndpoint {
-    /// User to user: the ordinary capability pipeline.
-    Ordinary,
-    /// Policy queries (ADR-006). Kernel-origin: the kernel is the only
-    /// legitimate sender, so a user write is refused.
-    PolicyQuery,
-    /// Block-driver commands (`cambios-blk-proto`). Kernel-origin.
-    BlockCommand,
-    /// Policy decisions. Kernel-consumed: admitted only from the process
-    /// spawn identified as the policy service.
-    PolicyReply,
-    /// Block-driver replies. Kernel-consumed: admitted only from a process
-    /// bound to the endpoint's manifest reservation owner (ADR-018).
-    BlockReply,
-}
-
-impl KernelEndpoint {
-    fn of(endpoint_id: u32) -> Self {
-        match endpoint_id {
-            crate::policy::POLICY_QUERY_ENDPOINT => Self::PolicyQuery,
-            cambios_blk_proto::BLK_KERNEL_CMD_ENDPOINT => Self::BlockCommand,
-            crate::policy::POLICY_RESP_ENDPOINT => Self::PolicyReply,
-            cambios_blk_proto::BLK_KERNEL_RESP_ENDPOINT => Self::BlockReply,
-            _ => Self::Ordinary,
-        }
-    }
-
-    /// The kernel sends here and a user process receives. The kernel's
-    /// sends go to `SHARDED_IPC`, so the receive paths consult it too.
-    fn is_kernel_origin(self) -> bool {
-        matches!(self, Self::PolicyQuery | Self::BlockCommand)
-    }
-}
+// The endpoints with the kernel at one end, and what `handle_write` does
+// with a user write to each: `crate::ipc::kernel_endpoint`. It lives
+// beside the capability table because the table's own send decision
+// refuses the same four (`CapabilityManager::verify_send`).
+use crate::ipc::KernelEndpoint;
 
 // ============================================================================
 // Refusals
@@ -700,10 +666,13 @@ impl SyscallDispatcher {
 
         // Lock ordering: IPC_MANAGER(3) → CAPABILITY_MANAGER(4)
         let mut ipc_guard = crate::IPC_MANAGER.lock();
-        let cap_guard = crate::CAPABILITY_MANAGER.lock();
+        let mut cap_guard = crate::CAPABILITY_MANAGER.lock();
 
         let ipc_mgr = ipc_guard.as_mut().ok_or(SyscallError::InvalidArg)?;
-        let cap_mgr = cap_guard.as_ref().ok_or_else(|| deny(ctx))?;
+        // Mutable: a successful enqueue records the receiver's right to
+        // answer `from` (the reply right, ADR-005 § 1), in the same lock
+        // hold as the decision and the choice of `from`.
+        let cap_mgr = cap_guard.as_mut().ok_or_else(|| deny(ctx))?;
 
         // `from` is the kernel's to write: one of the sender's own
         // registered endpoints (the one it named, else its first), or
@@ -5011,38 +4980,6 @@ mod tests {
             SyscallDispatcher::handle_write(args(16, 0x1000, 257), &ctx),
             Err(SyscallError::InvalidArg),
         );
-    }
-
-    #[test]
-    fn kernel_endpoint_table_is_exactly_the_four() {
-        // ADR-002 § Mandatory Enforcement names four endpoints with the
-        // kernel at one end. Every other endpoint id is ordinary.
-        use KernelEndpoint::*;
-        let mut origin = [0u32; 2];
-        let mut consumed = [0u32; 2];
-        let (mut no, mut nc) = (0usize, 0usize);
-        for ep in 0..crate::ipc::MAX_ENDPOINTS as u32 {
-            match KernelEndpoint::of(ep) {
-                Ordinary => {}
-                PolicyQuery | BlockCommand => {
-                    assert!(no < origin.len(), "more than two kernel-origin endpoints");
-                    origin[no] = ep;
-                    no += 1;
-                }
-                PolicyReply | BlockReply => {
-                    assert!(nc < consumed.len(), "more than two kernel-consumed endpoints");
-                    consumed[nc] = ep;
-                    nc += 1;
-                }
-            }
-        }
-        assert_eq!((no, nc), (2, 2));
-        assert_eq!(origin, [crate::policy::POLICY_QUERY_ENDPOINT, cambios_blk_proto::BLK_KERNEL_CMD_ENDPOINT]);
-        assert_eq!(consumed, [crate::policy::POLICY_RESP_ENDPOINT, cambios_blk_proto::BLK_KERNEL_RESP_ENDPOINT]);
-        assert!(KernelEndpoint::of(crate::policy::POLICY_QUERY_ENDPOINT).is_kernel_origin());
-        assert!(KernelEndpoint::of(cambios_blk_proto::BLK_KERNEL_CMD_ENDPOINT).is_kernel_origin());
-        assert!(!KernelEndpoint::of(crate::policy::POLICY_RESP_ENDPOINT).is_kernel_origin());
-        assert!(!KernelEndpoint::of(cambios_blk_proto::BLK_KERNEL_RESP_ENDPOINT).is_kernel_origin());
     }
 
     #[test]

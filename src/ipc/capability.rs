@@ -6,7 +6,7 @@
 //! Enforces fine-grained access control for IPC operations.
 //! Each process holds capabilities that grant rights to communicate with endpoints.
 
-use crate::ipc::{ProcessId, EndpointId, CapabilityRights, Principal, MAX_ENDPOINTS};
+use crate::ipc::{ProcessId, EndpointId, CapabilityRights, KernelEndpoint, Principal, MAX_ENDPOINTS};
 extern crate alloc;
 use alloc::boxed::Box;
 use core::fmt;
@@ -181,6 +181,18 @@ pub struct ProcessCapabilities {
     /// [`CapabilityManager::sender_endpoint`], which also checks that the
     /// process is still that endpoint's registrant.
     first_endpoint: Option<EndpointId>,
+    /// Reply rights (ADR-005 § 1): the endpoints this process may send to
+    /// without a send grant, because each one's registrant has written to
+    /// an endpoint this process holds.
+    ///
+    /// Invariant, kept by `CapabilityManager`: the bit for endpoint E is
+    /// set only if E's current registrant has enqueued a message to an
+    /// endpoint this process was the registrant of, since becoming E's
+    /// registrant. [`CapabilityManager::note_user_enqueue`] is the only
+    /// writer that sets a bit; every change of an endpoint's registrant
+    /// clears that endpoint's bit in every process. Empty in a new table,
+    /// so it is not inherited and does not survive slot reuse.
+    reply_rights: EndpointSet,
     /// System capability: can this process create new processes?
     /// ADR-008 § Migration Path. Checked at process-creation call sites
     /// before invoking `ProcessTable::create_process`.
@@ -238,6 +250,7 @@ impl ProcessCapabilities {
             count: 0,
             principal: None,
             first_endpoint: None,
+            reply_rights: EndpointSet::EMPTY,
             create_process: false,
             create_channel: false,
             legacy_port_io: false,
@@ -523,6 +536,16 @@ impl FromEndpoint {
     }
 }
 
+/// Why [`CapabilityManager::verify_send`] allowed a send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendBasis {
+    /// The sender's capability table grants send on the endpoint.
+    Grant,
+    /// The endpoint's registrant has written to the sender (ADR-005 § 1,
+    /// the reply right).
+    ReplyRight,
+}
+
 /// ARCHITECTURAL: words in an [`EndpointSet`], one bit per endpoint.
 /// Derived from `MAX_ENDPOINTS`, not a bound of its own: the set grows
 /// when the endpoint space does.
@@ -572,9 +595,30 @@ impl EndpointSet {
         }
     }
 
-    /// Whether the set has no members.
+    /// Whether the set has no members. Bounded by `ENDPOINT_SET_WORDS`.
+    ///
+    /// This and [`Self::subtract`] index the words in a counted loop.
+    /// The iterator-adapter forms (`all`, `zip`) do the same work and
+    /// cost the capability proofs about twice the solver state for
+    /// every registration a harness performs (measured 2026-12-15).
     pub fn is_empty(&self) -> bool {
-        self.0.iter().all(|word| *word == 0)
+        let mut word = 0;
+        while word < ENDPOINT_SET_WORDS {
+            if self.0[word] != 0 {
+                return false;
+            }
+            word += 1;
+        }
+        true
+    }
+
+    /// Remove every member of `other`. Bounded by `ENDPOINT_SET_WORDS`.
+    pub fn subtract(&mut self, other: &EndpointSet) {
+        let mut word = 0;
+        while word < ENDPOINT_SET_WORDS {
+            self.0[word] &= !other.0[word];
+            word += 1;
+        }
     }
 
     /// The members in ascending order. Bounded by `MAX_ENDPOINTS`.
@@ -748,7 +792,28 @@ impl CapabilityManager {
                 freed.insert(EndpointId(index as u32));
             }
         }
+        // Each freed endpoint has lost its registrant: nobody keeps a
+        // right to answer a process that is gone, so the next process to
+        // register one of these numbers is not written to by services its
+        // predecessor spoke to.
+        self.drop_reply_rights_to(&freed);
         Ok(freed)
+    }
+
+    /// Clear, in every process, the reply right for each endpoint in
+    /// `endpoints`. Called whenever those endpoints' registrant changes.
+    /// One pass over the process table, bounded by its length.
+    fn drop_reply_rights_to(&mut self, endpoints: &EndpointSet) {
+        if endpoints.is_empty() {
+            return;
+        }
+        let mut slot = 0;
+        while slot < self.process_caps.len() {
+            if let Some(caps) = self.process_caps[slot].as_mut() {
+                caps.reply_rights.subtract(endpoints);
+            }
+            slot += 1;
+        }
     }
 
     /// `SYS_REGISTER_ENDPOINT`'s decision and its effect, as one step.
@@ -837,8 +902,8 @@ impl CapabilityManager {
         Ok(())
     }
 
-    /// The effect half of [`Self::register_endpoint`]: the grant and the
-    /// registrant record. Called
+    /// The effect half of [`Self::register_endpoint`]: the grant, the
+    /// registrant record, and what a change of registrant ends. Called
     /// only after [`Self::registration_decision`] admitted the caller. On
     /// `Err` nothing changed: the record is written after the grant.
     fn install_registrant(
@@ -847,9 +912,9 @@ impl CapabilityManager {
         endpoint: EndpointId,
     ) -> Result<(), RegistrationError> {
         let index = endpoint.0 as usize;
-        if index >= self.registrants.len() {
+        let Some(record) = self.registrants.get(index).copied() else {
             return Err(RegistrationError::EndpointOutOfRange);
-        }
+        };
         let caps = self.lookup_mut(process_id).map_err(RegistrationError::Capability)?;
         // `grant` replaces an existing entry's rights, so the rights the
         // caller already holds on this endpoint are carried over here.
@@ -870,6 +935,25 @@ impl CapabilityManager {
             caps.first_endpoint = Some(endpoint);
         }
         self.registrants[index] = EndpointRegistrant::Held(process_id);
+
+        // A change of registrant ends every reply right to this endpoint:
+        // such a right says "the registrant wrote to me", and that was
+        // another process (or nobody). A repeat registration by the same
+        // process is not a change.
+        if record != EndpointRegistrant::Held(process_id) {
+            let mut changed = EndpointSet::EMPTY;
+            changed.insert(endpoint);
+            self.drop_reply_rights_to(&changed);
+            // A replaced registrant earned its own reply rights through
+            // endpoints it held, and which right came through which
+            // endpoint is not recorded. It has lost one of them, so it
+            // keeps none; it earns them again through what it still holds.
+            if let EndpointRegistrant::Held(replaced) = record {
+                if let Ok(replaced_caps) = self.lookup_mut(replaced) {
+                    replaced_caps.reply_rights = EndpointSet::EMPTY;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -935,6 +1019,88 @@ impl CapabilityManager {
             (false, None) => Ok(FromEndpoint::NONE),
             (false, Some(_)) => Err(CapabilityError::AccessDenied),
         }
+    }
+
+    /// Whether `sender` may send to `endpoint`, and on what basis. This is
+    /// the whole send decision the capability table makes, in order:
+    ///
+    /// 1. An endpoint with the kernel at one end is refused, whatever the
+    ///    sender holds. Those four are decided by their own gates
+    ///    (ADR-002 § Mandatory Enforcement) and are never reached by a
+    ///    grant or a reply right.
+    /// 2. For an ordinary endpoint: the table grants send on it
+    ///    ([`SendBasis::Grant`]), or the sender's reply right for it is
+    ///    set ([`SendBasis::ReplyRight`]). Neither is `AccessDenied`.
+    pub fn verify_send(
+        &self,
+        sender: ProcessId,
+        endpoint: EndpointId,
+    ) -> Result<SendBasis, CapabilityError> {
+        if !KernelEndpoint::of(endpoint.0).is_ordinary() {
+            return Err(CapabilityError::AccessDenied);
+        }
+        let caps = self.lookup(sender)?;
+        if caps.verify_access(endpoint, CapabilityRights::SEND_ONLY).is_ok() {
+            return Ok(SendBasis::Grant);
+        }
+        if caps.reply_rights.contains(endpoint) {
+            return Ok(SendBasis::ReplyRight);
+        }
+        Err(CapabilityError::AccessDenied)
+    }
+
+    /// Record that a message from `sender`, carrying `from`, was enqueued
+    /// on `to` by the user send path: the registrant of `to` gains the
+    /// right to send to `from`. Returns that process, or `None` when
+    /// nothing was recorded.
+    ///
+    /// Nothing is recorded, and nothing changes, when:
+    ///
+    /// - `from` is none: a sender with no endpoint has no reply path;
+    /// - `sender` is not the registrant of `from` (it cannot be, for a
+    ///   `from` that `sender_endpoint` produced under the same lock hold;
+    ///   checked here so the invariant does not rest on the caller);
+    /// - `from` or `to` has the kernel at one end: no reply right is ever
+    ///   held for those;
+    /// - `to` has no registrant: the sender has no answer coming until
+    ///   someone is there to give one.
+    ///
+    /// Set at enqueue, not at receive: at this moment the sender is alive
+    /// and is `from`'s registrant, and any later change of that registrant
+    /// clears the bit. A right set when the receiver reads the message
+    /// could name a process that registered the number after the sender
+    /// exited. The kernel's own sends (`send_from_kernel`) do not come
+    /// through here and grant nothing.
+    pub fn note_user_enqueue(
+        &mut self,
+        sender: ProcessId,
+        from: FromEndpoint,
+        to: EndpointId,
+    ) -> Option<ProcessId> {
+        if from.is_none() {
+            return None;
+        }
+        let reply_to = from.endpoint();
+        if self.endpoint_registrant(reply_to) != EndpointRegistrant::Held(sender) {
+            return None;
+        }
+        if !KernelEndpoint::of(reply_to.0).is_ordinary() || !KernelEndpoint::of(to.0).is_ordinary() {
+            return None;
+        }
+        let EndpointRegistrant::Held(receiver) = self.endpoint_registrant(to) else {
+            return None;
+        };
+        let caps = self.lookup_mut(receiver).ok()?;
+        caps.reply_rights.insert(reply_to);
+        Some(receiver)
+    }
+
+    /// Whether `process`'s reply right for `endpoint` is set. `false` for
+    /// a process that is not registered.
+    pub fn has_reply_right(&self, process: ProcessId, endpoint: EndpointId) -> bool {
+        self.lookup(process)
+            .map(|caps| caps.reply_rights.contains(endpoint))
+            .unwrap_or(false)
     }
 
     /// Whether `receiver` may take a message off `endpoint`'s queue: it
@@ -1313,6 +1479,10 @@ impl CapabilityManager {
         caps.set_wallclock = false;
         caps.create_cluster = false;
         caps.cluster_revoke = false;
+
+        // Reply rights are permission to send, like the grants above, and
+        // go with them.
+        caps.reply_rights = EndpointSet::EMPTY;
 
         Ok(count)
     }
@@ -2680,5 +2850,286 @@ mod tests {
             mgr.sender_endpoint(first, None),
             Err(CapabilityError::ProcessNotFound),
         );
+    }
+
+    // ========================================================================
+    // The reply right — verify_send(), note_user_enqueue().
+    // ADR-005 § 1: a process may answer the registrant that wrote to it.
+    // ========================================================================
+
+    const CLIENT_ENDPOINT: EndpointId = EndpointId(40);
+    const SERVICE_ENDPOINT: EndpointId = EndpointId(41);
+
+    /// A client holding `CLIENT_ENDPOINT` and send on `SERVICE_ENDPOINT`,
+    /// and a service holding `SERVICE_ENDPOINT` and nothing on the
+    /// client's endpoint: the shape every request/reply pair has once
+    /// manifest rows stop granting send on every endpoint.
+    fn reply_fixture() -> (Box<CapabilityManager>, ProcessId, ProcessId) {
+        let (mut mgr, client, service) = registration_fixture();
+        assert_eq!(mgr.register_endpoint(client, CLIENT_ENDPOINT, None), Ok(()));
+        assert_eq!(mgr.register_endpoint(service, SERVICE_ENDPOINT, None), Ok(()));
+        mgr.grant_capability(client, SERVICE_ENDPOINT, CapabilityRights::SEND_ONLY).unwrap();
+        (mgr, client, service)
+    }
+
+    /// The client's default `from`, as `SYS_WRITE` would compute it.
+    fn client_from(mgr: &CapabilityManager, client: ProcessId) -> FromEndpoint {
+        mgr.sender_endpoint(client, None).unwrap()
+    }
+
+    #[test]
+    fn test_reply_right_is_earned_by_a_message_from_the_registrant() {
+        let (mut mgr, client, service) = reply_fixture();
+
+        // Before the client writes, the service may not write to it.
+        assert_eq!(mgr.verify_send(service, CLIENT_ENDPOINT), Err(CapabilityError::AccessDenied));
+        assert!(!mgr.has_reply_right(service, CLIENT_ENDPOINT));
+
+        let from = client_from(&mgr, client);
+        assert_eq!(mgr.note_user_enqueue(client, from, SERVICE_ENDPOINT), Some(service));
+
+        assert_eq!(mgr.verify_send(service, CLIENT_ENDPOINT), Ok(SendBasis::ReplyRight));
+        assert!(mgr.has_reply_right(service, CLIENT_ENDPOINT));
+        // The right is for that endpoint and that process only.
+        assert_eq!(mgr.verify_send(service, EndpointId(42)), Err(CapabilityError::AccessDenied));
+        assert!(!mgr.has_reply_right(client, CLIENT_ENDPOINT));
+        assert!(!mgr.has_reply_right(client, SERVICE_ENDPOINT));
+        // The client sends on its grant, as before.
+        assert_eq!(mgr.verify_send(client, SERVICE_ENDPOINT), Ok(SendBasis::Grant));
+    }
+
+    #[test]
+    fn test_reply_right_is_not_a_capability() {
+        // It admits a send and nothing else: it is not in the table, so
+        // it cannot be delegated, it confers no receive, and a table
+        // check for send does not see it.
+        let (mut mgr, client, service) = reply_fixture();
+        let from = client_from(&mgr, client);
+        assert_eq!(mgr.note_user_enqueue(client, from, SERVICE_ENDPOINT), Some(service));
+
+        assert!(mgr.verify_access(service, CLIENT_ENDPOINT, CapabilityRights::SEND_ONLY).is_err());
+        assert!(mgr.verify_receive(service, CLIENT_ENDPOINT).is_err());
+        assert!(mgr
+            .delegate_capability(service, client, CLIENT_ENDPOINT, CapabilityRights::SEND_ONLY)
+            .is_err());
+    }
+
+    #[test]
+    fn test_send_reports_the_grant_when_both_hold() {
+        let (mut mgr, client, service) = reply_fixture();
+        mgr.grant_capability(service, CLIENT_ENDPOINT, CapabilityRights::SEND_ONLY).unwrap();
+        let from = client_from(&mgr, client);
+        assert_eq!(mgr.note_user_enqueue(client, from, SERVICE_ENDPOINT), Some(service));
+        assert_eq!(mgr.verify_send(service, CLIENT_ENDPOINT), Ok(SendBasis::Grant));
+    }
+
+    #[test]
+    fn test_no_reply_right_without_a_from() {
+        let (mut mgr, client, service) = reply_fixture();
+        assert_eq!(mgr.note_user_enqueue(client, FromEndpoint::NONE, SERVICE_ENDPOINT), None);
+        assert_eq!(
+            mgr.process_caps[service.slot() as usize].as_ref().unwrap().reply_rights,
+            EndpointSet::EMPTY,
+        );
+    }
+
+    #[test]
+    fn test_no_reply_right_for_an_endpoint_the_sender_does_not_hold() {
+        // `sender_endpoint` never produces such a `from`; the recording
+        // step refuses it anyway.
+        let (mut mgr, client, service) = reply_fixture();
+        // The service's own endpoint, and one nobody holds.
+        for forged in [SERVICE_ENDPOINT, EndpointId(42)] {
+            assert_eq!(mgr.note_user_enqueue(client, FromEndpoint(forged), SERVICE_ENDPOINT), None);
+        }
+        assert_eq!(
+            mgr.process_caps[service.slot() as usize].as_ref().unwrap().reply_rights,
+            EndpointSet::EMPTY,
+        );
+    }
+
+    #[test]
+    fn test_no_reply_right_when_nobody_holds_the_destination() {
+        let (mut mgr, client, service) = reply_fixture();
+        let from = client_from(&mgr, client);
+        let unheld = EndpointId(42);
+        assert_eq!(mgr.note_user_enqueue(client, from, unheld), None);
+        assert!(!mgr.has_reply_right(service, CLIENT_ENDPOINT));
+
+        // Whoever registers the number afterwards did not receive the
+        // message (a granted registration clears the queue) and has no
+        // right to answer it.
+        let late = ProcessId::new(3, 0);
+        mgr.register_process(late).unwrap();
+        assert_eq!(mgr.register_endpoint(late, unheld, None), Ok(()));
+        assert!(!mgr.has_reply_right(late, CLIENT_ENDPOINT));
+    }
+
+    #[test]
+    fn test_no_reply_right_through_a_kernel_endpoint() {
+        // The four endpoints with the kernel at one end are outside the
+        // rule in both directions.
+        let ids = crate::ipc::KERNEL_ENDPOINT_IDS;
+        for kernel_endpoint in [ids.policy_query, ids.policy_reply, ids.block_command, ids.block_reply] {
+            let kernel_endpoint = EndpointId(kernel_endpoint);
+
+            // A service that holds one (the policy service's 22) and
+            // names it as its `from` gives nobody a right to write there.
+            let (mut mgr, client, service) = reply_fixture();
+            assert_eq!(mgr.register_endpoint(service, kernel_endpoint, None), Ok(()));
+            assert_eq!(
+                mgr.note_user_enqueue(service, FromEndpoint(kernel_endpoint), CLIENT_ENDPOINT),
+                None,
+            );
+            assert!(!mgr.has_reply_right(client, kernel_endpoint));
+
+            // And a message enqueued on one gives its holder no right.
+            let from = client_from(&mgr, client);
+            assert_eq!(mgr.note_user_enqueue(client, from, kernel_endpoint), None);
+            assert!(!mgr.has_reply_right(service, CLIENT_ENDPOINT));
+        }
+    }
+
+    #[test]
+    fn test_send_to_a_kernel_endpoint_is_refused_whatever_is_held() {
+        let ids = crate::ipc::KERNEL_ENDPOINT_IDS;
+        for kernel_endpoint in [ids.policy_query, ids.policy_reply, ids.block_command, ids.block_reply] {
+            let kernel_endpoint = EndpointId(kernel_endpoint);
+            let (mut mgr, client, _service) = reply_fixture();
+            mgr.grant_capability(client, kernel_endpoint, CapabilityRights::FULL).unwrap();
+            // A bit that the recording step would never set.
+            mgr.process_caps[client.slot() as usize]
+                .as_mut()
+                .unwrap()
+                .reply_rights
+                .insert(kernel_endpoint);
+            assert_eq!(
+                mgr.verify_send(client, kernel_endpoint),
+                Err(CapabilityError::AccessDenied),
+                "endpoint {}",
+                kernel_endpoint.0,
+            );
+        }
+    }
+
+    #[test]
+    fn test_reply_right_ends_when_the_registrant_exits() {
+        let (mut mgr, client, service) = reply_fixture();
+        let from = client_from(&mgr, client);
+        assert_eq!(mgr.note_user_enqueue(client, from, SERVICE_ENDPOINT), Some(service));
+
+        mgr.unregister_process(client).unwrap();
+        assert!(!mgr.has_reply_right(service, CLIENT_ENDPOINT));
+        assert_eq!(mgr.verify_send(service, CLIENT_ENDPOINT), Err(CapabilityError::AccessDenied));
+
+        // The next process to register the number is not written to by
+        // a service its predecessor spoke to.
+        let next = ProcessId::new(3, 0);
+        mgr.register_process(next).unwrap();
+        assert_eq!(mgr.register_endpoint(next, CLIENT_ENDPOINT, None), Ok(()));
+        assert_eq!(mgr.verify_send(service, CLIENT_ENDPOINT), Err(CapabilityError::AccessDenied));
+    }
+
+    #[test]
+    fn test_reply_right_ends_when_the_registrant_is_replaced() {
+        // A reserved endpoint taken over by a second process of its AID:
+        // a change of registrant.
+        let mut mgr = CapabilityManager::new_for_test();
+        let old = ProcessId::new(1, 0);
+        let new = ProcessId::new(2, 0);
+        let service = ProcessId::new(3, 0);
+        let aid = [0x33; 32];
+        for pid in [old, new] {
+            mgr.register_process(pid).unwrap();
+            let _ = mgr.bind_principal(pid, Principal::from_public_key(aid)).unwrap();
+        }
+        mgr.register_process(service).unwrap();
+        let reserved = EndpointId(16);
+        assert_eq!(mgr.register_endpoint(old, reserved, Some(aid)), Ok(()));
+        assert_eq!(mgr.register_endpoint(service, SERVICE_ENDPOINT, None), Ok(()));
+
+        // Each writes to the other: the service may answer 16, and the
+        // old process may answer the service.
+        let from = mgr.sender_endpoint(old, None).unwrap();
+        assert_eq!(mgr.note_user_enqueue(old, from, SERVICE_ENDPOINT), Some(service));
+        let from = mgr.sender_endpoint(service, None).unwrap();
+        assert_eq!(mgr.note_user_enqueue(service, from, reserved), Some(old));
+        assert!(mgr.has_reply_right(service, reserved));
+        assert!(mgr.has_reply_right(old, SERVICE_ENDPOINT));
+
+        assert_eq!(mgr.register_endpoint(new, reserved, Some(aid)), Ok(()));
+
+        // The service's right named the old registrant: gone.
+        assert!(!mgr.has_reply_right(service, reserved));
+        // The old process earned its right through the endpoint it lost.
+        assert!(!mgr.has_reply_right(old, SERVICE_ENDPOINT));
+        // The new registrant starts with none and earns its own.
+        assert!(!mgr.has_reply_right(new, SERVICE_ENDPOINT));
+        let from = mgr.sender_endpoint(new, None).unwrap();
+        assert_eq!(mgr.note_user_enqueue(new, from, SERVICE_ENDPOINT), Some(service));
+        assert!(mgr.has_reply_right(service, reserved));
+    }
+
+    #[test]
+    fn test_repeat_registration_keeps_reply_rights() {
+        // A process registering its own endpoint again is not a change
+        // of registrant.
+        let (mut mgr, client, service) = reply_fixture();
+        let from = client_from(&mgr, client);
+        assert_eq!(mgr.note_user_enqueue(client, from, SERVICE_ENDPOINT), Some(service));
+        let from = mgr.sender_endpoint(service, None).unwrap();
+        assert_eq!(mgr.note_user_enqueue(service, from, CLIENT_ENDPOINT), Some(client));
+
+        assert_eq!(mgr.register_endpoint(client, CLIENT_ENDPOINT, None), Ok(()));
+        assert!(mgr.has_reply_right(service, CLIENT_ENDPOINT));
+        assert!(mgr.has_reply_right(client, SERVICE_ENDPOINT));
+    }
+
+    #[test]
+    fn test_reply_rights_do_not_survive_slot_reuse() {
+        let (mut mgr, client, service) = reply_fixture();
+        let from = client_from(&mgr, client);
+        assert_eq!(mgr.note_user_enqueue(client, from, SERVICE_ENDPOINT), Some(service));
+
+        mgr.unregister_process(service).unwrap();
+        let reborn = ProcessId::new(service.slot(), service.generation() + 1);
+        mgr.register_process(reborn).unwrap();
+        assert!(!mgr.has_reply_right(reborn, CLIENT_ENDPOINT));
+        assert_eq!(mgr.verify_send(reborn, CLIENT_ENDPOINT), Err(CapabilityError::AccessDenied));
+        // The stale id holds nothing.
+        assert!(!mgr.has_reply_right(service, CLIENT_ENDPOINT));
+        assert_eq!(mgr.verify_send(service, CLIENT_ENDPOINT), Err(CapabilityError::ProcessNotFound));
+    }
+
+    #[test]
+    fn test_revoke_all_clears_reply_rights() {
+        let (mut mgr, client, service) = reply_fixture();
+        let from = client_from(&mgr, client);
+        assert_eq!(mgr.note_user_enqueue(client, from, SERVICE_ENDPOINT), Some(service));
+
+        mgr.revoke_all_for_process(service).unwrap();
+        assert!(!mgr.has_reply_right(service, CLIENT_ENDPOINT));
+    }
+
+    #[test]
+    fn test_endpoint_set_subtract() {
+        let mut set = EndpointSet::EMPTY;
+        let last = EndpointId(MAX_ENDPOINTS as u32 - 1);
+        for endpoint in [EndpointId(1), EndpointId(5), last] {
+            set.insert(endpoint);
+        }
+        let mut gone = EndpointSet::EMPTY;
+        gone.insert(EndpointId(5));
+        gone.insert(EndpointId(7));
+        gone.insert(last);
+
+        set.subtract(&gone);
+        assert!(set.contains(EndpointId(1)));
+        assert!(!set.contains(EndpointId(5)));
+        assert!(!set.contains(last));
+        assert_eq!(set.iter().count(), 1);
+
+        set.subtract(&EndpointSet::EMPTY);
+        assert_eq!(set.iter().count(), 1);
     }
 }

@@ -34,7 +34,8 @@
 #   buddy-proofs       src/memory/buddy_allocator.rs
 #   frame-proofs       src/memory/frame_allocator.rs
 #   elf-proofs         src/loader/elf.rs
-#   capability-proofs  src/ipc/capability.rs, cambios-abi/ (path dependency)
+#   capability-proofs  src/ipc/capability.rs, src/ipc/kernel_endpoint.rs,
+#                      cambios-abi/ (path dependency)
 #   userslice-proofs   src/syscalls/user_slice.rs
 #   dtb-proofs         src/boot/riscv.rs
 # A change to any of these (or to verification/ or this file) re-runs all six;
@@ -98,6 +99,7 @@ jobs:
               - 'src/memory/frame_allocator.rs'
               - 'src/loader/elf.rs'
               - 'src/ipc/capability.rs'
+              - 'src/ipc/kernel_endpoint.rs'
               - 'src/syscalls/user_slice.rs'
               - 'src/boot/riscv.rs'
               - 'cambios-abi/**'

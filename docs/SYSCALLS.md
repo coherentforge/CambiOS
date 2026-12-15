@@ -78,7 +78,9 @@ The kernel writes the message's `from` field, never the caller: the endpoint nam
 
 **Returns:** Bytes written on success.
 
-**Errors:** `PermissionDenied` (no SEND capability on `endpoint_id`, or `from` names an endpoint the caller is not the registrant of), `InvalidArg` (bad buffer/len, `from` is not an endpoint id, or `endpoint_id` is 0)
+**Who may send.** The caller's capability table grants send on `endpoint_id`, or the caller holds the *reply right* for it: the endpoint's current registrant has written, through this syscall, to an endpoint the caller is the registrant of ([ADR-005](adr/005-ipc-primitives-control-and-bulk.md)). The reply right is not a capability: it cannot be delegated and confers no receive, it is not used up by a send, and it ends when that registrant exits or is replaced. The four endpoints with the kernel at one end are decided by their own gates and are reached by neither.
+
+**Errors:** `PermissionDenied` (neither a SEND capability nor a reply right on `endpoint_id`, or `from` names an endpoint the caller is not the registrant of), `InvalidArg` (bad buffer/len, `from` is not an endpoint id, or `endpoint_id` is 0)
 
 ---
 
@@ -392,7 +394,7 @@ ssize_t sys_obj_list(void *out_buf, size_t out_buf_len);
 
 All IPC syscalls are subject to capability checks via [`src/ipc/capability.rs`](../src/ipc/capability.rs):
 
-- **SYS_WRITE**: requires the SEND capability on the endpoint
+- **SYS_WRITE**: requires the SEND capability on the endpoint, or the reply right for it (see SYS_WRITE)
 - **SYS_READ / SYS_RECV_MSG / SYS_TRY_RECV_MSG**: require the RECEIVE capability on the endpoint and that the caller is its registrant
 - **SYS_REGISTER_ENDPOINT**: makes the caller the endpoint's registrant and grants it send and receive there
 
