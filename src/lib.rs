@@ -587,6 +587,22 @@ fn local_cpu_index() -> usize {
     cpu
 }
 
+/// This CPU's index, or `None` before per-CPU data can be read
+/// ([`per_cpu_live`]). For a caller that runs during early boot as well
+/// as after it and has somewhere to put a per-CPU record only once the
+/// CPU can name itself (`audit::emit` on riscv64, where the per-CPU
+/// register holds firmware's value until `init_bsp`, so it cannot be
+/// tested for zero).
+#[cfg(not(test))]
+#[inline(always)]
+pub fn live_cpu_index() -> Option<usize> {
+    if per_cpu_live() {
+        Some(local_cpu_index())
+    } else {
+        None
+    }
+}
+
 /// Mark this CPU non-preemptible (one more plain spinlock about to be
 /// held). Called by `Spinlock::lock` / `try_lock` before the acquire.
 #[cfg(not(test))]

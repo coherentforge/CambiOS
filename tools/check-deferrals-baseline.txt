@@ -90,9 +90,9 @@ src/fs/block.rs:174:eventually
 src/ipc/capability.rs:917:deferred
 src/ipc/capability.rs:976:TODO
 src/lib.rs:105:TBD
-src/lib.rs:1338:deferred
-src/lib.rs:1346:deferred
 src/lib.rs:1354:deferred
+src/lib.rs:1362:deferred
+src/lib.rs:1370:deferred
 src/memory/mod.rs:750:placeholder
 src/memory/mod.rs:759:placeholder
 src/microkernel/main.rs:1065:for-now

@@ -860,10 +860,22 @@ pub fn emit(event: RawAuditEvent) {
         // else: early boot, silently drop
     }
 
+    #[cfg(all(not(any(test, fuzzing)), target_arch = "riscv64"))]
+    {
+        // `tp` holds whatever the firmware left until `percpu::init_bsp`
+        // writes it, so there is no null test to make here as there is on
+        // the other two. `live_cpu_index` is `None` until the boot hart's
+        // per-CPU block exists; an event before that is dropped, as on
+        // the other two (the loader's records during scheduler init).
+        if let Some(buffer) =
+            crate::live_cpu_index().and_then(|cpu| crate::PER_CPU_AUDIT_BUFFER.get(cpu))
+        {
+            buffer.push(event);
+        }
+    }
+
     // Under test/fuzzing, emit is a no-op — there is no per-CPU hardware.
-    // Also a no-op on riscv64 until the audit per-CPU staging is wired
-    // through the RISC-V backend (see ADR-013).
-    #[cfg(any(test, fuzzing, target_arch = "riscv64"))]
+    #[cfg(any(test, fuzzing))]
     {
         let _ = event;
     }
