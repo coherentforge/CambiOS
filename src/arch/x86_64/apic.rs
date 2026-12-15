@@ -378,8 +378,8 @@ pub struct ApicCalibrationFailed;
 /// After calibration, programs the APIC timer to fire at the requested
 /// frequency on `TIMER_VECTOR`.
 ///
-/// Returns [`ApicCalibrationFailed`] if PIT calibration reports a bus
-/// frequency of zero — the caller maps that to
+/// Returns [`ApicCalibrationFailed`] if PIT calibration yields no bus
+/// frequency — the caller maps that to
 /// [`crate::boot::BootError::ApicCalibrationFailed`].
 ///
 /// # Safety
@@ -389,12 +389,11 @@ pub unsafe fn configure_timer(frequency_hz: u32) -> Result<(), ApicCalibrationFa
     crate::println!("  Calibrating APIC timer against the PIT (~10 ms window)...");
     // SAFETY: Called during single-threaded boot with interrupts disabled.
     // PIT calibration is valid at this point.
-    let bus_freq = unsafe { calibrate_against_pit() };
-
-    if bus_freq == 0 {
+    let Some(calibration) = (unsafe { calibrate_against_pit() }) else {
         crate::println!("  PIT never counted down — the 8254 is not running on this platform");
         return Err(ApicCalibrationFailed);
-    }
+    };
+    let bus_freq = calibration.bus_freq;
 
     // SAFETY: the APIC was initialized (ADR-036 § 3). One construction.
     let regs = unsafe { lapic() };
@@ -411,22 +410,40 @@ pub unsafe fn configure_timer(frequency_hz: u32) -> Result<(), ApicCalibrationFa
     // Writing the initial count starts the timer.
     regs.timer_icr.write(initial_count);
 
+    // `window` is the length the calibration measured, in PIT clocks: the
+    // reload when a poll caught the terminal count, more when the first
+    // poll to see it came late (a hypervisor; see `pit_window`).
     crate::println!(
-        "  APIC timer: {}Hz (bus={}MHz, count={}, div=16)",
-        frequency_hz, bus_freq / 1_000_000, initial_count
+        "  APIC timer: {}Hz (bus={}MHz, count={}, div=16, window={} PIT clocks)",
+        frequency_hz, bus_freq / 1_000_000, initial_count, calibration.pit_ticks
     );
 
     Ok(())
 }
 
+/// What one PIT-timed window measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PitCalibration {
+    /// APIC timer ticks per second, after the divide-by-16.
+    bus_freq: u32,
+    /// The window's measured length in PIT input clocks.
+    pit_ticks: u32,
+}
+
 /// Calibrate the APIC timer by measuring ticks during a PIT-timed window.
 ///
 /// Programs PIT Channel 0 as a one-shot countdown for ~10ms, runs the APIC
-/// timer at max count with divide-by-16, then measures how many APIC ticks
-/// elapsed.
+/// timer at max count with divide-by-16, and polls the PIT until a read
+/// shows the countdown finished. The window's length is the one that read
+/// reports (`pit_window::step`), which is the asked-for 10 ms only if
+/// a poll lands on the terminal count itself; the APIC count is sampled
+/// against the same latch.
 ///
-/// Returns the APIC bus frequency in ticks/second (after divide-by-16).
-unsafe fn calibrate_against_pit() -> u32 {
+/// Returns `None` if the PIT never counts down or the APIC timer does not
+/// advance.
+unsafe fn calibrate_against_pit() -> Option<PitCalibration> {
+    use crate::arch::x86_64_pit_window::{self as pit_window, Step, Window};
+
     // SAFETY: Called during single-threaded boot with interrupts disabled.
     // All APIC MMIO and PIT port I/O accesses target valid hardware registers
     // at ring 0. APIC is initialized, PIT ports are standard x86 I/O addresses.
@@ -436,7 +453,7 @@ unsafe fn calibrate_against_pit() -> u32 {
     let pit_ch0 = unsafe { super::portio::Port8::new(PIT_CHANNEL0_DATA) };
 
     // SAFETY: the APIC was initialized (ADR-036 § 3). One construction; used by
-    // steps 1-3 and 6-7 below.
+    // steps 1-3 and 5-7 below.
     let regs = unsafe { lapic() };
 
     // Step 1: Set APIC timer divide to 16
@@ -456,50 +473,53 @@ unsafe fn calibrate_against_pit() -> u32 {
     super::portio::io_wait();
     pit_ch0.write((PIT_CALIBRATION_DIVISOR >> 8) as u8);
 
-    // Step 5: Busy-wait until PIT Channel 0 counts down to 0.
-    // Read-back: latch channel 0 count, read lo/hi. Bounded: a PIT that
-    // is clock-gated by firmware never reaches 0, and an unbounded loop
-    // here was a silent hang on real hardware (Dell Precision 3630,
-    // 2026-10-22). Exhausting the bound reports bus frequency 0, which
-    // the caller turns into the typed `ApicCalibrationFailed`.
+    // Step 5: The window opens here. Sample the APIC count next to the
+    // write that started the PIT, so the port writes above are not
+    // counted as part of it.
+    let apic_start = regs.timer_ccr.read();
+
+    // Step 6: Poll until a read shows the countdown finished. Read-back:
+    // latch channel 0, sample the APIC count against that latch, read
+    // lo/hi. Bounded: a PIT that is clock-gated by firmware never counts,
+    // and an unbounded loop here was a silent hang on real hardware (Dell
+    // Precision 3630, 2026-10-22). `pit_window::step` ends the window only
+    // on a counter it has seen change, so a gated one exhausts the bound
+    // and returns `None`, which the caller turns into the typed
+    // `ApicCalibrationFailed`.
     let mut polls = 0u32;
-    let counted_down = loop {
+    let mut window = Window::Unread;
+    let measured = loop {
         // Latch Channel 0 counter
         pit_cmd.write(0x00);
+        let apic_now = regs.timer_ccr.read();
         let lo = pit_ch0.read() as u16;
         let hi = pit_ch0.read() as u16;
         let count = (hi << 8) | lo;
 
-        // PIT mode 0: counter decrements to 0 then output goes high.
-        // When count wraps very low (or we read 0), calibration window is done.
-        if count <= 1 {
-            break true;
+        // Not "wait until the count reads 0": after the terminal count
+        // the counter wraps to 0xFFFF and keeps going, so a poll that
+        // misses the one clock in which it reads 0 would wait a whole
+        // lap (54.9 ms) for the next chance. Every KVM boot did.
+        match pit_window::step(window, PIT_CALIBRATION_DIVISOR, count) {
+            Step::Done { pit_ticks } => break Some((apic_now, pit_ticks)),
+            Step::Continue(next) => window = next,
         }
         polls += 1;
         if polls >= PIT_CALIBRATION_MAX_POLLS {
-            break false;
+            break None;
         }
     };
-    if !counted_down {
-        regs.timer_icr.write(0);
-        return 0;
-    }
-
-    // Step 6: Read how many APIC ticks elapsed
-    let apic_current = regs.timer_ccr.read();
-    let elapsed = 0xFFFF_FFFFu32.wrapping_sub(apic_current);
 
     // Step 7: Stop APIC timer
     regs.timer_icr.write(0);
 
-    // Step 8: Convert to bus frequency.
-    // PIT calibration window duration: PIT_CALIBRATION_DIVISOR / PIT_FREQUENCY seconds.
-    // elapsed APIC ticks occurred in that window.
-    // bus_freq = elapsed / (divisor / PIT_FREQUENCY) = elapsed * PIT_FREQUENCY / divisor
-    // This is the rate AFTER the divide-by-16 divisor.
-    let bus_freq = (elapsed as u64 * PIT_FREQUENCY as u64) / PIT_CALIBRATION_DIVISOR as u64;
-
-    bus_freq as u32
+    // Step 8: Convert to bus frequency: APIC ticks (the timer counts
+    // down, so start minus now) over the measured window. This is the
+    // rate AFTER the divide-by-16 divisor.
+    let (apic_now, pit_ticks) = measured?;
+    let apic_ticks = apic_start.wrapping_sub(apic_now);
+    let bus_freq = pit_window::frequency(apic_ticks, pit_ticks, PIT_FREQUENCY)?;
+    Some(PitCalibration { bus_freq, pit_ticks })
 }
 
 // ============================================================================

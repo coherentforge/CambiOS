@@ -61,6 +61,15 @@ pub mod riscv64_entry_branch;
 #[path = "aarch64/irq_class.rs"]
 pub mod aarch64_irq_class;
 
+/// The APIC timer calibration window `apic::calibrate_against_pit` reads
+/// off the PIT: pure logic with no backend dependency, declared here for
+/// the same reason as `riscv64_entry_branch` (a test host that is not
+/// x86_64 still runs its tests). The x86_64 backend reaches it through
+/// this path.
+#[cfg(any(target_arch = "x86_64", test))]
+#[path = "x86_64/pit_window.rs"]
+pub mod x86_64_pit_window;
+
 // ============================================================================
 // Portable TLB shootdown wrapper
 // ============================================================================
