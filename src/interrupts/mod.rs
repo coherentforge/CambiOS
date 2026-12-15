@@ -76,7 +76,13 @@ extern "C" fn x86_trap(ctx: *mut crate::arch::x86_64::SavedContext, vector: u64,
             exceptions::handle(frame, vector, error);
             rsp
         }
-        apic::TIMER_VECTOR => crate::arch::x86_64::timer_isr_inner(rsp),
+        apic::TIMER_VECTOR => {
+            // SAFETY: ctx is the SavedContext the common entry just built on
+            // this stack; it stays in place for this read, and nothing else
+            // refers to it while the saved code segment is copied out.
+            let cs = unsafe { (*ctx).cs };
+            crate::arch::x86_64::timer_isr_inner(rsp, crate::arch::x86_64::interrupted_mode(cs))
+        }
         RESCHED_VECTOR => crate::arch::x86_64::resched_isr_inner(rsp),
         tlb::TLB_SHOOTDOWN_VECTOR => {
             tlb::tlb_shootdown_isr();

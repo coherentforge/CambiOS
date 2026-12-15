@@ -425,7 +425,19 @@ extern "C" fn timer_isr_inner(current_sp: u64) -> u64 {
     // SAFETY: ISR context — SBI ecall is legal from S-mode.
     unsafe { timer::rearm(); }
 
-    let (new_sp, hint) = crate::scheduler::on_timer_isr(current_sp);
+    // SAFETY: current_sp points to the SavedContext the trap vector built
+    // on this stack; it stays in place for this read, and `sstatus` is the
+    // value the entry saved there.
+    let sstatus = unsafe { (*(current_sp as *const SavedContext)).sstatus };
+    // The scheduler holds a task preempted in kernel mode on its hart
+    // (ADR-001 § Task Migration).
+    let interrupted = match crate::arch::riscv64_entry_branch::EntryBranch::from_sstatus(sstatus) {
+        crate::arch::riscv64_entry_branch::EntryBranch::User => crate::scheduler::Interrupted::User,
+        crate::arch::riscv64_entry_branch::EntryBranch::Supervisor => {
+            crate::scheduler::Interrupted::Kernel
+        }
+    };
+    let (new_sp, hint) = crate::scheduler::on_timer_isr(current_sp, interrupted);
 
     // Apply arch-side per-hart state updates the scheduler recorded.
     // Same shape as `yield_inner` below — if the scheduler switched

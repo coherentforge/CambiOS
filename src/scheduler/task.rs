@@ -312,6 +312,34 @@ pub enum CpuAffinity {
     Pinned,
 }
 
+/// Whether a task must stay on its CPU because the timer preempted it in
+/// kernel mode (ADR-001 § Task Migration).
+///
+/// Kernel code reads per-CPU state (which scheduler is local, which
+/// preempt counter is this CPU's) and then uses it. A task the timer
+/// switched away from between such a read and its use has a value on its
+/// stack that is wrong on any other CPU, so it does not migrate until it
+/// has been back in user mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelHold {
+    /// Not preempted in kernel mode since it was last in user mode.
+    Clear,
+    /// The timer switched away from the task while it ran kernel code.
+    /// Released when the kernel next sees the task arrive from user mode:
+    /// its next syscall entry, or a timer tick that interrupts it there.
+    Held,
+}
+
+/// Which privilege level a timer interrupt arrived in, as the
+/// architecture read it from the frame the interrupt saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interrupted {
+    /// The interrupted code was a program (ring 3, EL0, U-mode).
+    User,
+    /// The interrupted code was the kernel.
+    Kernel,
+}
+
 /// Reason why a task is blocked
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockReason {
@@ -409,6 +437,10 @@ pub struct Task {
     pub home_cpu: u16,
     /// Whether the load balancer may move this task off `home_cpu`.
     pub affinity: CpuAffinity,
+    /// Whether the timer preempted this task in kernel mode and it has not
+    /// been back in user mode since. Refused by
+    /// `Scheduler::migration_refusal` while `Held`.
+    pub kernel_hold: KernelHold,
     /// If true, this task is currently in a ready queue. Prevents duplicate enqueuing.
     pub in_ready_queue: bool,
     /// Parent task that will be woken when this task exits (set by Spawn syscall).
@@ -447,6 +479,7 @@ impl Task {
             page_table_root: 0,
             home_cpu: 0,
             affinity: CpuAffinity::Migratable,
+            kernel_hold: KernelHold::Clear,
             in_ready_queue: false,
             parent_task: None,
             exit_code: 0,
@@ -481,6 +514,7 @@ impl Task {
             page_table_root: 0,
             home_cpu: 0,
             affinity: CpuAffinity::Migratable,
+            kernel_hold: KernelHold::Clear,
             in_ready_queue: false,
             parent_task: None,
             exit_code: 0,
@@ -568,6 +602,11 @@ pub enum ScheduleError {
     /// drops. Migration refuses it until that CPU next enters the scheduler
     /// (ADR-001 § Task Migration). A caller may try again later.
     StillOnCpu,
+    /// The timer preempted the task in kernel mode and it has not been
+    /// back in user mode since (`Task::kernel_hold`). Kernel code it was
+    /// running may hold a per-CPU value on its stack, so migration refuses
+    /// it (ADR-001 § Task Migration). A caller may try again later.
+    PreemptedInKernel,
 }
 
 impl fmt::Display for ScheduleError {
@@ -579,6 +618,7 @@ impl fmt::Display for ScheduleError {
             ScheduleError::InvalidTransition => write!(f, "Invalid state transition"),
             ScheduleError::SlotOccupied => write!(f, "Task slot already occupied"),
             ScheduleError::StillOnCpu => write!(f, "Task's kernel stack may still be in use by its CPU"),
+            ScheduleError::PreemptedInKernel => write!(f, "Task was preempted in kernel mode and has not returned to user mode"),
         }
     }
 }

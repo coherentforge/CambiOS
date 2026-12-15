@@ -137,9 +137,11 @@ pub unsafe fn init() {
 // per-CPU scratch slot (gs:[PERCPU_USER_RSP_SCRATCH]) and pushed onto the
 // kernel stack for restoration on return.
 //
-// Interrupts are enabled (sti) after the kernel stack switch so the handler
-// is preemptible by the timer ISR. Interrupts are disabled (cli) before the
-// return path to prevent an ISR between the kernel→user RSP switch and sysretq.
+// Interrupts stay masked (SFMASK cleared IF) through the stub and into
+// `syscall_handler_inner`, which finds its caller first and enables them
+// afterwards: the handler is then preemptible by the timer ISR. They are
+// disabled (cli) before the return path to prevent an ISR between the
+// kernel→user RSP switch and sysretq.
 //
 // Exit: RAX = return value.
 //       sysretq (CS=USER_CS, SS=USER_SS, RIP=RCX, RFLAGS=R11). Only ring 3
@@ -199,12 +201,12 @@ core::arch::global_asm!(
     "push rdi",             // arg1
     "push rax",             // syscall number
 
-    // ---- Enable interrupts ----
-    // Safe now: we're on the kernel stack, so timer ISR saves/restores
-    // correctly. Handler is preemptible — yield and blocking work.
-    "sti",
-
-    // ---- Call Rust handler ----
+    // ---- Call Rust handler, interrupts still masked ----
+    // The handler looks its caller up on this CPU's scheduler before it
+    // enables interrupts. With them on here, a timer tick could land
+    // between the handler's read of which scheduler is local and its use
+    // of it; a task migrated in that gap dispatched its syscall as the
+    // other CPU's current task (ADR-001 § Task Migration).
     // extern "C" fn syscall_handler_inner(*const SyscallFrame) -> i64
     "mov rdi, rsp",         // pointer to SyscallFrame
     "cld",                  // Clear DF per SysV ABI before C call
@@ -287,38 +289,44 @@ extern "C" fn syscall_bad_return(return_rip: u64) -> ! {
 /// Receives a pointer to `SyscallFrame` on the kernel stack and returns
 /// the result in RAX (i64: positive = success value, negative = error).
 ///
-/// The handler runs on the kernel stack with interrupts enabled (sti in the
-/// assembly stub). Blocking, yielding, and exit are handled inside the
-/// individual dispatch handlers via `yield_save_and_switch()` — this
-/// function simply dispatches and returns.
+/// The handler is entered on the kernel stack with interrupts masked. It
+/// finds its caller on this CPU's scheduler, then enables interrupts, then
+/// dispatches: the lookup is the syscall's first per-CPU read and nothing
+/// can move the task before it (ADR-001 § Task Migration). It returns with
+/// interrupts enabled on every path, which the stub's return sequence
+/// expects. Blocking, yielding, and exit are handled inside the individual
+/// dispatch handlers via `yield_save_and_switch()`.
 #[unsafe(no_mangle)]
 extern "C" fn syscall_handler_inner(frame: *const SyscallFrame) -> i64 {
     // SAFETY: frame points to the SyscallFrame built on the kernel stack by
-    // syscall_entry. We are on the kernel stack with interrupts enabled.
+    // syscall_entry. We are on the kernel stack with interrupts masked.
     let frame = unsafe { &*frame };
 
     use crate::syscalls::{SyscallArgs, SyscallError};
     use crate::syscalls::dispatcher::{SyscallContext, SyscallDispatcher};
-    use crate::ipc::ProcessId;
 
-    // Look up the calling task and its metadata from the scheduler
-    let (task_id, process_id, page_table_root) = {
-        let sched = crate::local_scheduler().lock();
-        match sched.as_ref().and_then(|s| {
-            let tid = s.current_task()?;
-            let task = s.current_task_ref()?;
-            let pid = task.process_id.unwrap_or(ProcessId::new(tid.slot(), 0));
-            Some((tid, pid, task.page_table_root))
-        }) {
-            Some(info) => info,
-            None => return SyscallError::InvalidArg.as_i64(),
-        }
+    // Who is calling: this CPU's current task. Interrupts have been masked
+    // since the `syscall` instruction, so the CPU read inside
+    // `local_scheduler()` and the lock that follows cannot be separated by
+    // a tick. The guard restores the interrupt state it found (masked).
+    let caller = {
+        let mut sched = crate::local_scheduler().lock();
+        sched.as_mut().and_then(|s| s.syscall_caller())
+    };
+
+    // From here the handler is preemptible. Enabled before the early
+    // return too: the stub's return path runs with interrupts on until its
+    // own `cli`.
+    x86_64::instructions::interrupts::enable();
+
+    let Some(caller) = caller else {
+        return SyscallError::InvalidArg.as_i64();
     };
 
     let ctx = SyscallContext {
-        process_id,
-        task_id,
-        page_table_root,
+        process_id: caller.process_id,
+        task_id: caller.task_id,
+        page_table_root: caller.page_table_root,
         caller_principal: None, // resolved in dispatch()
         syscall_number: 0, // written by dispatch()
     };

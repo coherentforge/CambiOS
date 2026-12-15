@@ -10,6 +10,7 @@ pub mod task;
 pub mod timer;
 
 pub use task::{Task, TaskId, TaskState, Priority, ScheduleError, BlockReason, CpuAffinity};
+pub use task::{Interrupted, KernelHold};
 pub use task::{TaskExitRing, TASK_EXIT_RING_SIZE};
 pub use timer::{Timer, TimerConfig, AdaptiveTickMode};
 use crate::ipc::capability::IdentityBound;
@@ -17,6 +18,15 @@ use core::fmt;
 use alloc::vec::Vec;
 use alloc::collections::VecDeque;
 use alloc::boxed::Box;
+
+/// Who is making the syscall a CPU has just entered
+/// ([`Scheduler::syscall_caller`]): what a `SyscallContext` is built from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyscallCaller {
+    pub task_id: TaskId,
+    pub process_id: crate::ipc::ProcessId,
+    pub page_table_root: u64,
+}
 
 /// Platform-agnostic context switch info returned from `on_timer_isr`.
 ///
@@ -113,11 +123,20 @@ pub enum QuiesceArmResult {
 /// Called from architecture-specific timer ISR stubs. Returns the stack pointer to
 /// restore, plus an optional `ContextSwitchHint` if a context switch occurred.
 ///
+/// `interrupted` is the privilege level the tick arrived in, which the
+/// architecture reads from the frame at `current_sp`. It decides the
+/// interrupted task's `KernelHold` (ADR-001 § Task Migration): a tick in
+/// user mode releases it, and a tick in kernel mode that switches away
+/// from the task sets it.
+///
 /// # Safety contract
 /// Must be called from ISR context with interrupts disabled. The caller
 /// is responsible for platform-specific post-switch work (TSS, page table,
 /// EOI) based on the returned hint.
-pub fn on_timer_isr(current_sp: u64) -> (u64, Option<ContextSwitchHint>) {
+pub fn on_timer_isr(
+    current_sp: u64,
+    interrupted: Interrupted,
+) -> (u64, Option<ContextSwitchHint>) {
     // Tick the timer (try_lock to avoid deadlock)
     if let Some(mut timer_guard) = crate::local_timer().try_lock() {
         if let Some(t) = timer_guard.as_mut() {
@@ -235,6 +254,12 @@ pub fn on_timer_isr(current_sp: u64) -> (u64, Option<ContextSwitchHint>) {
             // switch decision left (`Scheduler::note_entry`).
             let entry = sched.note_entry();
 
+            // A tick that lands in user mode is the kernel seeing the
+            // current task arrive from there: its hold, if it had one,
+            // is over. Before the tick-only branch, so that branch
+            // releases too.
+            sched.timer_arrival(interrupted);
+
             // Wake any tasks blocked on the timer IRQ (IoWait(0))
             sched.wake_irq_waiters(0);
 
@@ -248,7 +273,7 @@ pub fn on_timer_isr(current_sp: u64) -> (u64, Option<ContextSwitchHint>) {
                 return (current_sp, None);
             }
 
-            sched.isr_tick_and_schedule(entry, current_sp).map(|new_sp| {
+            sched.isr_tick_and_schedule(entry, current_sp, interrupted).map(|new_sp| {
                 crate::set_local_cpu_idle(sched.current_is_idle());
                 if new_sp != current_sp {
                     // Context switch occurred — collect platform hint
@@ -940,8 +965,10 @@ impl Scheduler {
         &mut self,
         entry: SchedulerEntry,
         current_sp: u64,
+        interrupted: Interrupted,
     ) -> Result<u64, BrokenSwitch> {
         self.isr_tick_only(current_sp);
+        let preempted = self.current_task;
 
         // ADR-027 Phase 1 quiesce hook: if the current task has a pending
         // channel-quiesce hint, park it into Blocked(ChannelQuiesceWait)
@@ -957,7 +984,71 @@ impl Scheduler {
 
         // Time slice expired — select next task
         let scheduled = self.schedule(entry);
+        if interrupted == Interrupted::Kernel {
+            self.hold_if_switched_away(preempted);
+        }
         self.frame_of_scheduled(scheduled)
+    }
+
+    /// The timer interrupted `preempted` in kernel mode. If the decision
+    /// just made took the CPU from it, hold it on this CPU
+    /// (`KernelHold::Held`, ADR-001 § Task Migration): whether it was
+    /// moved to Ready or parked by the quiesce hook, it stopped between
+    /// two kernel instructions of the tick's choosing, and may have read
+    /// per-CPU state it has not used yet. The idle task is not marked: it
+    /// never migrates.
+    fn hold_if_switched_away(&mut self, preempted: Option<TaskId>) {
+        let Some(task_id) = preempted else { return };
+        if task_id.is_idle() || self.current_task == Some(task_id) {
+            return;
+        }
+        if let Some(task) = self.get_task_mut(task_id) {
+            task.kernel_hold = KernelHold::Held;
+        }
+    }
+
+    /// A timer tick arrived in `interrupted` mode. In user mode, the
+    /// current task has been back in user mode since any kernel-mode
+    /// preemption, so its hold is released. In kernel mode nothing
+    /// changes here: the hold is set only if this tick goes on to switch
+    /// away from the task (`isr_tick_and_schedule`).
+    pub fn timer_arrival(&mut self, interrupted: Interrupted) {
+        if interrupted == Interrupted::User {
+            self.release_hold_of_current();
+        }
+    }
+
+    /// The current task has arrived in the kernel from user mode.
+    fn release_hold_of_current(&mut self) {
+        if let Some(task_id) = self.current_task {
+            if let Some(task) = self.get_task_mut(task_id) {
+                task.kernel_hold = KernelHold::Clear;
+            }
+        }
+    }
+
+    /// The caller of the syscall this CPU has just entered: the current
+    /// task, its process and its page-table root. `None` when the CPU has
+    /// no current task.
+    ///
+    /// A syscall entry is the current task arriving from user mode, so
+    /// this is also where its `KernelHold` is released. That is exact only
+    /// if no tick can land between the entry and this call, so every
+    /// architecture's syscall entry calls it with interrupts still masked
+    /// (ADR-001 § Task Migration). It is the first per-CPU read of the
+    /// syscall for the same reason: the caller is found on the CPU the
+    /// syscall was made on.
+    pub fn syscall_caller(&mut self) -> Option<SyscallCaller> {
+        let task_id = self.current_task?;
+        let task = self.get_task_mut(task_id)?;
+        task.kernel_hold = KernelHold::Clear;
+        Some(SyscallCaller {
+            task_id,
+            process_id: task
+                .process_id
+                .unwrap_or(crate::ipc::ProcessId::new(task_id.slot(), 0)),
+            page_table_root: task.page_table_root,
+        })
     }
 
     /// Whether the current task is the idle task (slot 0) or there is
@@ -1599,7 +1690,10 @@ impl Scheduler {
     /// a Terminated task, which runs its death path on its own stack after
     /// `purge_task` has cleared `current_task` and so is never recorded in
     /// `leaving`; its slot is released by its own CPU's reaper. A Running
-    /// task is refused too: it is some CPU's current task. So is a pinned
+    /// task is refused too: it is some CPU's current task. So is a task the
+    /// timer preempted in kernel mode, until it has been back in user mode
+    /// (`KernelHold::Held`, `PreemptedInKernel`): the kernel code it was
+    /// running may hold a per-CPU value on its stack. So is a pinned
     /// task. `handle_wait_irq` pins a task while it is current and it then
     /// blocks, so a task can become pinned between the balancer's pick and
     /// its migration, and only this check, made again under both locks,
@@ -1610,6 +1704,10 @@ impl Scheduler {
         }
         if self.leaving == Some(task.id) {
             return Some(ScheduleError::StillOnCpu);
+        }
+        match task.kernel_hold {
+            KernelHold::Held => return Some(ScheduleError::PreemptedInKernel),
+            KernelHold::Clear => {}
         }
         match task.affinity {
             CpuAffinity::Pinned => return Some(ScheduleError::InvalidTaskState),
@@ -1936,7 +2034,7 @@ mod tests {
             let e = sched.note_entry();
             match round % 4 {
                 0 => assert_eq!(sched.schedule(e), Ok(TaskId::IDLE)),
-                1 => assert!(sched.isr_tick_and_schedule(e, sp).is_ok()),
+                1 => assert!(sched.isr_tick_and_schedule(e, sp, Interrupted::User).is_ok()),
                 2 => assert!(sched.isr_kick(e, sp).is_ok()),
                 _ => assert!(sched.voluntary_yield(e, sp).is_ok()),
             }
@@ -2852,6 +2950,135 @@ mod tests {
         assert_eq!(sched.remove_task(first).map(|t| t.id), Ok(first));
     }
 
+    /// Tick `sched` in `interrupted` mode until the timer takes the CPU
+    /// from the current task, and return that task. Each tick is a full
+    /// entry: `note_entry`, `timer_arrival`, then the tick itself.
+    fn tick_until_preempted(sched: &mut Scheduler, interrupted: Interrupted) -> TaskId {
+        let before = sched.current_task.unwrap();
+        for _ in 0..1000 {
+            let e = sched.note_entry();
+            sched.timer_arrival(interrupted);
+            assert!(sched.isr_tick_and_schedule(e, 0x100, interrupted).is_ok());
+            if sched.current_task != Some(before) {
+                return before;
+            }
+        }
+        panic!("the timer never switched away from {before:?}");
+    }
+
+    /// Two admitted tasks with `first` current, past its first entry.
+    fn sched_running_first_of_two() -> (Scheduler, TaskId, TaskId) {
+        let mut sched = Scheduler::new();
+        sched.init().unwrap();
+        let first = create_admitted(&mut sched, 1, 0x1111, 0x1_0000, Priority::NORMAL);
+        let second = create_admitted(&mut sched, 2, 0x2222, 0x2_0000, Priority::NORMAL);
+        let e = sched.note_entry();
+        assert_eq!(sched.schedule(e), Ok(first));
+        (sched, first, second)
+    }
+
+    #[test]
+    fn test_task_preempted_in_kernel_mode_is_held() {
+        // ADR-001 § Task Migration: the tick landed between two kernel
+        // instructions, so the task may hold a per-CPU value on its stack.
+        let (mut sched, first, _second) = sched_running_first_of_two();
+        assert_eq!(tick_until_preempted(&mut sched, Interrupted::Kernel), first);
+        assert_eq!(sched.get_task(first).unwrap().kernel_hold, KernelHold::Held);
+        assert_eq!(sched.get_task(first).unwrap().state(), TaskState::Ready);
+        // Past the `leaving` window, so the hold is the only refusal left.
+        let _entry = sched.note_entry();
+        assert_eq!(sched.remove_task(first).err(), Some(ScheduleError::PreemptedInKernel));
+        assert_ne!(sched.pick_migratable_task(), Some(first));
+        assert!(sched.get_task_pub(first).is_some());
+    }
+
+    #[test]
+    fn test_task_preempted_in_user_mode_is_not_held() {
+        let (mut sched, first, _second) = sched_running_first_of_two();
+        assert_eq!(tick_until_preempted(&mut sched, Interrupted::User), first);
+        assert_eq!(sched.get_task(first).unwrap().kernel_hold, KernelHold::Clear);
+        let _entry = sched.note_entry();
+        assert_eq!(sched.remove_task(first).map(|t| t.id), Ok(first));
+    }
+
+    #[test]
+    fn test_task_that_yields_is_not_held() {
+        // A voluntary switch is a point where kernel code re-derives its
+        // per-CPU state: no hold, whatever mode the task is in.
+        let (mut sched, first, second) = sched_running_first_of_two();
+        let e = sched.note_entry();
+        assert!(sched.voluntary_yield(e, 0x100).is_ok());
+        assert_eq!(sched.current_task, Some(second));
+        assert_eq!(sched.get_task(first).unwrap().kernel_hold, KernelHold::Clear);
+    }
+
+    #[test]
+    fn test_kernel_hold_survives_a_block_until_the_next_syscall_entry() {
+        let (mut sched, first, second) = sched_running_first_of_two();
+        tick_until_preempted(&mut sched, Interrupted::Kernel);
+        // `first` runs again, still inside the same syscall, and blocks.
+        let e = sched.note_entry();
+        assert!(sched.voluntary_yield(e, 0x200).is_ok());
+        assert_eq!(sched.current_task, Some(first));
+        sched.block_task(first, BlockReason::MessageWait(1)).unwrap();
+        let e = sched.note_entry();
+        assert!(sched.voluntary_yield(e, 0x100).is_ok());
+        assert_eq!(sched.current_task, Some(second));
+        // Blocked, and it has not been back in user mode: still held.
+        let _entry = sched.note_entry();
+        assert_eq!(sched.remove_task(first).err(), Some(ScheduleError::PreemptedInKernel));
+        // Woken, run to user mode, and its next syscall releases the hold.
+        sched.wake_task(first).unwrap();
+        let e = sched.note_entry();
+        assert!(sched.voluntary_yield(e, 0x200).is_ok());
+        assert_eq!(sched.current_task, Some(first));
+        let caller = sched.syscall_caller().unwrap();
+        assert_eq!(caller.task_id, first);
+        assert_eq!(sched.get_task(first).unwrap().kernel_hold, KernelHold::Clear);
+    }
+
+    #[test]
+    fn test_user_mode_tick_releases_a_kernel_hold() {
+        let (mut sched, first, _second) = sched_running_first_of_two();
+        tick_until_preempted(&mut sched, Interrupted::Kernel);
+        // `first` gets the CPU back and returns to user mode; the next
+        // tick finds it there.
+        let e = sched.note_entry();
+        assert!(sched.voluntary_yield(e, 0x200).is_ok());
+        assert_eq!(sched.current_task, Some(first));
+        assert_eq!(sched.get_task(first).unwrap().kernel_hold, KernelHold::Held);
+        let _entry = sched.note_entry();
+        sched.timer_arrival(Interrupted::User);
+        assert_eq!(sched.get_task(first).unwrap().kernel_hold, KernelHold::Clear);
+    }
+
+    #[test]
+    fn test_kernel_mode_tick_without_a_switch_sets_no_hold() {
+        // The hold is for a task the timer took the CPU from. A tick that
+        // leaves it running changes nothing.
+        let (mut sched, first, _second) = sched_running_first_of_two();
+        let e = sched.note_entry();
+        sched.timer_arrival(Interrupted::Kernel);
+        assert!(sched.isr_tick_and_schedule(e, 0x100, Interrupted::Kernel).is_ok());
+        assert_eq!(sched.current_task, Some(first));
+        assert_eq!(sched.get_task(first).unwrap().kernel_hold, KernelHold::Clear);
+    }
+
+    #[test]
+    fn test_syscall_caller_names_the_current_task_and_its_process() {
+        let (mut sched, first, _second) = sched_running_first_of_two();
+        let caller = sched.syscall_caller().unwrap();
+        let task = sched.get_task(first).unwrap();
+        assert_eq!(caller.task_id, first);
+        assert_eq!(Some(caller.process_id), task.process_id.or(Some(crate::ipc::ProcessId::new(first.slot(), 0))));
+        assert_eq!(caller.page_table_root, task.page_table_root);
+        // No current task, no caller.
+        let mut empty = Scheduler::new();
+        empty.init().unwrap();
+        empty.current_task = None;
+        assert_eq!(empty.syscall_caller(), None);
+    }
+
     #[test]
     fn test_remove_task_refuses_terminated() {
         // A dying task runs its death path on its own stack after
@@ -3004,6 +3231,53 @@ mod tests {
     const MODEL_CPUS: usize = 2;
     const MODEL_TASKS: usize = 5;
 
+    /// What the model knows about each task slot that the scheduler is
+    /// not told directly: which mode the task is executing in, and
+    /// whether it must stay on its CPU (ADR-001 § Task Migration: the
+    /// timer preempted it in kernel mode and it has not been back in user
+    /// mode since). `must_stay` is set and cleared at exactly the events
+    /// the rule names; the scheduler's `KernelHold` is released later, at
+    /// the next arrival from user mode, and the test checks that no
+    /// migration ever succeeds in between.
+    struct ModelModes {
+        mode: [Interrupted; MODEL_TASKS + 1],
+        must_stay: [bool; MODEL_TASKS + 1],
+    }
+
+    impl ModelModes {
+        /// Every task starts in user mode: its first run resumes the frame
+        /// the loader built for its entry point.
+        fn new() -> Self {
+            Self {
+                mode: [Interrupted::User; MODEL_TASKS + 1],
+                must_stay: [false; MODEL_TASKS + 1],
+            }
+        }
+
+        /// The mode `task` is in. The idle task, and a CPU with no current
+        /// task (a death path), are kernel code.
+        fn of(&self, task: Option<TaskId>) -> Interrupted {
+            match task {
+                Some(t) if !t.is_idle() => self.mode[t.slot() as usize],
+                _ => Interrupted::Kernel,
+            }
+        }
+
+        /// `task` enters the kernel through a syscall if it is not in it
+        /// already: what a yield or a block implies.
+        fn enter_kernel(&mut self, sched: &mut Scheduler, task: TaskId) {
+            if self.mode[task.slot() as usize] == Interrupted::User {
+                assert_eq!(sched.syscall_caller().map(|c| c.task_id), Some(task));
+                self.mode[task.slot() as usize] = Interrupted::Kernel;
+            }
+        }
+
+        fn reset(&mut self, slot: usize) {
+            self.mode[slot] = Interrupted::User;
+            self.must_stay[slot] = false;
+        }
+    }
+
     fn model_two_mut(cpus: &mut [ModelCpu], a: usize, b: usize) -> (&mut ModelCpu, &mut ModelCpu) {
         assert_ne!(a, b);
         if a < b {
@@ -3017,7 +3291,7 @@ mod tests {
 
     /// A scheduler entry: the timer (with or without the plain-spinlock
     /// hold), the reschedule kick, or a yield.
-    fn model_entry(cpu: &mut ModelCpu, rng: &mut ModelRng) {
+    fn model_entry(cpu: &mut ModelCpu, rng: &mut ModelRng, modes: &mut ModelModes) {
         if cpu.switching_to.is_some() {
             return; // interrupts are masked from the decision to the stack switch
         }
@@ -3025,19 +3299,62 @@ mod tests {
         let entry = cpu.sched.note_entry();
         let kind = if cpu.must_yield { 2 } else { rng.below(4) };
         cpu.must_yield = false;
+        let before = cpu.sched.current_task;
+        let interrupted = modes.of(before);
         let resumed = match kind {
             0 => {
+                cpu.sched.timer_arrival(interrupted);
                 cpu.sched.isr_tick_only(sp);
                 Ok(sp)
             }
             1 => cpu.sched.isr_kick(entry, sp),
-            2 => cpu.sched.voluntary_yield(entry, sp),
-            _ => cpu.sched.isr_tick_and_schedule(entry, sp),
+            2 => {
+                // A yield is made from inside a syscall.
+                if let Some(task) = before.filter(|t| !t.is_idle()) {
+                    modes.enter_kernel(&mut cpu.sched, task);
+                }
+                cpu.sched.voluntary_yield(entry, sp)
+            }
+            _ => {
+                // Half of these ticks are the one that ends the current
+                // task's slice. A full slice is many ticks, and at one
+                // random tick in eight events a preemption would otherwise
+                // be too rare to test anything about.
+                if rng.below(2) == 0 {
+                    if let Some(task) = before.and_then(|id| cpu.sched.get_task_mut(id)) {
+                        task.time_remaining = 1;
+                    }
+                }
+                cpu.sched.timer_arrival(interrupted);
+                let resumed = cpu.sched.isr_tick_and_schedule(entry, sp, interrupted);
+                // The rule, stated independently of the scheduler: the
+                // timer took the CPU from a task that was in kernel mode.
+                if let Some(task) = before.filter(|t| !t.is_idle()) {
+                    if interrupted == Interrupted::Kernel && cpu.sched.current_task != Some(task) {
+                        modes.must_stay[task.slot() as usize] = true;
+                    }
+                }
+                resumed
+            }
         };
         assert!(resumed.is_ok(), "entry kind {kind}: {resumed:?}");
         match cpu.sched.current_task {
             Some(next) if next != cpu.on_stack => cpu.switching_to = Some(next),
             _ => {}
+        }
+    }
+
+    /// The running task makes a syscall, or returns from one to user mode.
+    /// The return is where the rule lets a held task go.
+    fn model_cross_boundary(cpu: &mut ModelCpu, modes: &mut ModelModes) {
+        let Some(task) = cpu.running_current() else { return };
+        let slot = task.slot() as usize;
+        match modes.mode[slot] {
+            Interrupted::User => modes.enter_kernel(&mut cpu.sched, task),
+            Interrupted::Kernel => {
+                modes.mode[slot] = Interrupted::User;
+                modes.must_stay[slot] = false;
+            }
         }
     }
 
@@ -3071,7 +3388,13 @@ mod tests {
     /// `reap::reap_process` does: Terminated and purged under the lock,
     /// the earlier deaths here drained, its own item queued, and the CPU
     /// still on its stack until some entry switches away.
-    fn model_block_or_exit(cpus: &mut [ModelCpu], c: usize, rng: &mut ModelRng, at: (u64, usize)) {
+    fn model_block_or_exit(
+        cpus: &mut [ModelCpu],
+        c: usize,
+        rng: &mut ModelRng,
+        modes: &mut ModelModes,
+        at: (u64, usize),
+    ) {
         let Some(task) = cpus[c].running_current() else { return };
         if rng.below(3) == 0 {
             cpus[c].sched.get_task_mut(task).unwrap().transition_to(TaskState::Terminated).unwrap();
@@ -3079,6 +3402,8 @@ mod tests {
             model_drain(cpus, c, at);
             cpus[c].reclaim.push(task);
         } else {
+            // A block is made from inside a syscall.
+            modes.enter_kernel(&mut cpus[c].sched, task);
             cpus[c].sched.block_task(task, BlockReason::MessageWait(1)).unwrap();
             cpus[c].must_yield = true;
         }
@@ -3096,7 +3421,13 @@ mod tests {
 
     /// A migration off CPU `from`: the balancer's pick, or any task the
     /// source holds (any future caller of `migrate_task`).
-    fn model_migrate(cpus: &mut [ModelCpu], from: usize, rng: &mut ModelRng, at: (u64, usize)) {
+    fn model_migrate(
+        cpus: &mut [ModelCpu],
+        from: usize,
+        rng: &mut ModelRng,
+        modes: &ModelModes,
+        at: (u64, usize),
+    ) {
         let to = (from + 1 + rng.below(MODEL_CPUS - 1)) % MODEL_CPUS;
         let picked = rng.below(2) == 0;
         let candidate = if picked {
@@ -3113,6 +3444,12 @@ mod tests {
             assert!(
                 !occupied,
                 "seed {} step {}: migrated {task:?} off CPU {from} while a CPU may be on its stack",
+                at.0,
+                at.1,
+            );
+            assert!(
+                !modes.must_stay[task.slot() as usize],
+                "seed {} step {}: migrated {task:?} off CPU {from}: preempted in kernel mode, not back in user mode since",
                 at.0,
                 at.1,
             );
@@ -3133,11 +3470,13 @@ mod tests {
         created: &mut Vec<(usize, TaskId)>,
         c: usize,
         rng: &mut ModelRng,
+        modes: &mut ModelModes,
         at: (u64, usize),
     ) {
         let free = (1..=MODEL_TASKS).find(|&slot| cpus.iter().all(|cpu| cpu.sched.tasks[slot].is_none()));
         if let Some(slot) = free {
             let tid = create_unadmitted(&mut cpus[c].sched, slot, Priority::NORMAL);
+            modes.reset(slot);
             // The kernel bumps a slot's generation when it frees the slot,
             // so the new task's id differs from its predecessor's and from
             // any entry a migration left behind in a ready queue
@@ -3182,6 +3521,11 @@ mod tests {
     /// finds its task unoccupied and still on its own CPU. The model's one
     /// assumption is the hardware's: no entry on a CPU between a switch
     /// decision and its stack switch (interrupts masked).
+    ///
+    /// The run also carries each task's mode (user or kernel) and checks
+    /// the kernel-preemption hold: a task the timer took the CPU from in
+    /// kernel mode never migrates until it has been back in user mode,
+    /// through blocks, wakes and yields in between.
     ///
     /// The same run checks ADR-018 § 5. Tasks are created `Created`, and
     /// spawn events create, admit and discard them among the other events
@@ -3229,16 +3573,18 @@ mod tests {
                     created.push((home, tid));
                 }
             }
+            let mut modes = ModelModes::new();
             for step in 0..STEPS {
                 let at = (seed, step);
                 let c = rng.below(MODEL_CPUS);
-                match rng.below(7) {
-                    0 => model_entry(&mut cpus[c], &mut rng),
+                match rng.below(8) {
+                    0 => model_entry(&mut cpus[c], &mut rng, &mut modes),
                     1 => model_complete_switch(&mut cpus[c]),
-                    2 => model_block_or_exit(&mut cpus, c, &mut rng, at),
+                    2 => model_block_or_exit(&mut cpus, c, &mut rng, &mut modes, at),
                     3 => model_wake(&mut cpus, &mut rng),
-                    4 => model_migrate(&mut cpus, c, &mut rng, at),
-                    5 => model_spawn_step(&mut cpus, &mut created, c, &mut rng, at),
+                    4 => model_migrate(&mut cpus, c, &mut rng, &modes, at),
+                    5 => model_spawn_step(&mut cpus, &mut created, c, &mut rng, &mut modes, at),
+                    6 => model_cross_boundary(&mut cpus[c], &mut modes),
                     _ => {
                         // The idle loop's reaper pass.
                         let cpu = &cpus[c];
@@ -3560,7 +3906,7 @@ mod tests {
         let mut outcome = Ok(0xDEAD_BEEF);
         for _ in 0..=slice {
             let e = sched.note_entry();
-            outcome = sched.isr_tick_and_schedule(e, 0xDEAD_BEEF);
+            outcome = sched.isr_tick_and_schedule(e, 0xDEAD_BEEF, Interrupted::User);
             if outcome.is_err() {
                 break;
             }
@@ -3609,7 +3955,7 @@ mod tests {
         sched.get_task_mut(TaskId::new(0, 0)).unwrap().saved_sp = 0x1D1E;
 
         let e = sched.note_entry();
-        assert_eq!(sched.isr_tick_and_schedule(e, 0xDEAD_BEEF), Ok(0x1D1E));
+        assert_eq!(sched.isr_tick_and_schedule(e, 0xDEAD_BEEF, Interrupted::User), Ok(0x1D1E));
 
         let task = sched.get_task_pub(tid).unwrap();
         assert!(task.is_blocked());
@@ -3670,7 +4016,7 @@ mod tests {
         // the hint, leaves block_reason = MessageWait intact.
         sched.get_task_mut(TaskId::new(0, 0)).unwrap().saved_sp = 0x1D1E;
         let e = sched.note_entry();
-        assert!(sched.isr_tick_and_schedule(e, 0xDEAD_BEEF).is_ok());
+        assert!(sched.isr_tick_and_schedule(e, 0xDEAD_BEEF, Interrupted::User).is_ok());
 
         let task = sched.get_task_pub(tid).unwrap();
         assert!(task.is_blocked());

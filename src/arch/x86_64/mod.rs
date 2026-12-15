@@ -260,7 +260,20 @@ pub fn fp_state_reset(_slot: usize) {}
 /// no-op here for the reason `fp_state_reset` gives. Same deferral.
 pub fn fp_switch_out(_next_slot: u32) {}
 
+/// Which privilege level a trap arrived in, from the code segment its
+/// frame saved: the low two bits are the privilege level of the
+/// interrupted code, 3 for a program (Intel SDM Vol. 3A § 6.12.1).
+pub(crate) const fn interrupted_mode(saved_cs: u64) -> crate::scheduler::Interrupted {
+    if saved_cs & 0x3 == 3 {
+        crate::scheduler::Interrupted::User
+    } else {
+        crate::scheduler::Interrupted::Kernel
+    }
+}
+
 /// Timer handler (vector 32), called from `interrupts::x86_trap`.
+/// `interrupted` is the mode the tick arrived in, which the scheduler
+/// uses to hold a task preempted in kernel mode on this CPU.
 ///
 /// Receives the current task's saved RSP (pointing to SavedContext on its stack).
 /// Returns the RSP to restore from — same value if no switch, or a different
@@ -268,8 +281,8 @@ pub fn fp_switch_out(_next_slot: u32) {}
 ///
 /// Delegates portable tick/schedule logic to `scheduler::on_timer_isr()`,
 /// then performs x86-specific post-switch work (TSS, CR3, APIC EOI).
-pub(crate) fn timer_isr_inner(current_rsp: u64) -> u64 {
-    let (new_rsp, hint) = crate::scheduler::on_timer_isr(current_rsp);
+pub(crate) fn timer_isr_inner(current_rsp: u64, interrupted: crate::scheduler::Interrupted) -> u64 {
+    let (new_rsp, hint) = crate::scheduler::on_timer_isr(current_rsp, interrupted);
 
     // x86-specific post-switch: update TSS and CR3
     if let Some(hint) = hint {

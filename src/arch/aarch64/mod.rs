@@ -929,12 +929,28 @@ extern "C" fn timer_isr_inner(current_sp: u64) -> u64 {
     }
 }
 
+/// Which exception level an interrupt arrived in, from the saved program
+/// status: `M[3:0]` is 0b0000 for EL0 (Arm Architecture Reference Manual,
+/// SPSR_EL1). The scheduler holds a task preempted in kernel mode on its
+/// CPU (ADR-001 § Task Migration).
+const fn interrupted_mode(spsr_el1: u64) -> crate::scheduler::Interrupted {
+    if spsr_el1 & 0xF == 0 {
+        crate::scheduler::Interrupted::User
+    } else {
+        crate::scheduler::Interrupted::Kernel
+    }
+}
+
 /// The timer's interrupt, acknowledged: tick and schedule, apply the
 /// switch hint if there is one, count the tick, rearm the timer, complete
 /// the interrupt. One exit, which returns the frame of the task the
 /// scheduler made current (the interrupted one when there was no switch).
 fn timer_tick(current_sp: u64) -> u64 {
-    let (new_sp, hint) = crate::scheduler::on_timer_isr(current_sp);
+    // SAFETY: current_sp points to the SavedContext `timer_isr_stub` built
+    // on this stack; it stays in place for this read, and `spsr_el1` is the
+    // PSTATE the exception entry saved there.
+    let spsr = unsafe { (*(current_sp as *const SavedContext)).spsr_el1 };
+    let (new_sp, hint) = crate::scheduler::on_timer_isr(current_sp, interrupted_mode(spsr));
 
     // Debug diagnostic: log first few context switches (debug builds only).
     #[cfg(debug_assertions)]
@@ -1140,26 +1156,22 @@ extern "C" fn svc_handler_inner(saved_sp: u64) -> u64 {
 
     use crate::syscalls::{SyscallArgs, SyscallError};
     use crate::syscalls::dispatcher::{SyscallContext, SyscallDispatcher};
-    use crate::ipc::ProcessId;
 
-    // Look up the calling task and its metadata from the per-CPU scheduler
-    let (task_id, process_id, page_table_root) = {
-        let sched = crate::local_scheduler().lock();
-        match sched.as_ref().and_then(|s| {
-            let tid = s.current_task()?;
-            let task = s.current_task_ref()?;
-            let pid = task.process_id.unwrap_or(ProcessId::new(tid.slot(), 0));
-            Some((tid, pid, task.page_table_root))
-        }) {
-            Some(info) => info,
-            None => return SyscallError::InvalidArg as i64 as u64,
-        }
+    // Who is calling: this CPU's current task. IRQs are still masked from
+    // the exception entry, so no tick separates the entry from this lookup
+    // (ADR-001 § Task Migration).
+    let caller = {
+        let mut sched = crate::local_scheduler().lock();
+        sched.as_mut().and_then(|s| s.syscall_caller())
+    };
+    let Some(caller) = caller else {
+        return SyscallError::InvalidArg as i64 as u64;
     };
 
     let ctx = SyscallContext {
-        process_id,
-        task_id,
-        page_table_root,
+        process_id: caller.process_id,
+        task_id: caller.task_id,
+        page_table_root: caller.page_table_root,
         caller_principal: None, // resolved in dispatch()
         syscall_number: 0, // written by dispatch()
     };

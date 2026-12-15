@@ -33,7 +33,6 @@
 //! growing the generic trap dispatcher.
 
 use super::SavedContext;
-use crate::ipc::ProcessId;
 use crate::syscalls::dispatcher::{SyscallContext, SyscallDispatcher};
 use crate::syscalls::{SyscallArgs, SyscallError};
 
@@ -73,19 +72,15 @@ pub unsafe extern "C" fn ecall_handler_inner(saved_sp: u64) -> u64 {
     let arg5 = gprs[14];        // a4
     let arg6 = gprs[15];        // a5
 
-    // Resolve (task, process, page-table root) from the current hart's scheduler.
-    // Identical shape to AArch64's `svc_handler_inner`.
-    let ctx_result = {
-        let sched = crate::local_scheduler().lock();
-        sched.as_ref().and_then(|s| {
-            let tid = s.current_task()?;
-            let task = s.current_task_ref()?;
-            let pid = task.process_id.unwrap_or(ProcessId::new(tid.slot(), 0));
-            Some((tid, pid, task.page_table_root))
-        })
+    // Who is calling: this hart's current task. Interrupts are still
+    // masked from the trap entry, so no tick separates the entry from this
+    // lookup (ADR-001 § Task Migration).
+    let caller = {
+        let mut sched = crate::local_scheduler().lock();
+        sched.as_mut().and_then(|s| s.syscall_caller())
     };
-    let (task_id, process_id, page_table_root) = match ctx_result {
-        Some(info) => info,
+    let caller = match caller {
+        Some(caller) => caller,
         None => {
             // Write error to a0, skip past the ecall, keep the same
             // frame — we never had enough context to dispatch.
@@ -106,9 +101,9 @@ pub unsafe extern "C" fn ecall_handler_inner(saved_sp: u64) -> u64 {
     };
 
     let ctx = SyscallContext {
-        process_id,
-        task_id,
-        page_table_root,
+        process_id: caller.process_id,
+        task_id: caller.task_id,
+        page_table_root: caller.page_table_root,
         caller_principal: None, // resolved inside dispatch()
         syscall_number: 0, // written by dispatch()
     };
