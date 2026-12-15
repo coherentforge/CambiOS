@@ -81,7 +81,7 @@ pub unsafe extern "C" fn ecall_handler_inner(saved_sp: u64) -> u64 {
             let tid = s.current_task()?;
             let task = s.current_task_ref()?;
             let pid = task.process_id.unwrap_or(ProcessId::new(tid.slot(), 0));
-            Some((tid, pid, task.cr3))
+            Some((tid, pid, task.page_table_root))
         })
     };
     let (task_id, process_id, cr3) = match ctx_result {

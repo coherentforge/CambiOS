@@ -615,9 +615,9 @@ impl fmt::Display for BlockReason {
 ///   the payload of `TaskState::Blocked`, not a separate field.
 /// - `in_ready_queue == true` iff the task's ID is present in a scheduler VecDeque.
 /// - `kernel_stack_top == 0` only for the idle task (uses boot stack).
-/// - `cr3 == 0` means the task uses the kernel page table (no per-process table).
-/// - `saved_rsp == 0` means the task is currently executing (no saved context).
-/// - `saved_rsp != 0` points to a valid `SavedContext` on this task's kernel stack.
+/// - `page_table_root == 0` means the task uses the kernel page table (no per-process table).
+/// - `saved_sp == 0` means the task is currently executing (no saved context).
+/// - `saved_sp != 0` points to a valid `SavedContext` on this task's kernel stack.
 /// - `home_cpu` matches the CPU index whose scheduler owns this task.
 /// - `id.0 < MAX_TASKS` always (enforced by scheduler slot allocation).
 /// - Terminated tasks are never re-enqueued or rescheduled.
@@ -638,15 +638,19 @@ pub struct Task {
     pub time_remaining: u32,
     /// Number of times scheduled
     pub schedule_count: u64,
-    /// Saved RSP pointing to SavedContext on kernel stack (for ISR-driven switching).
-    /// 0 = task is currently running (no saved state yet).
-    pub saved_rsp: u64,
+    /// Stack pointer at which this task's `SavedContext` sits on its kernel
+    /// stack: where the next switch onto the task resumes. 0 = the task is
+    /// currently running (no saved state yet).
+    pub saved_sp: u64,
     /// Top of allocated kernel stack (0 = boot stack / not heap-allocated)
     pub kernel_stack_top: u64,
-    /// Owning process (for CR3 lookup on context switch). None = kernel task.
+    /// Owning process. None = kernel task.
     pub process_id: Option<ProcessId>,
-    /// Physical address of PML4 (cached from ProcessDescriptor). 0 = kernel page table.
-    pub cr3: u64,
+    /// Physical address of the root page table of the owning process's
+    /// address space (cached from its `ProcessDescriptor`): what the
+    /// architecture loads into CR3, TTBR0_EL1 or satp on a switch onto
+    /// this task. 0 = kernel page table.
+    pub page_table_root: u64,
     /// Logical CPU index that currently owns this task (0 = BSP).
     pub home_cpu: u16,
     /// If true, task is pinned to home_cpu (IRQ affinity). Load balancer will not migrate.
@@ -682,10 +686,10 @@ impl Task {
             time_slice: slice_for(priority),
             time_remaining: slice_for(priority),
             schedule_count: 0,
-            saved_rsp: 0,
+            saved_sp: 0,
             kernel_stack_top: 0,
             process_id: None,
-            cr3: 0,
+            page_table_root: 0,
             home_cpu: 0,
             pinned: false,
             in_ready_queue: false,
@@ -703,7 +707,7 @@ impl Task {
     pub fn new_with_stack(
         id: TaskId,
         entry_point: u64,
-        saved_rsp: u64,
+        saved_sp: u64,
         kernel_stack_top: u64,
         priority: Priority,
     ) -> Self {
@@ -715,10 +719,10 @@ impl Task {
             time_slice: slice_for(priority),
             time_remaining: slice_for(priority),
             schedule_count: 0,
-            saved_rsp,
+            saved_sp,
             kernel_stack_top,
             process_id: None,
-            cr3: 0,
+            page_table_root: 0,
             home_cpu: 0,
             pinned: false,
             in_ready_queue: false,

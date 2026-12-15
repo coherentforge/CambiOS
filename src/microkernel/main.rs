@@ -977,7 +977,7 @@ unsafe extern "C" fn kmain_riscv64(hart_id: u64, dtb_phys: u64) -> ! {
     // Scheduler + Timer object install. The Scheduler's idle task
     // (Task 0) is implicitly the kmain flow we're running —
     // `Scheduler::init` marks it Running and current. The first
-    // timer IRQ will fill in its saved_rsp. scheduler_init_riscv64
+    // timer IRQ will fill in its `saved_sp`. scheduler_init_riscv64
     // also runs load_boot_modules against the fresh scheduler before
     // publishing it into PER_CPU_SCHEDULER[0].
     scheduler_init_riscv64();
@@ -1649,7 +1649,7 @@ fn scheduler_init() {
         cambios_core::halt();
     }
 
-    // Idle task (Task 0) uses the Limine boot stack (256KB). Its saved_rsp
+    // Idle task (Task 0) uses the Limine boot stack (256KB). Its saved_sp
     // starts at 0 and will be filled on the first timer interrupt.
 
     // Load ELF binaries from Limine boot modules (filesystem-free loading).

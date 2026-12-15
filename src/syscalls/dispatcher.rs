@@ -1316,8 +1316,8 @@ impl SyscallDispatcher {
             // CRITICAL (timer race): Disable interrupts BEFORE block_task
             // to prevent a race with the timer ISR. If the ISR fires
             // between block_task (state=Blocked) and yield_save_and_switch
-            // (saves saved_rsp), the ISR skips saving RSP (because
-            // !Running), leaving stale saved_rsp. When the task is later
+            // (saves saved_sp), the ISR skips saving the stack pointer
+            // (because !Running), leaving stale saved_sp. When the task is later
             // woken, iretq restores from garbage → triple fault. cli
             // ensures the ISR cannot observe the Blocked state before
             // yield saves the correct context. IrqSpinlock preserves the

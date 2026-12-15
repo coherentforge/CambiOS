@@ -70,7 +70,7 @@ pub enum BrokenSwitch {
     /// `schedule()` made current a task this scheduler has no record of.
     NoTaskRecord { slot: u32 },
     /// `schedule()` made current a task with no saved frame to resume
-    /// (`saved_rsp` = 0); loading it would switch to stack pointer 0.
+    /// (`saved_sp` = 0); loading it would switch to stack pointer 0.
     NoSavedFrame { slot: u32 },
 }
 
@@ -110,14 +110,14 @@ pub enum QuiesceArmResult {
 
 /// Portable timer ISR handler: tick timer + tick scheduler.
 ///
-/// Called from architecture-specific timer ISR stubs. Returns the RSP to
+/// Called from architecture-specific timer ISR stubs. Returns the stack pointer to
 /// restore, plus an optional `ContextSwitchHint` if a context switch occurred.
 ///
 /// # Safety contract
 /// Must be called from ISR context with interrupts disabled. The caller
 /// is responsible for platform-specific post-switch work (TSS, page table,
 /// EOI) based on the returned hint.
-pub fn on_timer_isr(current_rsp: u64) -> (u64, Option<ContextSwitchHint>) {
+pub fn on_timer_isr(current_sp: u64) -> (u64, Option<ContextSwitchHint>) {
     // Tick the timer (try_lock to avoid deadlock)
     if let Some(mut timer_guard) = crate::local_timer().try_lock() {
         if let Some(t) = timer_guard.as_mut() {
@@ -244,24 +244,24 @@ pub fn on_timer_isr(current_rsp: u64) -> (u64, Option<ContextSwitchHint>) {
             // keep the interrupted context on the CPU. Its slice, if
             // expired, is collected at the first tick after release.
             if crate::preemption_held() || crate::boot_context_holds_cpu() {
-                sched.isr_tick_only(current_rsp);
-                return (current_rsp, None);
+                sched.isr_tick_only(current_sp);
+                return (current_sp, None);
             }
 
-            sched.isr_tick_and_schedule(entry, current_rsp).map(|new_rsp| {
+            sched.isr_tick_and_schedule(entry, current_sp).map(|new_sp| {
                 crate::set_local_cpu_idle(sched.current_is_idle());
-                if new_rsp != current_rsp {
+                if new_sp != current_sp {
                     // Context switch occurred — collect platform hint
-                    (new_rsp, switch_hint_for_current(sched))
+                    (new_sp, switch_hint_for_current(sched))
                 } else {
-                    (current_rsp, None)
+                    (current_sp, None)
                 }
             })
         } else {
-            Ok((current_rsp, None))
+            Ok((current_sp, None))
         }
     } else {
-        Ok((current_rsp, None)) // Lock contention — skip this tick
+        Ok((current_sp, None)) // Lock contention — skip this tick
     };
     match decision {
         Ok(resume) => resume,
@@ -286,8 +286,8 @@ pub fn on_timer_isr(current_rsp: u64) -> (u64, Option<ContextSwitchHint>) {
 /// their areas land (ADR-041 § 4).
 fn switch_hint_for_current(sched: &Scheduler) -> Option<ContextSwitchHint> {
     sched.current_task_ref().map(|task| {
-        let page_table_root = if task.cr3 != 0 {
-            task.cr3
+        let page_table_root = if task.page_table_root != 0 {
+            task.page_table_root
         } else {
             crate::kernel_cr3()
         };
@@ -321,28 +321,28 @@ static RESCHED_DIAG_PRINTED: core::sync::atomic::AtomicBool =
 /// Same lock discipline as `on_timer_isr`: `try_lock`, and a contended
 /// lock means the wake is picked up at the next tick instead. No timer
 /// tick, no time-slice accounting, no EOI here (the arch half does EOI).
-pub fn on_resched_ipi(current_rsp: u64) -> (u64, Option<ContextSwitchHint>) {
+pub fn on_resched_ipi(current_sp: u64) -> (u64, Option<ContextSwitchHint>) {
     // Same rule as the timer: never switch away from a spinlock holder,
     // nor from the boot context before hand-off.
     if crate::preemption_held() || crate::boot_context_holds_cpu() {
-        return (current_rsp, None);
+        return (current_sp, None);
     }
     let decision = if let Some(mut sched_guard) = crate::local_scheduler().try_lock() {
         if let Some(sched) = sched_guard.as_mut() {
             let entry = sched.note_entry();
-            sched.isr_kick(entry, current_rsp).map(|new_rsp| {
+            sched.isr_kick(entry, current_sp).map(|new_sp| {
                 crate::set_local_cpu_idle(sched.current_is_idle());
-                if new_rsp != current_rsp {
-                    (new_rsp, switch_hint_for_current(sched))
+                if new_sp != current_sp {
+                    (new_sp, switch_hint_for_current(sched))
                 } else {
-                    (current_rsp, None)
+                    (current_sp, None)
                 }
             })
         } else {
-            Ok((current_rsp, None))
+            Ok((current_sp, None))
         }
     } else {
-        Ok((current_rsp, None))
+        Ok((current_sp, None))
     };
     // Reported once the guard has dropped (`broken_switch_halt`).
     match decision {
@@ -355,14 +355,14 @@ pub fn on_resched_ipi(current_rsp: u64) -> (u64, Option<ContextSwitchHint>) {
 ///
 /// Unlike `on_timer_isr`, this:
 /// - Uses regular lock (not try_lock) — caller must not hold the scheduler lock
-/// - Always saves current_rsp (even for Blocked/Terminated tasks)
+/// - Always saves current_sp (even for Blocked/Terminated tasks)
 /// - Does not tick the timer or wake IRQ waiters
 /// - Does not send EOI (no hardware interrupt to acknowledge)
 ///
 /// Called from `yield_save_and_switch` (assembly trampoline) with interrupts
 /// disabled. The caller built a synthetic SavedContext on the kernel stack;
-/// current_rsp points to it.
-pub fn on_voluntary_yield(current_rsp: u64) -> (u64, Option<ContextSwitchHint>) {
+/// current_sp points to it.
+pub fn on_voluntary_yield(current_sp: u64) -> (u64, Option<ContextSwitchHint>) {
     // Yielding while holding a plain spinlock would park the lock with a
     // task that is not running — the deadlock PREEMPT_DEPTH exists to
     // rule out. Every caller drops its locks first (CLAUDE.md Blocking
@@ -384,19 +384,19 @@ pub fn on_voluntary_yield(current_rsp: u64) -> (u64, Option<ContextSwitchHint>) 
         let mut sched_guard = crate::local_scheduler().lock();
         if let Some(sched) = sched_guard.as_mut() {
             let entry = sched.note_entry();
-            sched.voluntary_yield(entry, current_rsp).map(|new_rsp| {
+            sched.voluntary_yield(entry, current_sp).map(|new_sp| {
                 crate::set_local_cpu_idle(sched.current_is_idle());
-                if new_rsp != current_rsp {
+                if new_sp != current_sp {
                     // Context switch occurred — collect platform hint (and
                     // save the outgoing task's FP/SIMD state, under the lock
                     // we hold)
-                    (new_rsp, switch_hint_for_current(sched))
+                    (new_sp, switch_hint_for_current(sched))
                 } else {
-                    (current_rsp, None)
+                    (current_sp, None)
                 }
             })
         } else {
-            Ok((current_rsp, None))
+            Ok((current_sp, None))
         }
     };
     // Reported once the guard has dropped (`broken_switch_halt`).
@@ -583,8 +583,8 @@ impl Scheduler {
     /// Create a task with a pre-initialized kernel stack for ISR-driven context switching
     ///
     /// The caller must allocate a kernel stack, set up an initial SavedContext
-    /// on it, and pass the resulting saved_rsp. On first dispatch via iretq,
-    /// the task starts at entry_point with RSP = stack_top.
+    /// on it, and pass the resulting saved_sp. On first dispatch via iretq,
+    /// the task starts at entry_point with its stack pointer at stack_top.
     ///
     /// The task is placed in its slot in `TaskState::Created`: in no ready
     /// queue and not counted runnable, so no scheduling decision on this
@@ -596,7 +596,7 @@ impl Scheduler {
         &mut self,
         slot: usize,
         entry_point: u64,
-        saved_rsp: u64,
+        saved_sp: u64,
         stack_top: u64,
         priority: Priority,
     ) -> Result<TaskId, ScheduleError> {
@@ -624,7 +624,7 @@ impl Scheduler {
         }
 
         let task_id = TaskId::new(slot as u32, crate::task_generation(slot as u32));
-        let task = Task::new_with_stack(task_id, entry_point, saved_rsp, stack_top, priority);
+        let task = Task::new_with_stack(task_id, entry_point, saved_sp, stack_top, priority);
 
         // Created: the slot is occupied and counted, and that is all. No
         // ready-queue entry and no `runnable_count`: `admit` adds both.
@@ -889,17 +889,17 @@ impl Scheduler {
     /// context holds a plain spinlock (`PREEMPT_DEPTH` non-zero): the
     /// holder keeps the CPU, and an expired slice is collected at the
     /// first tick after it releases.
-    pub fn isr_tick_only(&mut self, current_rsp: u64) {
+    pub fn isr_tick_only(&mut self, current_sp: u64) {
         self.total_ticks += 1;
 
-        // Save current task's context RSP and tick its time slice.
-        // Only save RSP for Running tasks — Blocked/Terminated tasks have a
+        // Save current task's context stack pointer and tick its time slice.
+        // Only save it for Running tasks — Blocked/Terminated tasks have a
         // synthetic SavedContext on their kernel stack that must be preserved
         // so they resume correctly when woken/re-scheduled.
         if let Some(task_id) = self.current_task {
             if let Some(task) = self.get_task_mut(task_id) {
                 if task.state() == TaskState::Running {
-                    task.saved_rsp = current_rsp;
+                    task.saved_sp = current_sp;
                 }
                 task.tick();
             }
@@ -919,22 +919,22 @@ impl Scheduler {
         let task = self
             .get_task(next)
             .ok_or(BrokenSwitch::NoTaskRecord { slot: next.slot() })?;
-        if task.saved_rsp == 0 {
+        if task.saved_sp == 0 {
             return Err(BrokenSwitch::NoSavedFrame { slot: next.slot() });
         }
-        Ok(task.saved_rsp)
+        Ok(task.saved_sp)
     }
 
     /// ISR-driven tick and schedule: called from the timer ISR inner handler.
     ///
-    /// Saves the interrupted task's RSP, decrements its time slice, and if
-    /// expired, performs a schedule and returns the new task's saved RSP.
-    /// If no switch is needed, returns the same RSP. `Err` when the task
+    /// Saves the interrupted task's stack pointer, decrements its time slice, and if
+    /// expired, performs a schedule and returns the new task's saved stack pointer.
+    /// If no switch is needed, returns the same one. `Err` when the task
     /// `schedule()` made current cannot be resumed ([`BrokenSwitch`]).
     ///
     /// After `schedule()`, `next_task` is the post-switch current task — i.e.
     /// `self.current_task` has already been updated to `next_task`, so we read
-    /// `saved_rsp` from the correct (incoming) task.
+    /// `saved_sp` from the correct (incoming) task.
     ///
     /// This method combines tick + schedule into a single call for the ISR
     /// hot path, avoiding multiple lock acquisitions.
@@ -946,9 +946,9 @@ impl Scheduler {
     pub fn isr_tick_and_schedule(
         &mut self,
         entry: SchedulerEntry,
-        current_rsp: u64,
+        current_sp: u64,
     ) -> Result<u64, BrokenSwitch> {
-        self.isr_tick_only(current_rsp);
+        self.isr_tick_only(current_sp);
 
         // ADR-027 Phase 1 quiesce hook: if the current task has a pending
         // channel-quiesce hint, park it into Blocked(ChannelQuiesceWait)
@@ -959,7 +959,7 @@ impl Scheduler {
 
         // Check if time slice expired (or quiesce hook just parked the task)
         if !quiesced && !self.time_slice_expired() {
-            return Ok(current_rsp); // No switch needed
+            return Ok(current_sp); // No switch needed
         }
 
         // Time slice expired — select next task
@@ -982,7 +982,7 @@ impl Scheduler {
     pub fn isr_kick(
         &mut self,
         entry: SchedulerEntry,
-        current_rsp: u64,
+        current_sp: u64,
     ) -> Result<u64, BrokenSwitch> {
         let current_keeps_cpu = match self.current_task {
             Some(t) if t.slot() != 0 => self
@@ -992,12 +992,12 @@ impl Scheduler {
             _ => false,
         };
         if current_keeps_cpu {
-            return Ok(current_rsp);
+            return Ok(current_sp);
         }
         if let Some(task_id) = self.current_task {
             if let Some(task) = self.get_task_mut(task_id) {
                 if task.state() == TaskState::Running {
-                    task.saved_rsp = current_rsp;
+                    task.saved_sp = current_sp;
                 }
             }
         }
@@ -1007,7 +1007,7 @@ impl Scheduler {
 
     /// Voluntary context switch — called from `on_voluntary_yield`.
     ///
-    /// Always saves `current_rsp` to `task.saved_rsp`, regardless of task state.
+    /// Always saves `current_sp` to `task.saved_sp`, regardless of task state.
     /// This is critical: the caller built a synthetic SavedContext on the kernel
     /// stack that must be preserved. Unlike `isr_tick_and_schedule`, which skips
     /// Blocked tasks (to preserve earlier synthetic contexts), this function
@@ -1018,13 +1018,13 @@ impl Scheduler {
     pub fn voluntary_yield(
         &mut self,
         entry: SchedulerEntry,
-        current_rsp: u64,
+        current_sp: u64,
     ) -> Result<u64, BrokenSwitch> {
-        // Always save RSP — the caller built a SavedContext that must be
+        // Always save the stack pointer — the caller built a SavedContext that must be
         // preserved for correct resumption regardless of task state.
         if let Some(task_id) = self.current_task {
             if let Some(task) = self.get_task_mut(task_id) {
-                task.saved_rsp = current_rsp;
+                task.saved_sp = current_sp;
             }
         }
 
@@ -1060,7 +1060,7 @@ impl Scheduler {
         if task.id.generation() == id.generation() { Some(task) } else { None }
     }
 
-    /// Public mutable task accessor (for setting process_id/CR3 after creation)
+    /// Public mutable task accessor (for setting process_id and page_table_root after creation)
     pub fn get_task_mut_pub(&mut self, id: TaskId) -> Option<&mut Task> {
         self.get_task_mut(id)
     }
@@ -1750,13 +1750,13 @@ impl Scheduler {
         for idx in 0..bound {
             if let Some(task) = self.tasks.get(idx).and_then(|s| s.as_ref()) {
                 crate::println!(
-                    "    slot {}: id={} state={:?} in_q={} band={} saved_rsp={:#x}",
+                    "    slot {}: id={} state={:?} in_q={} band={} saved_sp={:#x}",
                     idx,
                     task.id.slot(),
                     task.state(),
                     task.in_ready_queue,
                     priority_to_band(task.priority),
-                    task.saved_rsp,
+                    task.saved_sp,
                 );
                 found += 1;
                 if found >= self.task_count { break; }
@@ -1937,11 +1937,11 @@ mod tests {
         sched: &mut Scheduler,
         slot: usize,
         entry: u64,
-        saved_rsp: u64,
+        saved_sp: u64,
         stack_top: u64,
         priority: Priority,
     ) -> TaskId {
-        let tid = sched.create_isr_task(slot, entry, saved_rsp, stack_top, priority).unwrap();
+        let tid = sched.create_isr_task(slot, entry, saved_sp, stack_top, priority).unwrap();
         sched.get_task_mut(tid).unwrap().process_id = Some(test_process(slot));
         sched.admit(tid, IdentityBound::for_test(test_process(slot))).unwrap();
         tid
@@ -1976,13 +1976,13 @@ mod tests {
         let tid = create_unadmitted(&mut sched, 1, Priority::CRITICAL);
 
         for round in 0..64u64 {
-            let rsp = 0x10 + round;
+            let sp = 0x10 + round;
             let e = sched.note_entry();
             match round % 4 {
                 0 => assert_eq!(sched.schedule(e), Ok(TaskId::IDLE)),
-                1 => assert!(sched.isr_tick_and_schedule(e, rsp).is_ok()),
-                2 => assert!(sched.isr_kick(e, rsp).is_ok()),
-                _ => assert!(sched.voluntary_yield(e, rsp).is_ok()),
+                1 => assert!(sched.isr_tick_and_schedule(e, sp).is_ok()),
+                2 => assert!(sched.isr_kick(e, sp).is_ok()),
+                _ => assert!(sched.voluntary_yield(e, sp).is_ok()),
             }
             assert_eq!(sched.current_task, Some(TaskId::IDLE), "round {round}");
             assert_eq!(sched.get_task(tid).unwrap().state(), TaskState::Created);
@@ -2680,7 +2680,7 @@ mod tests {
 
         let task = dst.get_task_pub(tid).unwrap();
         assert_eq!(task.priority, Priority::HIGH);
-        assert_eq!(task.saved_rsp, 0xBEEF);
+        assert_eq!(task.saved_sp, 0xBEEF);
         assert_eq!(task.kernel_stack_top, 0xCAFE);
     }
 
@@ -3065,18 +3065,18 @@ mod tests {
         if cpu.switching_to.is_some() {
             return; // interrupts are masked from the decision to the stack switch
         }
-        let rsp = 0x100 * u64::from(cpu.on_stack.slot()) + 0x10;
+        let sp = 0x100 * u64::from(cpu.on_stack.slot()) + 0x10;
         let entry = cpu.sched.note_entry();
         let kind = if cpu.must_yield { 2 } else { rng.below(4) };
         cpu.must_yield = false;
         let resumed = match kind {
             0 => {
-                cpu.sched.isr_tick_only(rsp);
-                Ok(rsp)
+                cpu.sched.isr_tick_only(sp);
+                Ok(sp)
             }
-            1 => cpu.sched.isr_kick(entry, rsp),
-            2 => cpu.sched.voluntary_yield(entry, rsp),
-            _ => cpu.sched.isr_tick_and_schedule(entry, rsp),
+            1 => cpu.sched.isr_kick(entry, sp),
+            2 => cpu.sched.voluntary_yield(entry, sp),
+            _ => cpu.sched.isr_tick_and_schedule(entry, sp),
         };
         assert!(resumed.is_ok(), "entry kind {kind}: {resumed:?}");
         match cpu.sched.current_task {
@@ -3247,7 +3247,7 @@ mod tests {
                 .map(|_| {
                     let mut sched = Scheduler::new();
                     sched.init().unwrap();
-                    sched.get_task_mut(TaskId::IDLE).unwrap().saved_rsp = 0x10;
+                    sched.get_task_mut(TaskId::IDLE).unwrap().saved_sp = 0x10;
                     ModelCpu {
                         sched,
                         on_stack: TaskId::IDLE,
@@ -3493,7 +3493,7 @@ mod tests {
 
         // The idle task has a frame to resume, as it does once a real
         // switch has taken the CPU away from it.
-        sched.get_task_mut(TaskId::new(0, 0)).unwrap().saved_rsp = 0x1D1E;
+        sched.get_task_mut(TaskId::new(0, 0)).unwrap().saved_sp = 0x1D1E;
 
         // Voluntary yield → hook parks the task; idle is all that is left.
         let e = sched.note_entry();
@@ -3516,15 +3516,15 @@ mod tests {
         assert_eq!(sched.current_task, Some(TaskId::new(0, 0)));
         let tid = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
         // Give the new task a context to resume, as the loader would.
-        sched.get_task_mut(tid).unwrap().saved_rsp = 0xCAFE;
+        sched.get_task_mut(tid).unwrap().saved_sp = 0xCAFE;
 
         let e = sched.note_entry();
-        let rsp = sched.isr_kick(e, 0xDEAD_BEEF);
-        assert_eq!(rsp, Ok(0xCAFE));
+        let sp = sched.isr_kick(e, 0xDEAD_BEEF);
+        assert_eq!(sp, Ok(0xCAFE));
         assert_eq!(sched.current_task, Some(tid));
         assert_eq!(sched.get_task_pub(tid).unwrap().state(), TaskState::Running);
         // The idle task's context was saved where it was interrupted.
-        assert_eq!(sched.get_task_pub(TaskId::new(0, 0)).unwrap().saved_rsp, 0xDEAD_BEEF);
+        assert_eq!(sched.get_task_pub(TaskId::new(0, 0)).unwrap().saved_sp, 0xDEAD_BEEF);
     }
 
     #[test]
@@ -3532,16 +3532,16 @@ mod tests {
         let mut sched = Scheduler::new();
         sched.init().unwrap();
         let t1 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        sched.get_task_mut(t1).unwrap().saved_rsp = 0x1111;
+        sched.get_task_mut(t1).unwrap().saved_sp = 0x1111;
         let e = sched.note_entry();
         sched.schedule(e).unwrap();
         assert_eq!(sched.current_task, Some(t1));
         let t2 = sched.create_task(0x100000, 0x200000, Priority::NORMAL).unwrap();
-        sched.get_task_mut(t2).unwrap().saved_rsp = 0x2222;
+        sched.get_task_mut(t2).unwrap().saved_sp = 0x2222;
 
         let e = sched.note_entry();
-        let rsp = sched.isr_kick(e, 0xDEAD_BEEF);
-        assert_eq!(rsp, Ok(0xDEAD_BEEF));
+        let sp = sched.isr_kick(e, 0xDEAD_BEEF);
+        assert_eq!(sp, Ok(0xDEAD_BEEF));
         assert_eq!(sched.current_task, Some(t1));
         assert_eq!(sched.get_task_pub(t1).unwrap().state(), TaskState::Running);
     }
@@ -3569,7 +3569,7 @@ mod tests {
             sched.frame_of_scheduled(Ok(tid)),
             Err(BrokenSwitch::NoSavedFrame { slot: tid.slot() })
         );
-        sched.get_task_mut(tid).unwrap().saved_rsp = 0xCAFE;
+        sched.get_task_mut(tid).unwrap().saved_sp = 0xCAFE;
         assert_eq!(sched.frame_of_scheduled(Ok(tid)), Ok(0xCAFE));
     }
 
@@ -3650,7 +3650,7 @@ mod tests {
 
         sched.arm_quiesce(tid, QUIESCE_TEST_CHANNEL_ID).unwrap();
         // Idle has a frame to resume, as after a real switch away from it.
-        sched.get_task_mut(TaskId::new(0, 0)).unwrap().saved_rsp = 0x1D1E;
+        sched.get_task_mut(TaskId::new(0, 0)).unwrap().saved_sp = 0x1D1E;
 
         let e = sched.note_entry();
         assert_eq!(sched.isr_tick_and_schedule(e, 0xDEAD_BEEF), Ok(0x1D1E));
@@ -3674,14 +3674,14 @@ mod tests {
         assert_eq!(sched.current_task, Some(tid));
 
         // No arm_quiesce — voluntary_yield must not park.
-        sched.get_task_mut(TaskId::new(0, 0)).unwrap().saved_rsp = 0x1D1E;
+        sched.get_task_mut(TaskId::new(0, 0)).unwrap().saved_sp = 0x1D1E;
         let e = sched.note_entry();
         assert!(sched.voluntary_yield(e, 0xDEAD_BEEF).is_ok());
 
         let task = sched.get_task_pub(tid).unwrap();
         assert_eq!(task.block_reason(), None);
         // The yield itself doesn't transition state — voluntary_yield
-        // saves rsp + reschedules; the task stays Running (or becomes
+        // saves sp + reschedules; the task stays Running (or becomes
         // Ready when displaced) but is never Blocked without an
         // explicit reason.
         assert!(!task.is_blocked());
@@ -3712,7 +3712,7 @@ mod tests {
 
         // Hook fires (e.g. via the next ISR tick on this CPU): clears
         // the hint, leaves block_reason = MessageWait intact.
-        sched.get_task_mut(TaskId::new(0, 0)).unwrap().saved_rsp = 0x1D1E;
+        sched.get_task_mut(TaskId::new(0, 0)).unwrap().saved_sp = 0x1D1E;
         let e = sched.note_entry();
         assert!(sched.isr_tick_and_schedule(e, 0xDEAD_BEEF).is_ok());
 

@@ -860,7 +860,7 @@ fn alloc_kernel_stack(entry_point: u64) -> Result<(u64, u64), LoaderError> {
 
     // Set up SavedContext at the top of the kernel stack.
     // On AArch64, the timer ISR stub uses a 288-byte frame (272-byte SavedContext
-    // rounded up to 16-byte alignment). The saved_rsp must match so that
+    // rounded up to 16-byte alignment). The task's `saved_sp` must match so that
     // `add sp, sp, #288` on restore gives the exact kernel stack top.
     #[cfg(target_arch = "aarch64")]
     const ISR_FRAME_SIZE: u64 = 288;
@@ -1062,7 +1062,7 @@ fn place_at_slot(
     // Set process_id and CR3 on the task
     if let Some(task) = scheduler.get_task_mut_pub(task_id) {
         task.process_id = Some(built.process_id);
-        task.cr3 = built.cr3;
+        task.page_table_root = built.cr3;
     }
 
     Ok(LoadedProcess {
@@ -2025,7 +2025,7 @@ mod tests {
         assert_eq!(task.state(), TaskState::Created);
         assert!(!task.in_ready_queue);
         assert_eq!(task.process_id, Some(ProcessId::new(9, 3)));
-        assert_eq!(task.cr3, 0x1234_5000);
+        assert_eq!(task.page_table_root, 0x1234_5000);
         assert_eq!(task.kernel_stack_top, 0xFFFF_8000_0010_8000);
     }
 

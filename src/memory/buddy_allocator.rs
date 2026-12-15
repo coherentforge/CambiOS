@@ -143,7 +143,8 @@ impl BuddyAllocator {
     /// that temporary pushes RSP into the next task's kstack below,
     /// silently stomping saved SavedContext frames there. Observable
     /// symptom prior to this fix: every `sys::spawn` zeroed the
-    /// previously-adjacent task's saved_rsp region, triggering a #GP on
+    /// previously-adjacent task's saved context (the frame its `saved_sp`
+    /// points at), triggering a #GP on
     /// the next iretq into that task (worked around by the BYPASS in
     /// src/arch/x86_64/mod.rs::yield_inner).
     ///
