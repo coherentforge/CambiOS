@@ -378,14 +378,11 @@ let decision = crate::policy::policy_check(
     syscall_num as u32,
 );
 if let InterceptDecision::Deny(_) = decision {
-    crate::audit::emit(crate::audit::RawAuditEvent::syscall_denied(
-        ctx.process_id, syscall_num, crate::audit::now(), 0,
-    ));
-    return Err(SyscallError::PermissionDenied);
+    return Err(deny(&ctx));
 }
 ```
 
-(The third argument was written `ctx.cr3` here until 2026-12-14, when `SyscallContext::cr3` was renamed `page_table_root`.)
+(The third argument was written `ctx.cr3` here until 2026-12-14, when `SyscallContext::cr3` was renamed `page_table_root`. The denial arm emitted its `syscall_denied` audit record inline until 2026-12-15 (commit ec7f342); `deny` now writes the record and builds the error for every refusal in the dispatcher.)
 
 `policy::policy_check` is the in-kernel half of this ADR. It encapsulates the per-CPU cache, the upcall to the userspace policy service on miss, and the `BlockReason::PolicyWait` wait-state. Returning an `InterceptDecision` keeps the decision type aligned with the original ADR-002 vocabulary and with `DenyReason::SyscallNotPermitted` (which `policy_check` emits on the deny path).
 

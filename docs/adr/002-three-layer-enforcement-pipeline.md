@@ -236,14 +236,11 @@ let decision = crate::policy::policy_check(
     syscall_num as u32,
 );
 if let InterceptDecision::Deny(_) = decision {
-    crate::audit::emit(crate::audit::RawAuditEvent::syscall_denied(
-        ctx.process_id, syscall_num, crate::audit::now(), 0,
-    ));
-    return Err(SyscallError::PermissionDenied);
+    return Err(deny(&ctx));
 }
 ```
 
-(The third argument was written `ctx.cr3` here until 2026-12-14. `SyscallContext::cr3` was renamed `page_table_root` that day: the value is a page-table root on all three architectures, and CR3 is the x86_64 register that holds it.)
+(The third argument was written `ctx.cr3` here until 2026-12-14. `SyscallContext::cr3` was renamed `page_table_root` that day: the value is a page-table root on all three architectures, and CR3 is the x86_64 register that holds it. The denial arm wrote its `syscall_denied` audit record inline and returned `SyscallError::PermissionDenied` itself until 2026-12-15 (commit ec7f342); `deny` now does both, for this arm and for every other refusal in the dispatcher, so the record cannot be left out.)
 
 `policy_check` is the in-kernel half of ADR-006's externalized policy service. It consults a per-CPU cache, may upcall to the userspace policy service on miss (blocking the calling task on `BlockReason::PolicyWait`), and returns an `InterceptDecision`. The kernel calls it directly: no trait, no enum dispatch, no virtual call. ADR-006's authority over Layer 1 is unchanged. Only the wiring changed.
 

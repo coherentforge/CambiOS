@@ -180,7 +180,7 @@ All bounds (`MODULE_NAME_MAX`, `RESERVED_ENDPOINTS_MAX`, `GRANTS_MAX`, `DEPS_MAX
 
 Explicitly out of scope, to avoid the "describe the whole process tree" trap:
 
-- **Unreserved endpoints** — processes the manifest does not describe (PE-compat sandboxes, transient workers, anything a manifest-declared process spawns that is not itself a manifest entry — no such spawner exists at v1) register self-chosen endpoint numbers from the unreserved range via `SYS_REGISTER_ENDPOINT` (first-come). There is no dynamic endpoint allocator yet; when one is needed it allocates from the unreserved range and the reservation table needs no change.
+- **Unreserved endpoints** — processes the manifest does not describe (PE-compat sandboxes, transient workers, anything a manifest-declared process spawns that is not itself a manifest entry — no such spawner exists at v1) register self-chosen endpoint numbers from the unreserved range via `SYS_REGISTER_ENDPOINT`. First-come means one registrant: the first process to register an unreserved endpoint holds it until it exits, and a second process is refused while it does (§ Endpoint reservation check). There is no dynamic endpoint allocator yet; when one is needed it allocates from the unreserved range and the reservation table needs no change.
 - **Lifecycle of on-demand entries** — the shell spawning a game, the terminal spawning hello-window. These *are* manifest entries (lifetime `OnDemand`: derived AID, reserved endpoints, narrow grants — "tree runs as tree"), but they are not init's concern: the spawner is the parent and owns lifecycle. Which *Principal* an app acts for is the vault's later, additive axis ([ADR-033](033-multi-principal-vault.md) `bind_for_spawn`), not a manifest field. A spawn of a name the manifest does not declare is a typed reject — since migration step 9 there is no other spawn path. Subsequent grant decisions remain [ADR-006](006-policy-service.md)'s territory.
 - **Policy** — who can call which syscall, who can create channels, who can delegate capabilities. That's the policy service's job ([ADR-006](006-policy-service.md)). The manifest declares *initial* capabilities at spawn; policy decides *subsequent* grants and revocations.
 - **Table sizing until post-v1** — ADR-008 § 7 commits that `TableSizingPolicy` moves into the manifest eventually. This ADR defines the manifest shape that migration targets, but does not land the migration itself. See the Migration Path section.
@@ -209,7 +209,7 @@ The kernel removed (migration step 9, 2026-09-15):
 
 The kernel adds:
 
-- The **endpoint-reservation table**: dense `[EndpointReservation; MAX_ENDPOINTS]`, each slot `Unreserved` (first-come, as today) or `Reserved(aid)`. Checked inside `SYS_REGISTER_ENDPOINT` before the existing self-grant logic. Write-once at boot.
+- The **endpoint-reservation table**: dense `[EndpointReservation; MAX_ENDPOINTS]`, each slot `Unreserved` (first-come, one registrant) or `Reserved(aid)`. Read by `SYS_REGISTER_ENDPOINT`, which hands the slot to the capability manager's registration step (§ Endpoint reservation check). Write-once at boot.
 - The **spawn-grant table**: module name → (AID, grants). Write-once at boot.
 - The **manifest transcription path** in boot-module load: identify the manifest module by name, verify ARCSIG, parse via `cambios-manifest`, populate both tables. Invalid manifest → typed boot error ([ADR-021](021-typed-boot-error-propagation.md); `make check-boot-panics` applies). Absent manifest → typed `ManifestModuleMissing` boot failure (since step 9 nothing else starts services).
 - **`handle_spawn` is manifest-only**: the requested name must be in the spawn-grant table (else `InvalidArg`); the row's transcribed `SpawnAuthority` decides who may spawn it (`InitOnly` for boot-wave rows — init is PID 1, structural, kernel-created; `AnyCreateProcessHolder` for `OnDemand` rows); then bind the row's AID and install exactly the row's grants. There is no other path. The new task is created in `TaskState::Created`: it holds its slot, is in no ready queue, and no scheduler decision can select it. `handle_spawn` admits it only after the process is registered, the row's AID bound, its grants installed and, for the policy service, the kernel's record of it written. If any step fails, the task and its process are discarded and `SYS_SPAWN` returns an error. Init's creation at boot takes the same two steps.
@@ -304,19 +304,32 @@ Steady state: init supervises exits, dispatches restarts per policy
 
 ### Endpoint reservation check
 
-`SYS_REGISTER_ENDPOINT(n)` gains one check before its current self-grant logic:
+`SYS_REGISTER_ENDPOINT(n)` reads the reservation slot, then makes the decision, the grant and the registrant record in one step under `CAPABILITY_MANAGER` (`CapabilityManager::register_endpoint`), so two processes racing for one endpoint cannot both win:
 
 ```rust
-match endpoint_reservation_table[n] {
-    Unreserved => { /* proceed as today */ }
-    Reserved(aid) if caller.principal().aid() == &aid => { /* proceed */ }
-    Reserved(_) => return Err(SyscallError::PermissionDenied),
+// handle_register_endpoint. The reservation table is read before
+// CAPABILITY_MANAGER is taken; the two are never held together.
+let reserved_for = ENDPOINT_RESERVATIONS.owner(n);   // None = Unreserved
+
+// CapabilityManager::register_endpoint(caller, n, reserved_for)
+match reserved_for {
+    Some(aid) if principal_of(caller).aid() == &aid => { /* proceed */ }
+    Some(_) => return Err(NotReservationOwner),
+    None => match registrants[n] {
+        Free => { /* proceed */ }
+        Held(holder) if holder == caller => { /* proceed */ }
+        Held(holder) => return Err(HeldByAnother(holder)),
+    },
 }
+grant(caller, n, FULL)?;
+registrants[n] = Held(caller);
 ```
 
-The table is a flat `[EndpointReservation; MAX_ENDPOINTS]` — ARCHITECTURAL lockstep with `MAX_ENDPOINTS` (an endpoint that exists is reservable; at 64 endpoints the table is ~2 KB). Endpoints the manifest does not list stay `Unreserved` and behave exactly as today. Endpoint 0 is structurally unreservable (it is the `REPLY_ENDPOINT` "unset" sentinel); endpoint 1 is init's.
+Every refusal reaches the caller as `PermissionDenied` with a `cap.denied` audit record ([ADR-007](007-capability-revocation-and-telemetry.md)); the caller holds nothing new and the endpoint's queue is not touched. A granted registration clears the queue: what was queued was addressed to an earlier registrant.
 
-Restarts need no table change by design: reservations are keyed by AID, not by process, so a restarted service binds the same manifest AID and legitimately re-registers the same endpoint. [ADR-019](019-process-fault-reaping-and-peer-generation.md)'s endpoint *generation* counter — not this table — is what signals "new incarnation" to clients.
+The table is a flat `[EndpointReservation; MAX_ENDPOINTS]` — ARCHITECTURAL lockstep with `MAX_ENDPOINTS` (an endpoint that exists is reservable; at 64 endpoints the table is ~2 KB). Endpoints the manifest does not list stay `Unreserved`. An unreserved endpoint has at most one registrant: the record is a `[EndpointRegistrant; MAX_ENDPOINTS]` in the capability manager (`Free` or `Held(pid)`), written by a granted registration and freed when the registrant's capability table is dropped at reap. Without it the first registrant's messages were readable by any process that registered the same number after it. Endpoint 0 is structurally unreservable (it is the `REPLY_ENDPOINT` "unset" sentinel); endpoint 1 is init's.
+
+Restarts need no table change by design: reservations are keyed by AID, not by process, so a restarted service binds the same manifest AID and legitimately re-registers the same endpoint; the registrant record is not consulted for a reserved endpoint and is overwritten by the new instance. It follows that two live processes bound to one AID can both register that AID's endpoint, the second replacing the first: nothing in the kernel limits a manifest row to one live instance ([STATUS.md](../../STATUS.md) Known issues). [ADR-019](019-process-fault-reaping-and-peer-generation.md)'s endpoint *generation* counter — not this table — is what signals "new incarnation" to clients.
 
 ### Restart and backoff
 
@@ -351,6 +364,7 @@ The `TableSizingPolicy` defined in ADR-008 § 2 stays compile-time for the initi
 | Threat | Without init/manifest | With init/manifest |
 |---|---|---|
 | Rogue process squats core service endpoint | Succeeds if timing works — `SYS_REGISTER_ENDPOINT(16)` is unconditional | Kernel rejects: reservation table enforces per-endpoint AID ownership, and per-service AIDs make the check discriminating (bootstrap-bound user spawns cannot claim fs-service's slot) |
+| A process registers an unreserved endpoint another process is receiving on, and reads its queue | Succeeds: registration of an unreserved endpoint was unconditional | Kernel rejects while the first registrant is alive: one registrant per unreserved endpoint. Proven on the capability table (`verification/CLAIMS.md` C-20) |
 | Attacker replaces a service ELF at build time | Caught by existing signed-ELF verification | Same — manifest entries reference module names; the ELF's ARCSIG check still applies independently |
 | Attacker replaces the manifest blob itself | N/A (no manifest today) | Blob is ARCSIG-signed by the bootstrap key; kernel rejects unsigned/wrong-key blob before transcription |
 | Attacker adds an entry to the manifest | N/A | Blob is signed as one unit; any edit invalidates the signature |
@@ -368,6 +382,7 @@ Kernel-side additions are small and fit the verification posture:
 - The endpoint-reservation and spawn-grant tables are dense arrays with O(1) indexed / name-keyed lookup, written once at boot (the `BOOTSTRAP_PRINCIPAL` lifecycle — outside the lock hierarchy entirely).
 - The transcription parse is a bounded loop over `entry_count` fixed-size records — a pure function over a byte slice, shared with userspace via `cambios-manifest`, host-tested against every structural error case, and a natural Kani target ("parsed tables ≡ well-formed blob content").
 - `handle_spawn`'s manifest branch is a name-keyed table lookup plus a bounded grant-application loop.
+- The registration step is one function over the capability table and a dense registrant array, with three Kani harnesses (`verification/CLAIMS.md` C-20): one registrant per unreserved endpoint, exit frees every registration, a reserved endpoint admits only its AID.
 - Deleting `BootGate`, `BOOT_MODULE_ORDER`, and `SYS_MODULE_READY` removes more verification surface than the additions introduce.
 
 Init itself is user-space and is **not** in the kernel verification target. Its correctness is enforced through:
@@ -489,3 +504,21 @@ Deleting the legacy path at step 9 required an answer for apps. The answer chose
 **What it does not cover.** The spawner's own `CreateProcess` check is unchanged by this entry. The ordering is enforced by the witness type and checked by host tests (`test_created_task_is_never_scheduled`, `test_admit_refuses_a_witness_for_another_process`, the `register_and_install_row_*` tests) and by the scheduler model test, which now creates, admits and discards tasks among its other events; there is no ring-3 reproduction of the original window, which was a few instructions wide on another CPU.
 
 **Prior wording (for the record).** § 5, the `handle_spawn` bullet, ended at "then bind the row's AID and install exactly the row's grants. There is no other path."
+
+### 2026-12-14 — an unreserved endpoint has one registrant (commit 22d0d98)
+
+**Why the body changed.** § 3 and § 5 called an unreserved endpoint "first-come", and § Endpoint reservation check said `SYS_REGISTER_ENDPOINT` "gains one check before its current self-grant logic". The self-grant logic had no check of its own, so first-come meant every-come: any process could register an unreserved endpoint another process was receiving on, receive the `FULL` capability, and read that process's queue. The body now says what first-come has to mean for the word to hold, and shows the decision where it lives: one step in the capability manager, with the reservation slot as its input.
+
+**What it does not cover.** A process that is exiting holds its registrations until `reap_process` drops its capability table, which is after its parent is woken ([ADR-019](019-process-fault-reaping-and-peer-generation.md) § Reap-path lock order): a parent that respawns at once can be refused for that instant. Two live processes bound to one AID can both register that AID's reserved endpoint.
+
+**Prior wording (for the record).** § 3: "register self-chosen endpoint numbers from the unreserved range via `SYS_REGISTER_ENDPOINT` (first-come)." § 5: "each slot `Unreserved` (first-come, as today) or `Reserved(aid)`. Checked inside `SYS_REGISTER_ENDPOINT` before the existing self-grant logic." § Endpoint reservation check: "`SYS_REGISTER_ENDPOINT(n)` gains one check before its current self-grant logic:" followed by
+
+```rust
+match endpoint_reservation_table[n] {
+    Unreserved => { /* proceed as today */ }
+    Reserved(aid) if caller.principal().aid() == &aid => { /* proceed */ }
+    Reserved(_) => return Err(SyscallError::PermissionDenied),
+}
+```
+
+and "Endpoints the manifest does not list stay `Unreserved` and behave exactly as today." The Restarts paragraph ended its first sentence at "legitimately re-registers the same endpoint." The threat-model table had no row for an unreserved endpoint, and § Verification Stance did not name the registration step.
