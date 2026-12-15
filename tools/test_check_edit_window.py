@@ -367,6 +367,36 @@ class PublishedChange(unittest.TestCase):
         result = self.push(remote_oid=ZERO_OID)
         self.assertEqual(result.returncode, 1, result.stderr)
 
+    # The remote's tip is a commit this clone lacks: someone pushed since
+    # the last fetch. `<remote>..<local>` cannot be walked, and until
+    # 2026-12-15 the person pushing got a traceback from `git rev-list`.
+    UNKNOWN_TIP = "1" * 40
+
+    def test_a_remote_tip_this_clone_lacks_is_a_notice_not_a_traceback(self):
+        self.claude_commit_on_topic()
+        result = self.push(remote_oid=self.UNKNOWN_TIP)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("is not in this clone", result.stderr)
+        # The commit is still checked, and a.txt is not in the edit log.
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("a.txt", result.stderr)
+
+    def test_a_remote_tip_this_clone_lacks_does_not_refuse_a_logged_change(self):
+        self.claude_commit_on_topic()
+        log = self.repo / ".git" / "claude-edit-log" / "s1.jsonl"
+        log.write_text('{"file": "a.txt"}\n')
+        result = self.push(remote_oid=self.UNKNOWN_TIP)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("is not in this clone", result.stderr)
+
+    def test_a_remote_tip_this_clone_lacks_skips_what_origin_already_has(self):
+        # Only the commits no trusted remote has: the one already on
+        # origin/topic is not checked again, though the range is unknown.
+        self.claude_commit_on_topic()
+        self.git("push", "-q", "origin", "topic")
+        result = self.push(remote_oid=self.UNKNOWN_TIP)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_a_binary_change_is_refused(self):
         self.publish_then_rebase(lambda: (self.repo / "b.bin").write_bytes(bytes(range(255, -1, -1))))
         result = self.push()

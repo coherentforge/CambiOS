@@ -63,6 +63,10 @@ What the hooks require of a commit is stated in the root [CLAUDE.md](../../CLAUD
 #    has changed it identically (per-file patch-id, whitespace kept): a
 #    rebase or cherry-pick of published work. A change only on another
 #    remote, or binary, does not.
+#    When the remote's tip is a commit this clone lacks (someone pushed
+#    since the last fetch), the gate says so and checks every pushed
+#    commit no trusted remote has; git then refuses the push itself
+#    (2026-12-15; it was a traceback before).
 #    Don't re-touch a file just to create a log entry; that is a human's
 #    call.
 #    One derived-file case is accepted (2026-11-22): a Cargo.lock that

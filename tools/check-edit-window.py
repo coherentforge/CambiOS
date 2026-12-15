@@ -91,6 +91,18 @@ the time we reach here the commit-to-session correspondence has
 been verified once. The pre-push gate is the catch-anything
 backstop.
 
+# A remote tip this clone does not have
+
+When someone else has pushed since the last fetch, the remote oid git
+hands the hook names a commit this clone lacks, and `<remote>..<local>`
+cannot be walked: `git rev-list` exits 128. Until 2026-12-15 that
+reached the person pushing as a Python traceback. The gate now says
+what happened and inspects what it would for a new branch: every
+commit being pushed that no trusted remote has. That is the range and
+possibly more, so nothing goes unchecked. Git then refuses the push
+itself unless it is forced, and after a fetch the ordinary range
+applies.
+
 # Gradual rollout
 
 If no edit logs exist (no session id ever reached the writer, see
@@ -330,6 +342,14 @@ def commit_files(commit: str) -> list[str]:
     return out.splitlines() if out else []
 
 
+def commit_is_local(oid: str) -> bool:
+    """Whether this clone has the commit `oid`."""
+    return subprocess.run(
+        ["git", "cat-file", "-e", f"{oid}^{{commit}}"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+
 def commits_in_range(local_oid: str, remote_oid: str, remotes: list[str]) -> list[str]:
     """Walk commits being pushed. On branch creation (remote == zero
     oid), inspect the entire new branch; on an update, the commits
@@ -345,6 +365,19 @@ def commits_in_range(local_oid: str, remote_oid: str, remotes: list[str]) -> lis
     elif local_oid == ZERO_OID:
         # Branch deletion — nothing being pushed forward to inspect.
         return []
+    elif not commit_is_local(remote_oid):
+        # The remote's tip is a commit this clone lacks, so the range
+        # cannot be walked. Inspect as for a new branch: a superset of
+        # the range (module docstring, "A remote tip this clone does not
+        # have").
+        print(
+            f"NOTICE: the remote's tip {remote_oid[:12]} is not in this clone: "
+            "someone has pushed since the last fetch. Checking every commit "
+            "being pushed that no trusted remote has. Git will refuse this "
+            "push unless it is forced; `git fetch`, then rebase or merge.",
+            file=sys.stderr,
+        )
+        rev_args = ["git", "rev-list", local_oid, "--not", *remote_args(remotes)]
     else:
         rev_args = ["git", "rev-list", f"{remote_oid}..{local_oid}", "--not",
                     *remote_args(remotes)]
