@@ -11,8 +11,8 @@
 //!
 //! 1. Create `arch/<target>/mod.rs` with the same public API as `x86_64/mod.rs`
 //! 2. Add a `#[cfg(target_arch = "<target>")]` block below
-//! 3. Implement: SavedContext, context_save/restore/switch, timer_isr_stub,
-//!    GDT/privilege setup, syscall entry
+//! 3. Implement: SavedContext, a trap exit that restores the SavedContext
+//!    its handler returned, yield_save_and_switch, privilege setup, syscall entry
 //! 4. Keep the scheduler's masking precondition (ADR-001 § Task Migration):
 //!    interrupts stay masked from each call to `on_timer_isr`,
 //!    `on_resched_ipi` or `on_voluntary_yield` until the stack switch onto
