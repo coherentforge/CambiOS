@@ -727,10 +727,10 @@ fn map_user_image(
             // .text and .rodata sharing the same 4 KiB page). If so, reuse
             // the existing frame instead of allocating and re-mapping.
             // SAFETY: page_table_root is a valid PML4/L0 physical address allocated by
-            // create_process. page_table_from_cr3 creates a temporary reference
+            // create_process. page_table_from_root creates a temporary reference
             // via the HHDM. translate performs a read-only walk.
             let frame_phys = unsafe {
-                let pt = paging::page_table_from_cr3(page_table_root);
+                let pt = paging::page_table_from_root(page_table_root);
                 paging::translate(&pt, page_vaddr)
             };
 
@@ -753,7 +753,7 @@ fn map_user_image(
                 // SAFETY: page_table_root is a valid PML4 from create_process_page_table(). The
                 // frame is freshly allocated and zeroed.
                 let mapped = unsafe {
-                    let mut pt = paging::page_table_from_cr3(page_table_root);
+                    let mut pt = paging::page_table_from_root(page_table_root);
                     paging::map_page(&mut pt, page_vaddr, frame.addr, flags, frame_alloc)
                 };
                 if mapped.is_err() {
@@ -821,7 +821,7 @@ fn map_user_image(
         // SAFETY: page_table_root is valid, frame is freshly allocated. user_rw grants
         // read/write/user-accessible permission for the stack.
         let mapped = unsafe {
-            let mut pt = paging::page_table_from_cr3(page_table_root);
+            let mut pt = paging::page_table_from_root(page_table_root);
             paging::map_page(
                 &mut pt,
                 stack_base + (i as u64 * PAGE_SIZE),

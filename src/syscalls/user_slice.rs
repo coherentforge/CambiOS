@@ -144,9 +144,9 @@ fn user_page_phys(page_table_root: u64, vaddr: u64, access: UserAccess) -> Optio
         return None;
     }
     // SAFETY: page_table_root is the calling process's root page table, from the
-    // SyscallContext the slice borrows. page_table_from_cr3 builds a
+    // SyscallContext the slice borrows. page_table_from_root builds a
     // temporary handle through the HHDM; translate_user only reads it.
-    let mut pt = unsafe { crate::memory::paging::page_table_from_cr3(page_table_root) };
+    let mut pt = unsafe { crate::memory::paging::page_table_from_root(page_table_root) };
     let phys = crate::memory::paging::translate_user(&mut pt, vaddr, access)?;
     let info = crate::boot::try_info()?;
     frame_is_ram(info.memory_regions(), phys).then_some(phys)

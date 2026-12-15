@@ -949,7 +949,7 @@ impl SyscallDispatcher {
                         let rollback_vaddr = base_vaddr + (j as u64 * 4096);
                         // SAFETY: page_table_root is valid, pages were just mapped above.
                         unsafe {
-                            let mut pte = crate::memory::paging::page_table_from_cr3(ctx.page_table_root);
+                            let mut pte = crate::memory::paging::page_table_from_root(ctx.page_table_root);
                             if let Ok(freed) = crate::memory::paging::unmap_page(&mut pte, rollback_vaddr) {
                                 let _ = fa_guard.free(freed);
                             }
@@ -976,7 +976,7 @@ impl SyscallDispatcher {
             let mut fa_guard = crate::FRAME_ALLOCATOR.lock();
             // SAFETY: page_table_root is valid (non-zero, checked above). Frame is fresh.
             unsafe {
-                let mut pt = crate::memory::paging::page_table_from_cr3(ctx.page_table_root);
+                let mut pt = crate::memory::paging::page_table_from_root(ctx.page_table_root);
                 crate::memory::paging::map_page(
                     &mut pt,
                     page_vaddr,
@@ -1027,7 +1027,7 @@ impl SyscallDispatcher {
             // SAFETY: page_table_root is valid (non-zero, checked above). These pages were
             // mapped by handle_allocate and recorded in the VMA tracker.
             unsafe {
-                let mut pte = crate::memory::paging::page_table_from_cr3(ctx.page_table_root);
+                let mut pte = crate::memory::paging::page_table_from_root(ctx.page_table_root);
                 if let Ok(freed_frame) = crate::memory::paging::unmap_page(&mut pte, page_vaddr) {
                     let _ = crate::cached_free_frame(freed_frame);
                 }
@@ -1880,7 +1880,7 @@ impl SyscallDispatcher {
 
             // SAFETY: page_table_root is valid, phys_addr is validated above.
             unsafe {
-                let mut pt = crate::memory::paging::page_table_from_cr3(ctx.page_table_root);
+                let mut pt = crate::memory::paging::page_table_from_root(ctx.page_table_root);
                 crate::memory::paging::map_page(
                     &mut pt,
                     page_vaddr,
@@ -1982,7 +1982,7 @@ impl SyscallDispatcher {
 
             // SAFETY: page_table_root is valid, frame is fresh.
             unsafe {
-                let mut pt = crate::memory::paging::page_table_from_cr3(ctx.page_table_root);
+                let mut pt = crate::memory::paging::page_table_from_root(ctx.page_table_root);
                 crate::memory::paging::map_page(
                     &mut pt,
                     page_vaddr,
@@ -2091,7 +2091,7 @@ impl SyscallDispatcher {
             // framebuffer memory is outside the frame allocator's
             // tracked range (Limine reports it as Framebuffer, not Usable).
             unsafe {
-                let mut pt = crate::memory::paging::page_table_from_cr3(ctx.page_table_root);
+                let mut pt = crate::memory::paging::page_table_from_root(ctx.page_table_root);
                 crate::memory::paging::map_page(
                     &mut pt,
                     page_vaddr,
@@ -3072,7 +3072,7 @@ impl SyscallDispatcher {
             let mut fa_guard = crate::FRAME_ALLOCATOR.lock();
             // SAFETY: ctx.page_table_root is a valid PML4/L0 for this process.
             unsafe {
-                let mut pt = crate::memory::paging::page_table_from_cr3(ctx.page_table_root);
+                let mut pt = crate::memory::paging::page_table_from_root(ctx.page_table_root);
                 crate::memory::paging::map_range(
                     &mut pt,
                     vaddr,
@@ -3203,7 +3203,7 @@ impl SyscallDispatcher {
                 // (checked non-zero above), live for the whole syscall;
                 // FRAME_ALLOCATOR is held across the walk (ADR-034 §1,
                 // occupancy class 2).
-                let mut pt = unsafe { crate::memory::paging::page_table_from_cr3(ctx.page_table_root) };
+                let mut pt = unsafe { crate::memory::paging::page_table_from_root(ctx.page_table_root) };
 
                 // Map page by page, counting, so a failure part-way can
                 // unmap exactly what this call mapped. Bounded by
@@ -3656,7 +3656,7 @@ impl SyscallDispatcher {
                         // FRAME_ALLOCATOR for the duration of the walk.
                         unsafe {
                             let mut page_table =
-                                crate::memory::paging::page_table_from_cr3(creator_root);
+                                crate::memory::paging::page_table_from_root(creator_root);
                             let remap_creator = !creator_writable && tombstone != 0;
                             for i in 0..record.num_pages as u64 {
                                 let vaddr = record.creator_vaddr + i * 4096;
@@ -3696,7 +3696,7 @@ impl SyscallDispatcher {
                             // SAFETY: same reasoning as creator side.
                             unsafe {
                                 let mut page_table =
-                                    crate::memory::paging::page_table_from_cr3(peer_root);
+                                    crate::memory::paging::page_table_from_root(peer_root);
                                 let remap_peer = !peer_writable && tombstone != 0;
                                 for i in 0..record.num_pages as u64 {
                                     let vaddr = record.peer_vaddr + i * 4096;
@@ -4710,7 +4710,7 @@ impl SyscallDispatcher {
             let mut fa_guard = crate::FRAME_ALLOCATOR.lock();
             // SAFETY: ctx.page_table_root is a valid PML4/L0 for this process.
             unsafe {
-                let mut pt = crate::memory::paging::page_table_from_cr3(ctx.page_table_root);
+                let mut pt = crate::memory::paging::page_table_from_root(ctx.page_table_root);
                 crate::memory::paging::map_range(
                     &mut pt,
                     vaddr,

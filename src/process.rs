@@ -944,7 +944,7 @@ impl ProcessDescriptor {
                 // is terminated so its page table is not loaded in
                 // any CPU's CR3.
                 let mut pt = unsafe {
-                    paging::page_table_from_cr3(self.page_table_root)
+                    paging::page_table_from_root(self.page_table_root)
                 };
                 for page_idx in 0..entry.num_pages as usize {
                     let vaddr = entry.base_vaddr + (page_idx as u64) * PAGE_SIZE;

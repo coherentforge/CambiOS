@@ -250,17 +250,17 @@ pub mod paging {
     }
 
     /// Build a handle from a raw root phys address (e.g. from a
-    /// `ProcessDescriptor::cr3` field).
+    /// `ProcessDescriptor::page_table_root` field).
     ///
-    /// Named `page_table_from_cr3` for API compatibility with code that
-    /// predates the multi-arch port — the field name on
-    /// `ProcessDescriptor` kept its x86 origin.
+    /// The same name and argument as the x86_64 function in
+    /// `paging.rs`, so portable callers name one function on every
+    /// architecture.
     ///
     /// # Safety
-    /// `cr3` must be the physical address of a valid L0 page table.
-    pub unsafe fn page_table_from_cr3(cr3: u64) -> PageTableRef {
+    /// `root` must be the physical address of a valid L0 page table.
+    pub unsafe fn page_table_from_root(root: u64) -> PageTableRef {
         PageTableRef {
-            root_phys: cr3 & !0xFFF,
+            root_phys: root & !0xFFF,
         }
     }
 

@@ -844,7 +844,7 @@ pub unsafe fn map_blob_into(
         // `blob.phys_base` is page-aligned by construction in
         // `retain_blob`, and the frames are module memory or the
         // never-freed copy, so mapping them read-only aliases nothing.
-        let mut pt = unsafe { crate::memory::paging::page_table_from_cr3(root_phys) };
+        let mut pt = unsafe { crate::memory::paging::page_table_from_root(root_phys) };
         crate::memory::paging::map_page(
             &mut pt,
             cambios_manifest::MANIFEST_USER_VADDR + (page as u64) * 4096,

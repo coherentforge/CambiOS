@@ -526,10 +526,10 @@ pub unsafe fn map_redistributors(reported: usize) -> Result<u32, BootError> {
     // SAFETY: reading TTBR1_EL1 at EL1 is always valid; it holds the kernel
     // page-table root.
     let root_phys = unsafe { crate::arch::aarch64::paging::kernel_root_phys() };
-    // SAFETY: `root_phys` is the kernel page-table root read just above;
+    // SAFETY: `root_phys` is the kernel's root page table, read just above;
     // single-threaded boot (caller contract), so no other reference to it
     // is live.
-    let mut pt = unsafe { crate::memory::paging::page_table_from_cr3(root_phys) };
+    let mut pt = unsafe { crate::memory::paging::page_table_from_root(root_phys) };
     {
         let mut fa = crate::FRAME_ALLOCATOR.lock();
         // Bounded: cpus <= GICR_REGION_CPUS (123), so at most 3,936 pages.

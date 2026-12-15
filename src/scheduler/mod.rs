@@ -289,7 +289,7 @@ fn switch_hint_for_current(sched: &Scheduler) -> Option<ContextSwitchHint> {
         let page_table_root = if task.page_table_root != 0 {
             task.page_table_root
         } else {
-            crate::kernel_cr3()
+            crate::kernel_page_table_root()
         };
         let task_slot = task.id.slot();
         crate::arch::fp_switch_out(task_slot);

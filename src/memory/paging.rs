@@ -95,12 +95,12 @@ pub unsafe fn active_page_table() -> OffsetPageTable<'static> {
     unsafe { OffsetPageTable::new(pml4_ref, VirtAddr::new(hhdm)) }
 }
 
-/// Get an OffsetPageTable for a specific PML4 physical address via HHDM.
+/// Get an OffsetPageTable for a specific root (PML4) physical address via HHDM.
 ///
 /// # Safety
 /// `pml4_phys` must point to a valid PML4 page table frame.
 /// Only one mutable reference may exist at a time.
-pub unsafe fn page_table_from_cr3(pml4_phys: u64) -> OffsetPageTable<'static> {
+pub unsafe fn page_table_from_root(pml4_phys: u64) -> OffsetPageTable<'static> {
     let hhdm = crate::hhdm_offset();
     let virt = (pml4_phys + hhdm) as *mut PageTable;
     // SAFETY: pml4_phys was obtained from create_process_page_table() or Cr3::read().

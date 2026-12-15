@@ -86,7 +86,7 @@ pub mod memory {
 
     /// Stub mirroring the kernel's `crate::memory::paging` module.
     /// The kernel ships two implementations (one per cfg-arch); both
-    /// expose `page_table_from_cr3` and `translate_user`, but with
+    /// expose `page_table_from_root` and `translate_user`, but with
     /// different page-table types (`OffsetPageTable<'static>` on x86_64,
     /// `PageTableRef` on others). For the proof crate the type is
     /// irrelevant: `validate()` never calls these functions, and the
@@ -103,7 +103,7 @@ pub mod memory {
 
         /// # Safety
         /// Stub — never called from proven paths. Real kernel walks PML4.
-        pub unsafe fn page_table_from_cr3(_pml4_phys: u64) -> OffsetPageTable<'static> {
+        pub unsafe fn page_table_from_root(_root_phys: u64) -> OffsetPageTable<'static> {
             OffsetPageTable {
                 _phantom: core::marker::PhantomData,
             }

@@ -1466,9 +1466,9 @@ pub fn cached_free_frame(frame: PhysFrame) -> Result<(), FrameAllocError> {
 /// Physical address + HHDM_OFFSET = kernel-accessible virtual address.
 static HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
 
-/// Kernel PML4 physical address (set once during boot, before any user processes).
-/// Used to restore CR3 when switching back to kernel tasks.
-static KERNEL_CR3: AtomicU64 = AtomicU64::new(0);
+/// Physical address of the kernel's root page table (set once during boot, before any user processes).
+/// What a switch onto a kernel task loads into CR3, TTBR0_EL1 or satp.
+static KERNEL_PAGE_TABLE_ROOT: AtomicU64 = AtomicU64::new(0);
 
 /// Store the HHDM offset (called once from kmain after Limine response)
 pub fn set_hhdm_offset(offset: u64) {
@@ -1480,14 +1480,14 @@ pub fn hhdm_offset() -> u64 {
     HHDM_OFFSET.load(Ordering::Acquire)
 }
 
-/// Store the kernel CR3 (called once during boot)
-pub fn set_kernel_cr3(cr3: u64) {
-    KERNEL_CR3.store(cr3, Ordering::Release);
+/// Store the kernel's root page table address (called once during boot)
+pub fn set_kernel_page_table_root(root: u64) {
+    KERNEL_PAGE_TABLE_ROOT.store(root, Ordering::Release);
 }
 
-/// Get the kernel CR3 for restoring kernel address space
-pub fn kernel_cr3() -> u64 {
-    KERNEL_CR3.load(Ordering::Acquire)
+/// The kernel's root page table address, for restoring the kernel address space
+pub fn kernel_page_table_root() -> u64 {
+    KERNEL_PAGE_TABLE_ROOT.load(Ordering::Acquire)
 }
 
 /// Core subsystem initialization

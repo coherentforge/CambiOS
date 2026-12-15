@@ -543,8 +543,8 @@ pub unsafe fn init_ecam(phys_base: u64, size: u64) -> Result<(), &'static str> {
         // SAFETY: reading TTBR1_EL1 in EL1 is unconditionally valid;
         // kernel_root_phys returns the physical base of the kernel page table.
         let root_phys = unsafe { crate::arch::aarch64::paging::kernel_root_phys() };
-        // SAFETY: root_phys is the kernel page-table root read just above.
-        let mut pt = unsafe { crate::memory::paging::page_table_from_cr3(root_phys) };
+        // SAFETY: root_phys is the kernel's root page table, read just above.
+        let mut pt = unsafe { crate::memory::paging::page_table_from_root(root_phys) };
 
         let mut fa = crate::FRAME_ALLOCATOR.lock();
         for page in 0..map_pages {
