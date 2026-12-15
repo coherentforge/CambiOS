@@ -51,3 +51,5 @@ Canonical list of architecture decision records. Auto-generated from each ADR's 
 | 039 | [Network Stack Architecture: the NIC seam, a clean-room verifiable engine, and the socket boundary](039-network-stack-architecture.md) | Accepted | 2026-11-02 |
 | 040 | [Trap Entry Discipline - the Per-CPU Anchor, One x86_64 Trap Entry, Kernel-Owned Control Registers](040-trap-entry-discipline.md) | Accepted | 2026-11-25 |
 | 041 | [User FP/SIMD Register State - Soft-Float Kernels and a Per-Task Area Saved at the Task Switch](041-user-fp-simd-register-state.md) | Accepted | 2026-11-28 |
+| 042 | [Frame Ownership: every mapped frame has one owner, and only its owner returns it](042-frame-ownership.md) | Proposed | 2026-12-14 |
+| 043 | [DMA Confinement: a device reaches only the memory its driver was granted](043-dma-confinement.md) | Proposed | 2026-12-14 |
