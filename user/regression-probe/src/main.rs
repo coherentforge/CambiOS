@@ -84,6 +84,19 @@
 //!   and the probe's message must still be in the queue. The control
 //!   before it checks that the first registration of an unreserved
 //!   endpoint still succeeds.
+//! - **denial-record** (about 50 of the 59 `PermissionDenied` returns in the
+//!   syscall dispatcher emitted no audit record; the fail-closed rule is
+//!   deny and audit): the probe makes two calls a handler must refuse. A
+//!   receive on endpoint 41, which this process holds no right on: the
+//!   capability table's refusal, `cap.denied`. A spawn of `fs-service`, a
+//!   boot-wave row only init may spawn: the handler's own refusal,
+//!   `enforce.syscall_denied`. The policy service allows both syscalls for
+//!   this row, so the refusals come from the handlers, which is where the
+//!   records were missing. The probe checks that both return
+//!   `PermissionDenied`; it cannot read the audit ring, so
+//!   `make run-regress` requires the two lines audit-tail prints for the
+//!   records (`cap.denied … endpoint=41`, `enforce.syscall_denied …
+//!   syscall=25`).
 
 #![no_std]
 #![no_main]
@@ -280,6 +293,18 @@ const HELD_ENDPOINT: u32 = 40;
 /// What the probe sends itself on [`HELD_ENDPOINT`] before the takeover
 /// attempt, and must still find there after it.
 const HELD_MARKER: &[u8] = b"held-by-the-probe";
+
+/// ARCHITECTURAL: an endpoint no manifest row reserves and no process
+/// registers, so this process holds no right on it. The denial-record
+/// stage receives on it; `make run-regress` names it in a required line.
+const UNHELD_ENDPOINT: u32 = 41;
+
+/// A boot-wave manifest row on every architecture: only init may spawn it.
+const INIT_ONLY_ROW: &[u8] = b"fs-service";
+
+/// HARDWARE: `SyscallError::PermissionDenied` as a program sees it (the
+/// syscall ABI's error code, `cambios-abi`).
+const PERMISSION_DENIED: i64 = -2;
 
 /// What a correct kernel does in `trap-exec-ro`.
 const EXEC_RO_WHAT: &[u8] =
@@ -697,6 +722,29 @@ fn stage_takeover(t: &mut Tally) {
     t.record(code == 0 && kept, id, what);
 }
 
+/// The denial-record stage: two calls their handlers must refuse, one by
+/// the capability table and one by the handler's own authority check.
+/// Passes when both return `PermissionDenied`; the audit record of each is
+/// required by `make run-regress` from audit-tail's output.
+fn stage_denials(t: &mut Tally) {
+    let mut buf = [0u8; 96];
+    let receive = sys::try_recv_msg(UNHELD_ENDPOINT, &mut buf);
+    let spawn = sys::spawn(INIT_ONLY_ROW);
+    Line::new()
+        .text(b"[REGRESS] denial-record: receive on endpoint 41 rc=")
+        .hex(receive as u64)
+        .text(b", spawn of an init-only row rc=")
+        .hex(spawn as u64)
+        .emit();
+    let refused = receive == PERMISSION_DENIED && spawn == PERMISSION_DENIED;
+    let what: &[u8] = if refused {
+        b"a receive with no right and a spawn of an init-only row were refused; audit-tail prints their records"
+    } else {
+        b"a receive with no right or a spawn of an init-only row was not refused with PermissionDenied"
+    };
+    t.record(refused, b"denial-record", what);
+}
+
 /// Load `pattern` into v0-v31, FPCR and FPSR, hold it across spins,
 /// `get-time` and `yield` syscalls until the tick counter reaches
 /// `deadline`, then store the registers into `out`. One assembly block,
@@ -875,6 +923,7 @@ fn run() -> ! {
         stage_trap(&mut t, mode, id, what, expect);
     }
     stage_takeover(&mut t);
+    stage_denials(&mut t);
     #[cfg(target_arch = "aarch64")]
     stage_fp(&mut t);
     stage_reaper(&mut t);

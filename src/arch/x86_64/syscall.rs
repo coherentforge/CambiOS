@@ -320,6 +320,7 @@ extern "C" fn syscall_handler_inner(frame: *const SyscallFrame) -> i64 {
         task_id,
         page_table_root,
         caller_principal: None, // resolved in dispatch()
+        syscall_number: 0, // written by dispatch()
     };
 
     let args = SyscallArgs::new(

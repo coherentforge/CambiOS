@@ -506,6 +506,7 @@ mod tests {
             task_id: TaskId::new(1, 0),
             page_table_root,
             caller_principal: Some(Principal::from_public_key([0u8; 32])),
+            syscall_number: 0,
         }
     }
 

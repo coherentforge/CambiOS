@@ -33,6 +33,11 @@ pub struct SyscallContext {
     /// The caller's bound Principal, resolved once at dispatch entry.
     /// `None` means the process has no bound Principal (anonymous).
     pub caller_principal: Option<crate::ipc::Principal>,
+    /// The number of the syscall being dispatched. Written by `dispatch()`
+    /// from its own argument, like `caller_principal` (constructors pass
+    /// 0); read by [`deny`] so a refusal's audit record names the syscall
+    /// without each handler restating its own number.
+    pub syscall_number: u64,
 }
 
 // ============================================================================
@@ -200,16 +205,76 @@ impl KernelEndpoint {
     }
 }
 
-/// Refuse a user write to an endpoint with the kernel at one end: a
-/// `cap.denied` audit event and `PermissionDenied`.
-fn deny_kernel_endpoint(ctx: &SyscallContext, endpoint_id: u32) -> SyscallResult {
-    crate::audit::emit(crate::audit::RawAuditEvent::capability_denied(
+// ============================================================================
+// Refusals
+//
+// Enforcement fails closed, and a refusal leaves a record: every
+// `PermissionDenied` this file returns is built by one of the two
+// functions below, each of which emits exactly one audit event first
+// (ADR-007 § What gets logged: `cap.denied` when the capability table
+// refused an endpoint, `enforce.syscall_denied` for any other refusal, so
+// the log says which layer refused). The one exception is
+// `spawn_load_error`, whose record is the verifier's
+// `loader.binary_rejected`. The host test
+// `every_permission_denied_goes_through_a_recording_helper` reads this
+// file and fails on a `PermissionDenied` written anywhere else.
+//
+// `audit::emit` takes no lock (per-CPU staging), so both may be called
+// with hierarchy locks held, as the IPC paths do.
+// ============================================================================
+
+/// Refuse the syscall being dispatched: one `enforce.syscall_denied`
+/// record naming the caller and the syscall, then the error to return.
+fn deny(ctx: &SyscallContext) -> SyscallError {
+    crate::audit::emit(crate::audit::RawAuditEvent::syscall_denied(
         ctx.process_id,
-        crate::ipc::EndpointId(endpoint_id),
+        ctx.syscall_number,
         crate::audit::now(),
         0,
     ));
-    Err(SyscallError::PermissionDenied)
+    SyscallError::PermissionDenied
+}
+
+/// Refuse access to `endpoint`: one `cap.denied` record naming the caller
+/// and the endpoint, then the error to return. For a refusal by the
+/// capability table (or the interceptor behind it) on an IPC path, and for
+/// a user write to an endpoint with the kernel at one end.
+fn deny_endpoint(ctx: &SyscallContext, endpoint: crate::ipc::EndpointId) -> SyscallError {
+    crate::audit::emit(crate::audit::RawAuditEvent::capability_denied(
+        ctx.process_id,
+        endpoint,
+        crate::audit::now(),
+        0,
+    ));
+    SyscallError::PermissionDenied
+}
+
+/// Require that the caller holds the system capability `kind`; refuse the
+/// syscall through [`deny`] otherwise. With no capability manager there is
+/// no one to answer, and the answer is then no. (The manager is installed
+/// at boot before init exists, so a syscall cannot observe its absence;
+/// that arm is the total answer, not a reachable one.)
+///
+/// Lock ordering: CAPABILITY_MANAGER(4) alone, released before the audit
+/// record and the return. Callers hold no hierarchy lock.
+fn require_system_capability(
+    ctx: &SyscallContext,
+    kind: crate::ipc::capability::CapabilityKind,
+) -> Result<(), SyscallError> {
+    let holds = {
+        let cap_guard = crate::CAPABILITY_MANAGER.lock();
+        match cap_guard.as_ref() {
+            Some(cap_mgr) => cap_mgr
+                .has_system_capability(ctx.process_id, kind)
+                .unwrap_or(false),
+            None => false,
+        }
+    };
+    if holds {
+        Ok(())
+    } else {
+        Err(deny(ctx))
+    }
 }
 
 /// The 36-byte header a receiver sees ahead of the payload:
@@ -254,6 +319,8 @@ impl SyscallDispatcher {
             None => return Err(SyscallError::Enosys),
         };
 
+        ctx.syscall_number = syscall_num;
+
         // Resolve the caller's Principal once. Every handler reads
         // ctx.caller_principal instead of re-acquiring CAPABILITY_MANAGER.
         ctx.caller_principal = {
@@ -271,12 +338,7 @@ impl SyscallDispatcher {
         if num.requires_identity() {
             match &ctx.caller_principal {
                 Some(p) if !p.is_zero() => {} // identified — proceed
-                _ => {
-                    crate::audit::emit(crate::audit::RawAuditEvent::syscall_denied(
-                        ctx.process_id, syscall_num, crate::audit::now(), 0,
-                    ));
-                    return Err(SyscallError::PermissionDenied);
-                }
+                _ => return Err(deny(&ctx)),
             }
         }
 
@@ -294,10 +356,7 @@ impl SyscallDispatcher {
                 syscall_num as u32,
             );
             if let InterceptDecision::Deny(_) = decision {
-                crate::audit::emit(crate::audit::RawAuditEvent::syscall_denied(
-                    ctx.process_id, syscall_num, crate::audit::now(), 0,
-                ));
-                return Err(SyscallError::PermissionDenied);
+                return Err(deny(&ctx));
             }
         }
 
@@ -499,7 +558,7 @@ impl SyscallDispatcher {
             // ahead of the kernel's shard, so a user message here would be
             // taken for the kernel's. Refused before any lock is taken.
             KernelEndpoint::PolicyQuery | KernelEndpoint::BlockCommand => {
-                deny_kernel_endpoint(ctx, endpoint_id)
+                Err(deny_endpoint(ctx, crate::ipc::EndpointId(endpoint_id)))
             }
             KernelEndpoint::BlockReply => Self::write_block_reply(ctx, endpoint_id, user_buf, len),
             KernelEndpoint::PolicyReply => Self::write_policy_reply(ctx, endpoint_id, user_buf, len),
@@ -536,7 +595,7 @@ impl SyscallDispatcher {
         let Some(owner_aid) =
             crate::ipc::endpoint_reservation::ENDPOINT_RESERVATIONS.owner(endpoint_id)
         else {
-            return deny_kernel_endpoint(ctx, endpoint_id);
+            return Err(deny_endpoint(ctx, crate::ipc::EndpointId(endpoint_id)));
         };
         let sender = {
             let cap_guard = crate::CAPABILITY_MANAGER.lock();
@@ -546,7 +605,7 @@ impl SyscallDispatcher {
         };
         let sender = match sender {
             Some(p) if p.aid() == &owner_aid => p,
-            _ => return deny_kernel_endpoint(ctx, endpoint_id),
+            _ => return Err(deny_endpoint(ctx, crate::ipc::EndpointId(endpoint_id))),
         };
 
         let kbuf = read_user_message(ctx, user_buf, len)?;
@@ -582,7 +641,7 @@ impl SyscallDispatcher {
     ) -> SyscallResult {
         let expected_pid = crate::POLICY_SERVICE_PID.load(core::sync::atomic::Ordering::Acquire);
         if ctx.process_id.as_raw() != expected_pid {
-            return deny_kernel_endpoint(ctx, endpoint_id);
+            return Err(deny_endpoint(ctx, crate::ipc::EndpointId(endpoint_id)));
         }
 
         let kbuf = read_user_message(ctx, user_buf, len)?;
@@ -641,7 +700,7 @@ impl SyscallDispatcher {
         let cap_guard = crate::CAPABILITY_MANAGER.lock();
 
         let ipc_mgr = ipc_guard.as_mut().ok_or(SyscallError::InvalidArg)?;
-        let cap_mgr = cap_guard.as_ref().ok_or(SyscallError::InvalidArg)?;
+        let cap_mgr = cap_guard.as_ref().ok_or_else(|| deny(ctx))?;
 
         // Distinguish security-relevant denials (capability + interceptor)
         // from operational backpressure (QueueFull). The audit ring is for
@@ -661,10 +720,7 @@ impl SyscallDispatcher {
         ) {
             Ok(()) => {}
             Err(crate::ipc::IpcError::PermissionDenied) => {
-                crate::audit::emit(crate::audit::RawAuditEvent::capability_denied(
-                    ctx.process_id, endpoint, crate::audit::now(), 0,
-                ));
-                return Err(SyscallError::PermissionDenied);
+                return Err(deny_endpoint(ctx, endpoint));
             }
             Err(crate::ipc::IpcError::QueueFull) => {
                 return Err(SyscallError::OutOfMemory);
@@ -724,16 +780,11 @@ impl SyscallDispatcher {
         let cap_guard = crate::CAPABILITY_MANAGER.lock();
 
         let ipc_mgr = ipc_guard.as_mut().ok_or(SyscallError::InvalidArg)?;
-        let cap_mgr = cap_guard.as_ref().ok_or(SyscallError::InvalidArg)?;
+        let cap_mgr = cap_guard.as_ref().ok_or_else(|| deny(ctx))?;
 
         let msg = match ipc_mgr.recv_message_with_capability(ctx.process_id, endpoint, cap_mgr) {
             Ok(m) => m,
-            Err(_) => {
-                crate::audit::emit(crate::audit::RawAuditEvent::capability_denied(
-                    ctx.process_id, endpoint, crate::audit::now(), 0,
-                ));
-                return Err(SyscallError::PermissionDenied);
-            }
+            Err(_) => return Err(deny_endpoint(ctx, endpoint)),
         };
 
         // Drop locks before touching page tables
@@ -813,7 +864,7 @@ impl SyscallDispatcher {
         // the pair concurrently (udp-stack vs virtio-blk, QEMU, 2 CPUs).
         let registered = {
             let mut cap_guard = crate::CAPABILITY_MANAGER.lock();
-            let cap_mgr = cap_guard.as_mut().ok_or(SyscallError::InvalidArg)?;
+            let cap_mgr = cap_guard.as_mut().ok_or_else(|| deny(ctx))?;
             cap_mgr.register_endpoint(ctx.process_id, endpoint, reserved_owner)
         };
         if registered.is_err() {
@@ -822,10 +873,7 @@ impl SyscallDispatcher {
             // capability: each is a denial, recorded like any other. The
             // caller holds nothing new and the endpoint's queue is not
             // touched.
-            crate::audit::emit(crate::audit::RawAuditEvent::capability_denied(
-                ctx.process_id, endpoint, crate::audit::now(), 0,
-            ));
-            return Err(SyscallError::PermissionDenied);
+            return Err(deny_endpoint(ctx, endpoint));
         }
 
         crate::audit::emit(crate::audit::RawAuditEvent::capability_granted(
@@ -1260,11 +1308,11 @@ impl SyscallDispatcher {
                 let cap_guard = crate::CAPABILITY_MANAGER.lock();
 
                 let ipc_mgr = ipc_guard.as_mut().ok_or(SyscallError::InvalidArg)?;
-                let cap_mgr = cap_guard.as_ref().ok_or(SyscallError::InvalidArg)?;
+                let cap_mgr = cap_guard.as_ref().ok_or_else(|| deny(ctx))?;
 
                 ipc_mgr
                     .recv_message_with_capability(ctx.process_id, endpoint, cap_mgr)
-                    .map_err(|_| SyscallError::PermissionDenied)?
+                    .map_err(|_| deny_endpoint(ctx, endpoint))?
                 // Drop IPC/capability locks here
             };
 
@@ -1438,11 +1486,11 @@ impl SyscallDispatcher {
             let cap_guard = crate::CAPABILITY_MANAGER.lock();
 
             let ipc_mgr = ipc_guard.as_mut().ok_or(SyscallError::InvalidArg)?;
-            let cap_mgr = cap_guard.as_ref().ok_or(SyscallError::InvalidArg)?;
+            let cap_mgr = cap_guard.as_ref().ok_or_else(|| deny(ctx))?;
 
             ipc_mgr
                 .recv_message_with_capability(ctx.process_id, endpoint, cap_mgr)
-                .map_err(|_| SyscallError::PermissionDenied)?
+                .map_err(|_| deny_endpoint(ctx, endpoint))?
         };
 
         // Kernel-origin endpoints (same special case as handle_recv_msg).
@@ -1513,7 +1561,7 @@ impl SyscallDispatcher {
 
         // caller_principal already resolved by dispatch(); identity gate
         // guarantees it's non-zero for this syscall.
-        let principal = *ctx.caller_principal.as_ref().ok_or(SyscallError::PermissionDenied)?;
+        let principal = *ctx.caller_principal.as_ref().ok_or_else(|| deny(ctx))?;
 
         // Get current time for created_at
         let ticks = crate::scheduler::Timer::get_ticks();
@@ -1598,7 +1646,7 @@ impl SyscallDispatcher {
                 &obj.content,
                 crate::crypto::SignatureRef::Ed25519(&obj.signature.data),
             ) {
-                return Err(SyscallError::PermissionDenied);
+                return Err(deny(ctx));
             }
 
         let copy_len = core::cmp::min(obj.content.len(), out_buf_len);
@@ -1632,7 +1680,7 @@ impl SyscallDispatcher {
         hash_slice.read_into(&mut hash)?;
 
         // caller_principal already resolved by dispatch()
-        let principal = ctx.caller_principal.as_ref().ok_or(SyscallError::PermissionDenied)?;
+        let principal = ctx.caller_principal.as_ref().ok_or_else(|| deny(ctx))?;
 
         // Check ownership then delete. `get` returns owned — ownership check
         // does not keep a borrow alive across the subsequent `delete` call.
@@ -1642,7 +1690,7 @@ impl SyscallDispatcher {
 
         let obj = store.get(&hash).map_err(|_| SyscallError::EndpointNotFound)?;
         if obj.owner != *principal.aid() {
-            return Err(SyscallError::PermissionDenied);
+            return Err(deny(ctx));
         }
 
         store.delete(&hash).map_err(|_| SyscallError::EndpointNotFound)?;
@@ -1742,7 +1790,7 @@ impl SyscallDispatcher {
         let signature = crate::fs::SignatureBytes { data: sig_bytes };
 
         // caller_principal already resolved by dispatch()
-        let principal = *ctx.caller_principal.as_ref().ok_or(SyscallError::PermissionDenied)?;
+        let principal = *ctx.caller_principal.as_ref().ok_or_else(|| deny(ctx))?;
 
         // Verify the signature against the caller's current key and content.
         // Routes through crate::crypto::verify (Step 4 / Change A); the
@@ -1754,7 +1802,7 @@ impl SyscallDispatcher {
             &kbuf[..content_len],
             crate::crypto::SignatureRef::Ed25519(&signature.data),
         ) {
-            return Err(SyscallError::PermissionDenied);
+            return Err(deny(ctx));
         }
 
         // Get current time for created_at
@@ -1840,13 +1888,7 @@ impl SyscallDispatcher {
         // Revisit when: the manifest gains device assignment, or IOMMU support (VT-d / SMMU) lands.
         let map_len = (num_pages as u64).saturating_mul(4096);
         if !crate::pci::is_range_in_pci_mem_bar(phys_addr, map_len) {
-            crate::audit::emit(crate::audit::RawAuditEvent::syscall_denied(
-                ctx.process_id,
-                SyscallNumber::MapMmio as u64,
-                crate::audit::now(),
-                0,
-            ));
-            return Err(SyscallError::PermissionDenied);
+            return Err(deny(ctx));
         }
         // Second layer: a BAR address is whatever the device's config
         // space reports, so also refuse any overlap with USABLE RAM (the
@@ -1855,7 +1897,7 @@ impl SyscallDispatcher {
         {
             let fa_guard = crate::FRAME_ALLOCATOR.lock();
             if fa_guard.is_ram_overlap(phys_addr, map_len) {
-                return Err(SyscallError::PermissionDenied);
+                return Err(deny(ctx));
             }
         }
 
@@ -2038,19 +2080,7 @@ impl SyscallDispatcher {
         }
 
         // Capability check.
-        {
-            let cap_guard = crate::CAPABILITY_MANAGER.lock();
-            let cap_mgr = cap_guard.as_ref().ok_or(SyscallError::PermissionDenied)?;
-            let has_cap = cap_mgr
-                .has_system_capability(
-                    ctx.process_id,
-                    crate::ipc::capability::CapabilityKind::MapFramebuffer,
-                )
-                .unwrap_or(false);
-            if !has_cap {
-                return Err(SyscallError::PermissionDenied);
-            }
-        }
+        require_system_capability(ctx, crate::ipc::capability::CapabilityKind::MapFramebuffer)?;
 
         // Look up the requested framebuffer in the kernel-owned BootInfo.
         let info = crate::boot::info();
@@ -2266,7 +2296,7 @@ impl SyscallDispatcher {
     /// before performing the operation. This prevents user-space from accessing
     /// arbitrary ports (PIC, PIT, PCI config space, etc.).
     #[cfg(target_arch = "x86_64")]
-    fn handle_port_io(args: SyscallArgs, _ctx: &SyscallContext) -> SyscallResult {
+    fn handle_port_io(args: SyscallArgs, ctx: &SyscallContext) -> SyscallResult {
         let port = args.arg1 as u16;
         let value = args.arg2 as u32;
         let flags = args.arg3 as u32;
@@ -2275,7 +2305,7 @@ impl SyscallDispatcher {
 
         // Validate port is within a PCI device I/O BAR
         if !crate::pci::is_port_in_pci_bar(port) {
-            return Err(SyscallError::PermissionDenied);
+            return Err(deny(ctx));
         }
 
         // Validate width alignment
@@ -2425,17 +2455,11 @@ impl SyscallDispatcher {
         process_id: ProcessId,
     ) -> SyscallError {
         let outcome = crate::reap::discard_created_process(home_cpu, task_id, process_id);
-        crate::audit::emit(crate::audit::RawAuditEvent::syscall_denied(
-            ctx.process_id,
-            SyscallNumber::Spawn as u64,
-            crate::audit::now(),
-            0,
-        ));
         crate::println!(
             "  [Spawn] task {} process {} never ran: {:?}",
             task_id.slot(), process_id.slot(), outcome
         );
-        SyscallError::PermissionDenied
+        deny(ctx)
     }
 
     /// SYS_SPAWN: Spawn a boot module by name.
@@ -2475,33 +2499,9 @@ impl SyscallDispatcher {
         }
 
         // ADR-008: check CreateProcess authority before any resource
-        // allocation. CAPABILITY_MANAGER lock level = 4, no other locks
-        // held yet. With no capability manager there is no one to answer
-        // the question, and the answer is then no: the call is denied and
-        // audited, as every other system-capability check in this file
-        // denies. (The manager is installed at boot before init exists, so
-        // a syscall cannot observe its absence; the arm is the total
-        // answer, not a reachable one.)
-        let has_right = {
-            let cap_guard = crate::CAPABILITY_MANAGER.lock();
-            match cap_guard.as_ref() {
-                Some(cap_mgr) => cap_mgr
-                    .has_system_capability(ctx.process_id, CapabilityKind::CreateProcess)
-                    .unwrap_or(false),
-                None => {
-                    crate::audit::emit(crate::audit::RawAuditEvent::syscall_denied(
-                        ctx.process_id,
-                        SyscallNumber::Spawn as u64,
-                        crate::audit::now(),
-                        0,
-                    ));
-                    false
-                }
-            }
-        };
-        if !has_right {
-            return Err(SyscallError::PermissionDenied);
-        }
+        // allocation. CAPABILITY_MANAGER lock level = 4, taken and released
+        // inside the helper; no other lock is held yet.
+        require_system_capability(ctx, CapabilityKind::CreateProcess)?;
 
         // ADR-020 Phase B: read module name via typed slice.
         let name_slice = UserReadSlice::validate(ctx, name_ptr, name_len)?;
@@ -2526,7 +2526,7 @@ impl SyscallDispatcher {
             crate::manifest::SpawnAuthority::AnyCreateProcessHolder => {}
             crate::manifest::SpawnAuthority::InitOnly => {
                 if !crate::manifest::is_init_process(ctx.process_id) {
-                    return Err(SyscallError::PermissionDenied);
+                    return Err(deny(ctx));
                 }
             }
         }
@@ -2814,7 +2814,7 @@ impl SyscallDispatcher {
         // child that exited on any CPU, before or after reaping.
         if let Some((code, parent)) = crate::lookup_task_exit(child_id) {
             if parent != Some(ctx.task_id) {
-                return Err(SyscallError::PermissionDenied);
+                return Err(deny(ctx));
             }
             return Ok(code as u64);
         }
@@ -2825,7 +2825,7 @@ impl SyscallDispatcher {
         match crate::task_parent_and_state(child_id) {
             Some((parent, state, exit_code)) => {
                 if parent != Some(ctx.task_id) {
-                    return Err(SyscallError::PermissionDenied);
+                    return Err(deny(ctx));
                 }
                 if state == crate::scheduler::TaskState::Terminated {
                     // Exited; the ring write just hasn't landed in our view.
@@ -2845,7 +2845,7 @@ impl SyscallDispatcher {
                 // spurious error (the shell-waits-on-a-game common case).
                 if let Some((code, parent)) = crate::lookup_task_exit(child_id) {
                     if parent != Some(ctx.task_id) {
-                        return Err(SyscallError::PermissionDenied);
+                        return Err(deny(ctx));
                     }
                     return Ok(code as u64);
                 }
@@ -2900,7 +2900,7 @@ impl SyscallDispatcher {
             #[cfg(target_arch = "riscv64")]
             unsafe { core::arch::asm!("csrsi sstatus, 2", options(nomem, nostack)); }
             if parent != Some(ctx.task_id) {
-                return Err(SyscallError::PermissionDenied);
+                return Err(deny(ctx));
             }
             return Ok(code as u64);
         }
@@ -2915,7 +2915,7 @@ impl SyscallDispatcher {
         // suffices — no spurious-sibling re-block loop.
         if let Some((code, parent)) = crate::lookup_task_exit(child_id) {
             if parent != Some(ctx.task_id) {
-                return Err(SyscallError::PermissionDenied);
+                return Err(deny(ctx));
             }
             return Ok(code as u64);
         }
@@ -2949,7 +2949,7 @@ impl SyscallDispatcher {
 
         // Lock ordering: CAPABILITY_MANAGER(4)
         let mut cap_guard = crate::CAPABILITY_MANAGER.lock();
-        let cap_mgr = cap_guard.as_mut().ok_or(SyscallError::InvalidArg)?;
+        let cap_mgr = cap_guard.as_mut().ok_or_else(|| deny(ctx))?;
 
         // Delegate to the primitive. revoke() performs the authority check
         // (caller holds the `revoke` right on the endpoint) and the table
@@ -2957,7 +2957,7 @@ impl SyscallDispatcher {
         cap_mgr
             .revoke(target_pid, endpoint_id, ctx.process_id)
             .map_err(|e| match e {
-                crate::ipc::capability::CapabilityError::AccessDenied => SyscallError::PermissionDenied,
+                crate::ipc::capability::CapabilityError::AccessDenied => deny_endpoint(ctx, endpoint_id),
                 crate::ipc::capability::CapabilityError::ProcessNotFound => SyscallError::InvalidArg,
                 crate::ipc::capability::CapabilityError::EndpointNotFound => SyscallError::EndpointNotFound,
                 _ => SyscallError::InvalidArg,
@@ -3015,18 +3015,8 @@ impl SyscallDispatcher {
         let peer_principal = crate::ipc::Principal::from_public_key(peer_key);
 
         // --- Check CreateChannel capability; principal from dispatch() ---
-        {
-            let cap_guard = crate::CAPABILITY_MANAGER.lock();
-            let cap_mgr = cap_guard.as_ref().ok_or(SyscallError::InvalidArg)?;
-
-            let has_cap = cap_mgr
-                .has_system_capability(ctx.process_id, crate::ipc::capability::CapabilityKind::CreateChannel)
-                .map_err(|_| SyscallError::PermissionDenied)?;
-            if !has_cap {
-                return Err(SyscallError::PermissionDenied);
-            }
-        } // drop CAPABILITY_MANAGER(4)
-        let creator_principal = *ctx.caller_principal.as_ref().ok_or(SyscallError::PermissionDenied)?;
+        require_system_capability(ctx, crate::ipc::capability::CapabilityKind::CreateChannel)?;
+        let creator_principal = *ctx.caller_principal.as_ref().ok_or_else(|| deny(ctx))?;
 
         // --- Allocate contiguous physical frames ---
         let base_phys = {
@@ -3146,7 +3136,7 @@ impl SyscallDispatcher {
         }
 
         // caller_principal already resolved by dispatch()
-        let caller_principal = *ctx.caller_principal.as_ref().ok_or(SyscallError::PermissionDenied)?;
+        let caller_principal = *ctx.caller_principal.as_ref().ok_or_else(|| deny(ctx))?;
 
         // Check, map and commit are one critical section under
         // CHANNEL_MANAGER(6), nesting PROCESS_TABLE(7) → FRAME_ALLOCATOR(8)
@@ -3174,7 +3164,7 @@ impl SyscallDispatcher {
                     return Err(SyscallError::InvalidArg);
                 }
                 if record.peer_principal != caller_principal {
-                    return Err(SyscallError::PermissionDenied);
+                    return Err(deny(ctx));
                 }
                 (record.physical_base, record.num_pages, record.role.peer_writable())
             };
@@ -3284,7 +3274,7 @@ impl SyscallDispatcher {
             chan_mgr
                 .close(channel_id, ctx.process_id)
                 .map_err(|e| match e {
-                    crate::ipc::channel::ChannelError::PermissionDenied => SyscallError::PermissionDenied,
+                    crate::ipc::channel::ChannelError::PermissionDenied => deny(ctx),
                     crate::ipc::channel::ChannelError::NotFound => SyscallError::InvalidArg,
                     _ => SyscallError::InvalidArg,
                 })?
@@ -3354,7 +3344,7 @@ impl SyscallDispatcher {
             let is_creator = record.creator_pid == ctx.process_id;
             let is_peer = record.peer_pid == Some(ctx.process_id);
             if !is_creator && !is_peer {
-                return Err(SyscallError::PermissionDenied);
+                return Err(deny(ctx));
             }
             chan_mgr.begin_teardown(channel_id, kind)
                 .map_err(|_| SyscallError::InvalidArg)?
@@ -3440,7 +3430,7 @@ impl SyscallDispatcher {
             let is_creator = record.creator_pid == ctx.process_id;
             let is_peer = record.peer_pid == Some(ctx.process_id);
             if !is_creator && !is_peer {
-                return Err(SyscallError::PermissionDenied);
+                return Err(deny(ctx));
             }
             chan_mgr.complete_teardown(channel_id, kind)
                 .map_err(|_| SyscallError::InvalidArg)?
@@ -3503,9 +3493,9 @@ impl SyscallDispatcher {
                 return Err(SyscallError::InvalidArg);
             }
             let caller = ctx.caller_principal.as_ref()
-                .ok_or(SyscallError::PermissionDenied)?;
+                .ok_or_else(|| deny(ctx))?;
             if *caller != record.peer_principal {
-                return Err(SyscallError::PermissionDenied);
+                return Err(deny(ctx));
             }
         } // drop CHANNEL_MANAGER(6)
 
@@ -3796,19 +3786,7 @@ impl SyscallDispatcher {
         }
 
         // Authority: CreateCluster cap.
-        {
-            let cap_guard = crate::CAPABILITY_MANAGER.lock();
-            let cap_mgr = cap_guard.as_ref().ok_or(SyscallError::InvalidArg)?;
-            let has_cap = cap_mgr
-                .has_system_capability(
-                    ctx.process_id,
-                    crate::ipc::capability::CapabilityKind::CreateCluster,
-                )
-                .unwrap_or(false);
-            if !has_cap {
-                return Err(SyscallError::PermissionDenied);
-            }
-        } // drop CAPABILITY_MANAGER
+        require_system_capability(ctx, crate::ipc::capability::CapabilityKind::CreateCluster)?;
 
         // Read member array from user space (count-prefixed,
         // 36 bytes per entry — see Wire layout above). Copy into a
@@ -3912,7 +3890,7 @@ impl SyscallDispatcher {
         let caller_principal = *ctx
             .caller_principal
             .as_ref()
-            .ok_or(SyscallError::PermissionDenied)?;
+            .ok_or_else(|| deny(ctx))?;
 
         // Phase 1: cluster state transition under CLUSTER_MANAGER.
         let policy = {
@@ -3921,9 +3899,7 @@ impl SyscallDispatcher {
             let record = mgr
                 .join(cluster_id, role, caller_principal, ctx.process_id)
                 .map_err(|e| match e {
-                    crate::ipc::cluster::ClusterError::PrincipalMismatch => {
-                        SyscallError::PermissionDenied
-                    }
+                    crate::ipc::cluster::ClusterError::PrincipalMismatch => deny(ctx),
                     _ => SyscallError::InvalidArg,
                 })?;
             record.policy
@@ -3985,7 +3961,7 @@ impl SyscallDispatcher {
         let is_creator = ctx.process_id == creator_pid;
         let has_cap = if !is_creator {
             let cap_guard = crate::CAPABILITY_MANAGER.lock();
-            let cap_mgr = cap_guard.as_ref().ok_or(SyscallError::InvalidArg)?;
+            let cap_mgr = cap_guard.as_ref().ok_or_else(|| deny(ctx))?;
             cap_mgr
                 .has_system_capability(
                     ctx.process_id,
@@ -3996,7 +3972,7 @@ impl SyscallDispatcher {
             false
         };
         if !is_creator && !has_cap {
-            return Err(SyscallError::PermissionDenied);
+            return Err(deny(ctx));
         }
 
         Self::do_cluster_revoke(
@@ -4170,7 +4146,7 @@ impl SyscallDispatcher {
             | Err(HeaderError::BadSlotClass)
             | Err(HeaderError::BadWrappedKeyLen) => Err(SyscallError::InvalidArg),
             Err(HeaderError::VolumeUuidMismatch)
-            | Err(HeaderError::SignatureInvalid) => Err(SyscallError::PermissionDenied),
+            | Err(HeaderError::SignatureInvalid) => Err(deny(ctx)),
         }
     }
 
@@ -4237,19 +4213,7 @@ impl SyscallDispatcher {
         // check, which stops holding once fde-mount runs under its
         // own derived AID — same migration shape as AuditConsumer
         // replacing the bootstrap-only SYS_AUDIT_ATTACH gate (ADR-023).
-        {
-            let cap_guard = crate::CAPABILITY_MANAGER.lock();
-            let cap_mgr = cap_guard.as_ref().ok_or(SyscallError::PermissionDenied)?;
-            let has_cap = cap_mgr
-                .has_system_capability(
-                    ctx.process_id,
-                    crate::ipc::capability::CapabilityKind::UnlockVolume,
-                )
-                .unwrap_or(false);
-            if !has_cap {
-                return Err(SyscallError::PermissionDenied);
-            }
-        }
+        require_system_capability(ctx, crate::ipc::capability::CapabilityKind::UnlockVolume)?;
 
         // Connect to the block driver. No kernel lock is held here:
         // `connect` takes PROCESS_TABLE and CAPABILITY_MANAGER for its
@@ -4349,19 +4313,7 @@ impl SyscallDispatcher {
         // Gated on the UnlockVolume capability — same gate (and same
         // rationale) as ReadVolumeHeader above: the two syscalls are
         // one flow, walked only by fde-mount.
-        {
-            let cap_guard = crate::CAPABILITY_MANAGER.lock();
-            let cap_mgr = cap_guard.as_ref().ok_or(SyscallError::PermissionDenied)?;
-            let has_cap = cap_mgr
-                .has_system_capability(
-                    ctx.process_id,
-                    crate::ipc::capability::CapabilityKind::UnlockVolume,
-                )
-                .unwrap_or(false);
-            if !has_cap {
-                return Err(SyscallError::PermissionDenied);
-            }
-        }
+        require_system_capability(ctx, crate::ipc::capability::CapabilityKind::UnlockVolume)?;
 
         let master_ptr = args.arg1;
         let master_len = args.arg_usize(2);
@@ -4375,7 +4327,7 @@ impl SyscallDispatcher {
         {
             let guard = crate::OBJECT_STORE.lock();
             if matches!(*guard, Some(crate::fs::ObjectStoreBackend::LazyDisk(_))) {
-                return Err(SyscallError::PermissionDenied);
+                return Err(deny(ctx));
             }
         }
 
@@ -4447,7 +4399,7 @@ impl SyscallDispatcher {
                 // Corrupt classify on a non-fresh wrap = wrong master
                 // (or genuinely corrupt persistent data). Either way,
                 // refuse loudly rather than silently overwrite.
-                Err(_) => return Err(SyscallError::PermissionDenied),
+                Err(_) => return Err(deny(ctx)),
             }
         };
 
@@ -4458,7 +4410,7 @@ impl SyscallDispatcher {
         {
             let mut guard = crate::OBJECT_STORE.lock();
             if matches!(*guard, Some(crate::fs::ObjectStoreBackend::LazyDisk(_))) {
-                return Err(SyscallError::PermissionDenied);
+                return Err(deny(ctx));
             }
             *guard = Some(crate::fs::ObjectStoreBackend::LazyDisk(
                 alloc::boxed::Box::new(store),
@@ -4667,17 +4619,7 @@ impl SyscallDispatcher {
         }
 
         // --- Step 1: verify AuditConsumer system capability ---
-        {
-            use crate::ipc::capability::CapabilityKind;
-            let cap_guard = crate::CAPABILITY_MANAGER.lock();
-            let cap_mgr = cap_guard.as_ref().ok_or(SyscallError::PermissionDenied)?;
-            let has_cap = cap_mgr
-                .has_system_capability(ctx.process_id, CapabilityKind::AuditConsumer)
-                .unwrap_or(false);
-            if !has_cap {
-                return Err(SyscallError::PermissionDenied);
-            }
-        }
+        require_system_capability(ctx, crate::ipc::capability::CapabilityKind::AuditConsumer)?;
 
         // --- Step 2: read ring metadata ---
         let (physical_base, page_count) = {
@@ -4770,17 +4712,7 @@ impl SyscallDispatcher {
         }
 
         // --- Step 1: cap check on the caller ---
-        {
-            use crate::ipc::capability::CapabilityKind;
-            let cap_guard = crate::CAPABILITY_MANAGER.lock();
-            let cap_mgr = cap_guard.as_ref().ok_or(SyscallError::PermissionDenied)?;
-            let has_cap = cap_mgr
-                .has_system_capability(ctx.process_id, CapabilityKind::AuditConsumer)
-                .unwrap_or(false);
-            if !has_cap {
-                return Err(SyscallError::PermissionDenied);
-            }
-        }
+        require_system_capability(ctx, crate::ipc::capability::CapabilityKind::AuditConsumer)?;
 
         // --- Steps 2-3: principal lookup, live then recent-exits ---
         let target = crate::ipc::ProcessId::from_raw(target_pid_raw);
@@ -4891,8 +4823,6 @@ impl SyscallDispatcher {
     /// Lock ordering: CAPABILITY_MANAGER(4) only — released before
     /// `audit::emit()` (lock-free per-CPU SPSC).
     fn handle_audit_emit_input_focus(args: SyscallArgs, ctx: &SyscallContext) -> SyscallResult {
-        use crate::ipc::capability::CapabilityKind;
-
         let new_window_id = args.arg1_u32();
         let old_window_id = args.arg2_u32();
         let owner_principal_ptr = args.arg3;
@@ -4903,16 +4833,7 @@ impl SyscallDispatcher {
 
         // Capability check: caller must hold EmitInputAudit. Granted
         // to spawned boot modules at handle_spawn time.
-        {
-            let cap_guard = crate::CAPABILITY_MANAGER.lock();
-            let cap_mgr = cap_guard.as_ref().ok_or(SyscallError::PermissionDenied)?;
-            let has_cap = cap_mgr
-                .has_system_capability(ctx.process_id, CapabilityKind::EmitInputAudit)
-                .unwrap_or(false);
-            if !has_cap {
-                return Err(SyscallError::PermissionDenied);
-            }
-        } // drop CAPABILITY_MANAGER(4)
+        require_system_capability(ctx, crate::ipc::capability::CapabilityKind::EmitInputAudit)?;
 
         // ADR-020: read 32-byte Principal via typed slice.
         let principal_slice = UserReadSlice::validate(ctx, owner_principal_ptr, 32)?;
@@ -4939,23 +4860,12 @@ impl SyscallDispatcher {
     /// no IPC, no allocation — the handler is verification-friendly by
     /// construction.
     fn handle_set_wallclock(args: SyscallArgs, ctx: &SyscallContext) -> SyscallResult {
-        use crate::ipc::capability::CapabilityKind;
-
         let unix_secs = args.arg1;
         let source_tag = (args.arg2 & 0xff) as u8;
 
         // Capability check: caller must hold SetWallclock. Granted only
         // to udp-stack at boot today.
-        {
-            let cap_guard = crate::CAPABILITY_MANAGER.lock();
-            let cap_mgr = cap_guard.as_ref().ok_or(SyscallError::PermissionDenied)?;
-            let has_cap = cap_mgr
-                .has_system_capability(ctx.process_id, CapabilityKind::SetWallclock)
-                .unwrap_or(false);
-            if !has_cap {
-                return Err(SyscallError::PermissionDenied);
-            }
-        } // drop CAPABILITY_MANAGER(4)
+        require_system_capability(ctx, crate::ipc::capability::CapabilityKind::SetWallclock)?;
 
         crate::time::wallclock::set(unix_secs, source_tag);
         Ok(0)
@@ -5051,6 +4961,7 @@ mod tests {
             task_id: TaskId::new(3, 0),
             page_table_root: 0,
             caller_principal: Some(Principal::from_public_key([1u8; 32])),
+            syscall_number: 0,
         }
     }
 
@@ -5229,4 +5140,91 @@ mod tests {
     // Multi-page copy_from_user_pages / copy_to_user_pages tests + the
     // FakeSpace fixture were relocated to src/syscalls/user_slice.rs
     // (per ADR-020).
+
+    // ========================================================================
+    // Refusals leave a record
+    // ========================================================================
+
+    /// The name a line declares a function under, if it declares one.
+    fn declared_fn(line: &str) -> Option<&str> {
+        let mut rest = line.trim_start();
+        for qualifier in ["pub(crate) ", "pub ", "const ", "unsafe "] {
+            rest = rest.strip_prefix(qualifier).unwrap_or(rest);
+        }
+        let rest = rest.strip_prefix("fn ")?;
+        let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_'))?;
+        Some(&rest[..end])
+    }
+
+    /// Every `PermissionDenied` the kernel returns to a program is built by
+    /// `deny` or `deny_endpoint`, each of which emits one audit record
+    /// first, so no refusal is silent (the fail-closed rule: deny and
+    /// audit). This file is the only one that names the error, and this
+    /// test reads its source: outside the test module the error may be
+    /// written only in those two functions and in `spawn_load_error`,
+    /// whose record is the verifier's `loader.binary_rejected`; and the two
+    /// denial events may be built only in the two functions, so a handler
+    /// cannot add a second record beside the helper's.
+    ///
+    /// Before 2026-12-15 about 50 of the 59 returns in this file emitted
+    /// nothing.
+    #[test]
+    fn every_permission_denied_goes_through_a_recording_helper() {
+        let source = include_str!("dispatcher.rs");
+        let kernel_code = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+
+        const ERROR: &str = concat!("SyscallError::", "PermissionDenied");
+        const RECORDS: [&str; 2] = ["syscall_denied(", "capability_denied("];
+        const MAY_NAME_THE_ERROR: [&str; 3] = ["deny", "deny_endpoint", "spawn_load_error"];
+        const MAY_BUILD_A_RECORD: [&str; 2] = ["deny", "deny_endpoint"];
+
+        let mut current = "";
+        let mut errors_in_helpers = 0;
+        let mut records_in_helpers = 0;
+        for (index, line) in kernel_code.lines().enumerate() {
+            let code = line.split("//").next().unwrap();
+            if let Some(name) = declared_fn(code) {
+                current = name;
+            }
+            if code.contains(ERROR) {
+                assert!(
+                    MAY_NAME_THE_ERROR.contains(&current),
+                    "dispatcher.rs:{}: `{}` returns PermissionDenied without deny() or \
+                     deny_endpoint(), so the refusal has no audit record",
+                    index + 1,
+                    current,
+                );
+                if MAY_BUILD_A_RECORD.contains(&current) {
+                    errors_in_helpers += 1;
+                }
+            }
+            if RECORDS.iter().any(|record| code.contains(record)) {
+                assert!(
+                    MAY_BUILD_A_RECORD.contains(&current),
+                    "dispatcher.rs:{}: `{}` builds a denial record itself; a refusal's one \
+                     record comes from deny() or deny_endpoint()",
+                    index + 1,
+                    current,
+                );
+                records_in_helpers += 1;
+            }
+        }
+        // Each helper names the error once and builds one record: the scan
+        // found the functions it exempts, and neither has lost its emit.
+        assert_eq!(errors_in_helpers, 2);
+        assert_eq!(records_in_helpers, 2);
+    }
+
+    #[test]
+    fn declared_fn_reads_the_forms_this_file_uses() {
+        assert_eq!(declared_fn("fn deny(ctx: &SyscallContext) -> SyscallError {"), Some("deny"));
+        assert_eq!(declared_fn("    pub fn dispatch("), Some("dispatch"));
+        assert_eq!(declared_fn("    fn handle_spawn(args: SyscallArgs, ctx: &SyscallContext)"), Some("handle_spawn"));
+        assert_eq!(declared_fn("pub(crate) unsafe fn f<T>(x: T)"), Some("f"));
+        assert_eq!(declared_fn("        let cap_mgr = cap_guard.as_ref();"), None);
+        assert_eq!(declared_fn("        return Err(deny(ctx));"), None);
+    }
 }

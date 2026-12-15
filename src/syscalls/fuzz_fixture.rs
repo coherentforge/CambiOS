@@ -104,6 +104,7 @@ impl KernelFixture {
             task_id: self.task_id,
             page_table_root: 0,
             caller_principal: None,
+            syscall_number: 0,
         }
     }
 }

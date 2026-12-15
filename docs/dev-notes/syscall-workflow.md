@@ -54,6 +54,9 @@ fn handle_try_recv_msg(args: SyscallArgs, ctx: &SyscallContext) -> SyscallResult
 ```
 *Skipping:* compile error at step (5). Paired with it.
 
+A handler that refuses a caller returns `Err(deny(ctx))`, or `Err(deny_endpoint(ctx, endpoint))` when the capability table refused an endpoint, and checks a system capability with `require_system_capability(ctx, kind)?`. Each helper writes the audit record and returns `PermissionDenied`.
+*Skipping:* a handler that names `SyscallError::PermissionDenied` itself fails the host test `every_permission_denied_goes_through_a_recording_helper` (`make test`). Before that test existed, about fifty refusals in this file wrote no audit record.
+
 **(7) Expose the userspace wrapper** — [user/libsys/src/lib.rs](../../user/libsys/src/lib.rs). Add the `SYS_*` constant alongside the others, then the safe wrapper.
 ```rust
 const SYS_TRY_RECV_MSG: u64 = 37;

@@ -672,15 +672,19 @@ run-quiet: iso disk-img
 # Regression probe run (user/regression-probe): the x86_64 QEMU image with
 # the `regress` profile's manifest row added, so init spawns the probe in
 # the boot wave. It reruns the reproductions of fixed kernel findings from
-# ring 3. Passes when the probe reports no failed stage and the kernel's
+# ring 3. Passes when the probe reports no failed stage, audit-tail prints
+# the records of the two refusals the probe's denial-record stage provokes
+# (a receive on endpoint 41, a spawn: syscall 25), and the kernel's
 # `[sched]` line (x86_64 only, tick 2000) shows the reaper kept up with the
 # probe's post-wave deaths: pending and high-water at most 1 on both CPUs
 # (run-quiet boots -smp 2, hence two tuples; ADR-034 § Open Problems names
 # a high-water above 1 as a reaper vehicle that stopped running).
 # aarch64 / riscv64: build their images with MANIFEST_PROFILES=default,regress
 # and run their QEMU arguments under tools/qemu-run-quiet.py with the first
-# require below.
+# three requires below.
 REGRESS_REQUIRES := --require '\[REGRESS\] done: [0-9]+ pass, 0 fail' \
+	--require 'cap\.denied pid=[0-9]+ endpoint=41 ' \
+	--require 'enforce\.syscall_denied pid=[0-9]+ syscall=25 ' \
 	--require 'reaper \(passes, last pass tick, pending, high-water\)/cpu \[\([0-9]+, [0-9]+, [01], [01]\), \([0-9]+, [0-9]+, [01], [01]\)\]'
 
 run-regress:

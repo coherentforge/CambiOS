@@ -91,6 +91,8 @@ fn run() -> ! {
 ///   [0]      kind: u8 (AuditEventKind discriminant; names via cambios-abi)
 ///   [1]      flags: u8 (bit 0 sampled, bits 1-3 AuditClass)
 ///   [16..24] subject_pid: u64 (raw ProcessId)
+///   [24..32] object_id: u64 (the endpoint, for `cap.denied`)
+///   [32..40] arg0: u64 (the syscall number, for `enforce.syscall_denied`)
 fn print_event(event_base: usize) {
     let p = event_base as *const u8;
     // SAFETY: event_base lies within the ring region (slot < capacity)
@@ -102,6 +104,10 @@ fn print_event(event_base: usize) {
     //
     //   <dim "[AUDIT-TAIL]"> <emph kind> <dim "pid=">N <dim "as"> <principal did>
     //
+    // A denial also says what was refused, between the pid and the
+    // principal: `endpoint=N` for `cap.denied`, `syscall=N` for
+    // `enforce.syscall_denied`.
+    //
     // The dim treatment on the bracketed prefix and the `pid=` /
     // `as` glue keeps the eye on the two semantic anchors: the
     // event kind (what happened) and the principal (who).
@@ -111,9 +117,8 @@ fn print_event(event_base: usize) {
     // Canonical `domain.action` name from the shared taxonomy (cambios-abi).
     // Unknown discriminants (a newer kernel than this consumer) render as
     // "unknown" rather than guessing.
-    let kind_name = AuditEventKind::from_u8(kind)
-        .map(|k| k.name())
-        .unwrap_or("unknown");
+    let known_kind = AuditEventKind::from_u8(kind);
+    let kind_name = known_kind.map(|k| k.name()).unwrap_or("unknown");
     let _ = write!(
         w,
         "{} {} {}",
@@ -124,6 +129,19 @@ fn print_event(event_base: usize) {
     let mut pid_buf = [0u8; 20];
     let pid_str = u64_to_decimal(&mut pid_buf, subject_pid);
     let _ = write!(w, "{}", pid_str);
+
+    // What a denial refused: the one fact that tells two denials by the
+    // same process apart.
+    let refused = match known_kind {
+        Some(AuditEventKind::CapabilityDenied) => Some(("endpoint=", read_u64(p, 24))),
+        Some(AuditEventKind::SyscallDenied) => Some(("syscall=", read_u64(p, 32))),
+        _ => None,
+    };
+    if let Some((label, value)) = refused {
+        let mut value_buf = [0u8; 20];
+        let value_str = u64_to_decimal(&mut value_buf, value);
+        let _ = write!(w, " {}{}", style::dim(label), value_str);
+    }
 
     // subject_pid == 0 is the kernel-context sentinel (BinaryLoaded /
     // BinaryRejected / AuditDropped). No principal to resolve.

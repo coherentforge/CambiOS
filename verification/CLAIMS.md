@@ -244,19 +244,28 @@ If a row would conflate two values (e.g. "Tested at the unit level but Proven at
 | Gap          | Per-function on the capability table: the proof does not cover `handle_register_endpoint` (the reservation lookup, the audit record, the queue clear that follows a granted registration), which the ring-3 stage exercises on one endpoint. The registrant table is 8 records in the proof crate against 64 in the kernel; nothing in the code depends on the count except the bound of one loop. A process that is mid-exit holds its registrations until `reap_process` reaches the capability cleanup, which is after its parent is woken (ADR-019 § Reap-path lock order): a parent that respawns at once can be refused for that instant, and no test covers the window. Two live processes bound to one AID can both register that AID's reserved endpoint; the second replaces the first as registrant (the restart case of ADR-018 § Endpoint reservation check), and nothing limits a manifest row to one live instance. |
 | Cited where  | [ADR-018](../docs/adr/018-init-process-and-boot-manifest.md) § 3 (unreserved endpoints are first-come) and § Endpoint reservation check, `src/ipc/capability.rs::CapabilityManager::register_endpoint` |
 
+## C-21: Every refusal the syscall dispatcher returns as `PermissionDenied` writes an audit record that names the caller and what was refused
+
+| Layer        | 2 |
+| Status       | Tested |
+| Backing      | `src/syscalls/dispatcher.rs::tests::{every_permission_denied_goes_through_a_recording_helper, declared_fn_reads_the_forms_this_file_uses}`; from ring 3, the `denial-record` stage of `user/regression-probe` and the two audit lines `make run-regress` requires (`REGRESS_REQUIRES` in the Makefile) |
+| Bound        | The host test reads the dispatcher's own source up to its test module. `SyscallError::PermissionDenied` is named in three functions and no other: `deny` (writes `enforce.syscall_denied` with the syscall number), `deny_endpoint` (writes `cap.denied` with the endpoint) and `spawn_load_error` (the loader has already written `loader.binary_rejected`). Each of the two event constructors is called once, in its helper. From ring 3, two refusals: a `TryRecvMsg` on an endpoint the caller holds no right on and a `Spawn` of an init-only row; both return `PermissionDenied`, and the run fails unless `audit-tail` prints a `cap.denied` line for that endpoint and an `enforce.syscall_denied` line for that syscall number. |
+| Gap          | A scan of source text, not a proof. It shows no handler builds the error without a helper; it does not show every path that should refuse reaches one. A handler that answers a refusal with another error (`InvalidArg`, `EndpointNotFound`) writes no record and the test does not see it. `audit::emit` is compiled out of host tests, so the host test observes no record; the ring-3 stage observes two of the sites. The record is staged per CPU and can be dropped when the staging ring is full (ADR-007; `AuditInfo` reports the drop count). `spawn_load_error`'s record is the loader's and this row does not check it. Refusals made below the dispatcher reach it as an error it maps (`IpcError::PermissionDenied`, `ChannelError::PermissionDenied`); a new error variant that means refusal has to be mapped to a helper by hand. |
+| Cited where  | [ADR-007](../docs/adr/007-capability-revocation-and-telemetry.md) (the audit taxonomy: which layer refused), CLAUDE.md § Formal Verification (enforcement fails closed: deny and audit), `.claude/rules/syscalls.md` § Refusals |
+
 ---
 
 # Status summary
 
-As of 2026-12-14:
+As of 2026-12-15:
 
 | Status | Layer 1 | Layer 2 | Layer 3 | Total |
 | --- | --- | --- | --- | --- |
 | Proven | 0 | 10 | 0 | 10 |
-| Tested | 1 | 2 | 0 | 3 |
+| Tested | 1 | 3 | 0 | 4 |
 | Asserted | 1 | 0 | 0 | 1 |
 | Aspirational | 0 | 4 | 2 | 6 |
-| **Total** | **2** | **16** | **2** | **20** |
+| **Total** | **2** | **17** | **2** | **21** |
 
 The shape is what it should be at this stage: most of the load-bearing safety properties (parsers, allocator, capability manager, user-slice validators) have proof backing; the cross-module identity / authorization properties are honestly Aspirational with a concrete pivot plan; the meaning-claims are Aspirational by their nature and the doc explicitly says so. The two weak-memory TLB-shootdown ordering invariants (C-16, C-17) are a third honest-Aspirational kind: the barrier/fence is provably emitted (disassembly) but the only witness QEMU can give is no-regression, so real weakly-ordered SMP hardware or a litmus/Kani model is the path to a stronger status.
 

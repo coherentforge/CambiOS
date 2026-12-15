@@ -1161,6 +1161,7 @@ extern "C" fn svc_handler_inner(saved_sp: u64) -> u64 {
         task_id,
         page_table_root,
         caller_principal: None, // resolved in dispatch()
+        syscall_number: 0, // written by dispatch()
     };
 
     let args = SyscallArgs::new(arg1, arg2, arg3, arg4, arg5, arg6);

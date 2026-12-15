@@ -253,7 +253,9 @@ audit_taxonomy! {
     ChannelClosed = 7 => "chan.closed", Lifecycle,
         "subject=closer object=channel arg0=bytes_transferred arg1=lifetime_ticks";
 
-    /// When the interceptor / policy service denies a syscall (policy layer).
+    /// When a syscall is refused by anything but the capability table's
+    /// endpoint check: the identity gate, the policy service, or the
+    /// handler's own authority check.
     SyscallDenied = 8 => "enforce.syscall_denied", Security,
         "subject=caller arg0=syscall_number";
 

@@ -454,7 +454,8 @@ impl RawAuditEvent {
         )
     }
 
-    /// `SYSCALL_DENIED`: when the interceptor denies a syscall.
+    /// `SYSCALL_DENIED`: when a syscall is refused by the identity gate, the
+    /// policy service, or its handler's own authority check.
     ///
     /// - `subject_pid`: the caller that was denied
     /// - `arg0`: syscall number
