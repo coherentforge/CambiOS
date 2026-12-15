@@ -73,7 +73,7 @@ pub unsafe extern "C" fn ecall_handler_inner(saved_sp: u64) -> u64 {
     let arg5 = gprs[14];        // a4
     let arg6 = gprs[15];        // a5
 
-    // Resolve (task, process, cr3) from the current hart's scheduler.
+    // Resolve (task, process, page-table root) from the current hart's scheduler.
     // Identical shape to AArch64's `svc_handler_inner`.
     let ctx_result = {
         let sched = crate::local_scheduler().lock();
@@ -84,7 +84,7 @@ pub unsafe extern "C" fn ecall_handler_inner(saved_sp: u64) -> u64 {
             Some((tid, pid, task.page_table_root))
         })
     };
-    let (task_id, process_id, cr3) = match ctx_result {
+    let (task_id, process_id, page_table_root) = match ctx_result {
         Some(info) => info,
         None => {
             // Write error to a0, skip past the ecall, keep the same
@@ -108,7 +108,7 @@ pub unsafe extern "C" fn ecall_handler_inner(saved_sp: u64) -> u64 {
     let ctx = SyscallContext {
         process_id,
         task_id,
-        cr3,
+        page_table_root,
         caller_principal: None, // resolved inside dispatch()
     };
     let args = SyscallArgs::new(arg1, arg2, arg3, arg4, arg5, arg6);

@@ -91,8 +91,8 @@ impl KernelFixture {
 
     /// `SyscallContext` for the fixture process.
     ///
-    /// `cr3 = 0` — the dispatcher front-end does not page-walk; handlers
-    /// that try to read user buffers will reject the zero CR3 via
+    /// `page_table_root = 0` — the dispatcher front-end does not page-walk; handlers
+    /// that try to read user buffers will reject the zero root via
     /// `UserReadSlice` / `UserWriteSlice`. That is the desired
     /// behavior for fuzzing dispatch routing.
     ///
@@ -102,7 +102,7 @@ impl KernelFixture {
         SyscallContext {
             process_id: self.process_id,
             task_id: self.task_id,
-            cr3: 0,
+            page_table_root: 0,
             caller_principal: None,
         }
     }

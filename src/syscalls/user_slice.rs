@@ -16,7 +16,7 @@
 //!
 //! Validation shape per ADR-020:
 //! - **At construction (`::validate`)**: cheap checks — non-zero
-//!   `cr3` for non-empty buffers, length within `MAX_USER_BUFFER`,
+//!   `page_table_root` for non-empty buffers, length within `MAX_USER_BUFFER`,
 //!   address within the canonical user-space range, no overflow.
 //! - **At use (`read_into` / `write_from`)**: per-page check via the
 //!   module-private `read_user_buffer` / `write_user_buffer` helpers
@@ -137,16 +137,16 @@ fn frame_is_ram(regions: &[MemoryRegion], phys: u64) -> bool {
 /// - the frame is RAM inside the direct map ([`frame_is_ram`]), so
 ///   `hhdm + phys` is a kernel address that maps it.
 ///
-/// `cr3 == 0` (a kernel task) and boot info not yet published both
+/// `page_table_root == 0` (a kernel task) and boot info not yet published both
 /// answer `None`, so the copy fails.
-fn user_page_phys(cr3: u64, vaddr: u64, access: UserAccess) -> Option<u64> {
-    if cr3 == 0 {
+fn user_page_phys(page_table_root: u64, vaddr: u64, access: UserAccess) -> Option<u64> {
+    if page_table_root == 0 {
         return None;
     }
-    // SAFETY: cr3 is the calling process's page-table root, from the
+    // SAFETY: page_table_root is the calling process's root page table, from the
     // SyscallContext the slice borrows. page_table_from_cr3 builds a
     // temporary handle through the HHDM; translate_user only reads it.
-    let mut pt = unsafe { crate::memory::paging::page_table_from_cr3(cr3) };
+    let mut pt = unsafe { crate::memory::paging::page_table_from_cr3(page_table_root) };
     let phys = crate::memory::paging::translate_user(&mut pt, vaddr, access)?;
     let info = crate::boot::try_info()?;
     frame_is_ram(info.memory_regions(), phys).then_some(phys)
@@ -252,21 +252,21 @@ where
 /// Module-private production wrapper: [`user_page_phys`] checks each
 /// page the buffer spans (the caller can read it, and it is RAM), then
 /// the bytes are read via HHDM. Returns the number of bytes copied.
-/// `cr3 == 0` fails the first page, so the copy fails with `InvalidArg`.
+/// `page_table_root == 0` fails the first page, so the copy fails with `InvalidArg`.
 ///
 /// # Safety contract
-/// `cr3` must be a valid page-table root physical address for the calling
+/// `page_table_root` must be a valid page-table root physical address for the calling
 /// process (PML4 on x86_64, L0 on AArch64) or 0. Called only from
 /// `UserReadSlice::read_into` which has already validated `(addr, len)`.
 fn read_user_buffer(
-    cr3: u64,
+    page_table_root: u64,
     user_addr: u64,
     len: usize,
     dst: &mut [u8],
 ) -> Result<usize, SyscallError> {
     let hhdm = crate::hhdm_offset();
     copy_from_user_pages(
-        |vaddr, access| user_page_phys(cr3, vaddr, access),
+        |vaddr, access| user_page_phys(page_table_root, vaddr, access),
         |phys, dst_chunk| {
             // SAFETY: phys came from user_page_phys: a page the caller can
             // read, backed by RAM the direct map covers, so hhdm + phys is a
@@ -292,10 +292,10 @@ fn read_user_buffer(
 /// page the caller cannot write itself (read-only, supervisor-only,
 /// unmapped) or one not backed by RAM fails the copy with `InvalidArg`.
 /// Pages before it in the range have already been written.
-fn write_user_buffer(cr3: u64, user_addr: u64, src: &[u8]) -> Result<usize, SyscallError> {
+fn write_user_buffer(page_table_root: u64, user_addr: u64, src: &[u8]) -> Result<usize, SyscallError> {
     let hhdm = crate::hhdm_offset();
     copy_to_user_pages(
-        |vaddr, access| user_page_phys(cr3, vaddr, access),
+        |vaddr, access| user_page_phys(page_table_root, vaddr, access),
         |phys, src_chunk| {
             // SAFETY: phys came from user_page_phys with UserAccess::Write: a
             // page the caller can write itself, backed by RAM the direct map
@@ -347,7 +347,7 @@ impl<'ctx> UserReadSlice<'ctx> {
     /// Validate an `(addr, len)` pair against the caller's syscall context.
     ///
     /// Returns `Err(SyscallError::InvalidArg)` if any cheap check fails:
-    /// - Non-zero length with a kernel-task `cr3` (no user address space).
+    /// - Non-zero length with a kernel-task `page_table_root` (no user address space).
     /// - Length greater than [`MAX_USER_BUFFER`].
     /// - Address at or beyond the canonical user-space end.
     /// - Address + length overflows, or crosses the user-space end.
@@ -365,7 +365,7 @@ impl<'ctx> UserReadSlice<'ctx> {
         if len == 0 {
             return Ok(Self { ctx, addr, len });
         }
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
         if len > MAX_USER_BUFFER {
@@ -428,7 +428,7 @@ impl<'ctx> UserReadSlice<'ctx> {
         if self.len == 0 {
             return Ok(());
         }
-        read_user_buffer(self.ctx.cr3, self.addr, self.len, dst).map(|_| ())
+        read_user_buffer(self.ctx.page_table_root, self.addr, self.len, dst).map(|_| ())
     }
 }
 
@@ -446,7 +446,7 @@ impl<'ctx> UserWriteSlice<'ctx> {
         if len == 0 {
             return Ok(Self { ctx, addr, len });
         }
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
         if len > MAX_USER_BUFFER {
@@ -487,7 +487,7 @@ impl<'ctx> UserWriteSlice<'ctx> {
         if self.len == 0 {
             return Ok(());
         }
-        write_user_buffer(self.ctx.cr3, self.addr, src).map(|_| ())
+        write_user_buffer(self.ctx.page_table_root, self.addr, src).map(|_| ())
     }
 }
 
@@ -497,14 +497,14 @@ mod tests {
     use crate::ipc::{Principal, ProcessId};
     use crate::scheduler::TaskId;
 
-    /// Build a synthetic SyscallContext for tests. `cr3` controls
-    /// whether the context represents a user-space task (`cr3 != 0`)
-    /// or a kernel task (`cr3 == 0`).
-    fn test_ctx(cr3: u64) -> SyscallContext {
+    /// Build a synthetic SyscallContext for tests. `page_table_root` controls
+    /// whether the context represents a user-space task (`page_table_root != 0`)
+    /// or a kernel task (`page_table_root == 0`).
+    fn test_ctx(page_table_root: u64) -> SyscallContext {
         SyscallContext {
             process_id: ProcessId::new(1, 0),
             task_id: TaskId::new(1, 0),
-            cr3,
+            page_table_root,
             caller_principal: Some(Principal::from_public_key([0u8; 32])),
         }
     }
@@ -521,13 +521,13 @@ mod tests {
     }
 
     #[test]
-    fn read_validate_zero_length_ok_even_with_kernel_cr3() {
+    fn read_validate_zero_length_ok_even_with_kernel_root() {
         let ctx = test_ctx(0);
         assert!(UserReadSlice::validate(&ctx, 0x400000, 0).is_ok());
     }
 
     #[test]
-    fn read_validate_nonzero_length_with_kernel_cr3_err() {
+    fn read_validate_nonzero_length_with_kernel_root_err() {
         let ctx = test_ctx(0);
         assert!(UserReadSlice::validate(&ctx, 0x400000, 1).is_err());
     }
@@ -621,13 +621,13 @@ mod tests {
     }
 
     #[test]
-    fn write_validate_zero_length_ok_even_with_kernel_cr3() {
+    fn write_validate_zero_length_ok_even_with_kernel_root() {
         let ctx = test_ctx(0);
         assert!(UserWriteSlice::validate(&ctx, 0x400000, 0).is_ok());
     }
 
     #[test]
-    fn write_validate_nonzero_length_with_kernel_cr3_err() {
+    fn write_validate_nonzero_length_with_kernel_root_err() {
         let ctx = test_ctx(0);
         assert!(UserWriteSlice::validate(&ctx, 0x400000, 1).is_err());
     }
@@ -692,7 +692,7 @@ mod tests {
 
     #[test]
     fn read_user_buffer_len_zero_short_circuits() {
-        // cr3=0 would normally fail; len=0 returns Ok(0) first.
+        // page_table_root=0 would normally fail; len=0 returns Ok(0) first.
         let mut dst = [0u8; 16];
         assert_eq!(read_user_buffer(0, 0x1000, 0, &mut dst), Ok(0));
     }
@@ -746,9 +746,9 @@ mod tests {
     }
 
     #[test]
-    fn read_user_buffer_cr3_zero_with_nonzero_len_invalid() {
+    fn read_user_buffer_root_zero_with_nonzero_len_invalid() {
         let mut dst = [0u8; 16];
-        // All upstream guards pass; cr3=0 is the failure.
+        // All upstream guards pass; page_table_root=0 is the failure.
         assert_eq!(
             read_user_buffer(0, 0x1000, 16, &mut dst),
             Err(SyscallError::InvalidArg),
@@ -801,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn write_user_buffer_cr3_zero_with_nonzero_len_invalid() {
+    fn write_user_buffer_root_zero_with_nonzero_len_invalid() {
         let src = [0u8; 16];
         assert_eq!(
             write_user_buffer(0, 0x1000, &src),

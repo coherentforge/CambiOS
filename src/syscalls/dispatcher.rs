@@ -28,8 +28,8 @@ pub struct SyscallContext {
     pub process_id: ProcessId,
     /// Calling task ID
     pub task_id: TaskId,
-    /// Process page table (CR3). 0 = kernel task (no user address space).
-    pub cr3: u64,
+    /// Physical address of the caller's root page table. 0 = kernel task (no user address space).
+    pub page_table_root: u64,
     /// The caller's bound Principal, resolved once at dispatch entry.
     /// `None` means the process has no bound Principal (anonymous).
     pub caller_principal: Option<crate::ipc::Principal>,
@@ -290,7 +290,7 @@ impl SyscallDispatcher {
             let decision = crate::policy::policy_check(
                 ctx.process_id,
                 ctx.task_id,
-                ctx.cr3,
+                ctx.page_table_root,
                 syscall_num as u32,
             );
             if let InterceptDecision::Deny(_) = decision {
@@ -919,7 +919,7 @@ impl SyscallDispatcher {
         if size == 0 || size > 64 * 1024 * 1024 {
             return Err(SyscallError::InvalidArg);
         }
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -947,9 +947,9 @@ impl SyscallDispatcher {
                     let mut fa_guard = crate::FRAME_ALLOCATOR.lock();
                     for j in 0..i {
                         let rollback_vaddr = base_vaddr + (j as u64 * 4096);
-                        // SAFETY: cr3 is valid, pages were just mapped above.
+                        // SAFETY: page_table_root is valid, pages were just mapped above.
                         unsafe {
-                            let mut pte = crate::memory::paging::page_table_from_cr3(ctx.cr3);
+                            let mut pte = crate::memory::paging::page_table_from_cr3(ctx.page_table_root);
                             if let Ok(freed) = crate::memory::paging::unmap_page(&mut pte, rollback_vaddr) {
                                 let _ = fa_guard.free(freed);
                             }
@@ -974,9 +974,9 @@ impl SyscallDispatcher {
             // Map into process page table
             // FRAME_ALLOCATOR only needed here for potential page table frame alloc
             let mut fa_guard = crate::FRAME_ALLOCATOR.lock();
-            // SAFETY: cr3 is valid (non-zero, checked above). Frame is fresh.
+            // SAFETY: page_table_root is valid (non-zero, checked above). Frame is fresh.
             unsafe {
-                let mut pt = crate::memory::paging::page_table_from_cr3(ctx.cr3);
+                let mut pt = crate::memory::paging::page_table_from_cr3(ctx.page_table_root);
                 crate::memory::paging::map_page(
                     &mut pt,
                     page_vaddr,
@@ -1009,7 +1009,7 @@ impl SyscallDispatcher {
         if ptr >= USER_SPACE_END {
             return Err(SyscallError::InvalidArg);
         }
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -1024,10 +1024,10 @@ impl SyscallDispatcher {
         // Unmap each page and return frame to per-CPU cache (fast path)
         for i in 0..vma_entry.num_pages as u64 {
             let page_vaddr = vma_entry.base_vaddr + i * 4096;
-            // SAFETY: cr3 is valid (non-zero, checked above). These pages were
+            // SAFETY: page_table_root is valid (non-zero, checked above). These pages were
             // mapped by handle_allocate and recorded in the VMA tracker.
             unsafe {
-                let mut pte = crate::memory::paging::page_table_from_cr3(ctx.cr3);
+                let mut pte = crate::memory::paging::page_table_from_cr3(ctx.page_table_root);
                 if let Ok(freed_frame) = crate::memory::paging::unmap_page(&mut pte, page_vaddr) {
                     let _ = crate::cached_free_frame(freed_frame);
                 }
@@ -1504,7 +1504,7 @@ impl SyscallDispatcher {
         if content_len == 0 || content_len > OBJ_PUT_MAX_CONTENT {
             return Err(SyscallError::InvalidArg);
         }
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -1565,7 +1565,7 @@ impl SyscallDispatcher {
         let out_buf = args.arg2;
         let out_buf_len = args.arg_usize(3);
 
-        if out_buf_len == 0 || ctx.cr3 == 0 {
+        if out_buf_len == 0 || ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -1624,7 +1624,7 @@ impl SyscallDispatcher {
 
         let hash_ptr = args.arg1;
 
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -1665,7 +1665,7 @@ impl SyscallDispatcher {
         let out_buf = args.arg1;
         let out_buf_len = args.arg_usize(2);
 
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -1728,7 +1728,7 @@ impl SyscallDispatcher {
         if content_len == 0 || content_len > OBJ_PUT_MAX_CONTENT {
             return Err(SyscallError::InvalidArg);
         }
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -1823,7 +1823,7 @@ impl SyscallDispatcher {
         if phys_addr & 0xFFF != 0 {
             return Err(SyscallError::InvalidArg); // Must be page-aligned
         }
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -1878,9 +1878,9 @@ impl SyscallDispatcher {
             let page_vaddr = base_vaddr + i * 4096;
             let page_phys = phys_addr + i * 4096;
 
-            // SAFETY: cr3 is valid, phys_addr is validated above.
+            // SAFETY: page_table_root is valid, phys_addr is validated above.
             unsafe {
-                let mut pt = crate::memory::paging::page_table_from_cr3(ctx.cr3);
+                let mut pt = crate::memory::paging::page_table_from_cr3(ctx.page_table_root);
                 crate::memory::paging::map_page(
                     &mut pt,
                     page_vaddr,
@@ -1927,7 +1927,7 @@ impl SyscallDispatcher {
         if out_paddr_ptr == 0 || out_paddr_ptr >= USER_SPACE_END {
             return Err(SyscallError::InvalidArg);
         }
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -1980,9 +1980,9 @@ impl SyscallDispatcher {
                 core::ptr::write_bytes((page_phys + hhdm) as *mut u8, 0, 4096);
             }
 
-            // SAFETY: cr3 is valid, frame is fresh.
+            // SAFETY: page_table_root is valid, frame is fresh.
             unsafe {
-                let mut pt = crate::memory::paging::page_table_from_cr3(ctx.cr3);
+                let mut pt = crate::memory::paging::page_table_from_cr3(ctx.page_table_root);
                 crate::memory::paging::map_page(
                     &mut pt,
                     page_vaddr,
@@ -2035,7 +2035,7 @@ impl SyscallDispatcher {
         if out_desc_len < FB_DESC_SIZE {
             return Err(SyscallError::InvalidArg);
         }
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -2086,12 +2086,12 @@ impl SyscallDispatcher {
             let page_vaddr = region_vaddr + i * 4096;
             let page_phys = phys_base + i * 4096;
 
-            // SAFETY: cr3 is valid; phys_base comes from BootInfo which
+            // SAFETY: page_table_root is valid; phys_base comes from BootInfo which
             // was populated from Limine's framebuffer response, and
             // framebuffer memory is outside the frame allocator's
             // tracked range (Limine reports it as Framebuffer, not Usable).
             unsafe {
-                let mut pt = crate::memory::paging::page_table_from_cr3(ctx.cr3);
+                let mut pt = crate::memory::paging::page_table_from_cr3(ctx.page_table_root);
                 crate::memory::paging::map_page(
                     &mut pt,
                     page_vaddr,
@@ -2172,7 +2172,7 @@ impl SyscallDispatcher {
         if buf_len < DESCRIPTOR_SIZE {
             return Err(SyscallError::InvalidArg);
         }
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -2236,7 +2236,7 @@ impl SyscallDispatcher {
             return Err(SyscallError::InvalidArg);
         }
 
-        // Typed-slice validation (ADR-020): cr3 non-zero, canonical range,
+        // Typed-slice validation (ADR-020): page_table_root non-zero, canonical range,
         // length bounds, no overflow. Consume below with `write_from`.
         let slice = UserWriteSlice::validate(ctx, out_buf, buf_len)?;
 
@@ -2369,7 +2369,7 @@ impl SyscallDispatcher {
         if max_len > MAX_USER_BUFFER {
             return Err(SyscallError::InvalidArg);
         }
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -2472,7 +2472,7 @@ impl SyscallDispatcher {
         if name_len == 0 || name_len > 64 {
             return Err(SyscallError::InvalidArg);
         }
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -3006,7 +3006,7 @@ impl SyscallDispatcher {
         if out_vaddr_ptr == 0 || out_vaddr_ptr >= USER_SPACE_END {
             return Err(SyscallError::InvalidArg);
         }
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -3070,9 +3070,9 @@ impl SyscallDispatcher {
             };
 
             let mut fa_guard = crate::FRAME_ALLOCATOR.lock();
-            // SAFETY: ctx.cr3 is a valid PML4/L0 for this process.
+            // SAFETY: ctx.page_table_root is a valid PML4/L0 for this process.
             unsafe {
-                let mut pt = crate::memory::paging::page_table_from_cr3(ctx.cr3);
+                let mut pt = crate::memory::paging::page_table_from_cr3(ctx.page_table_root);
                 crate::memory::paging::map_range(
                     &mut pt,
                     vaddr,
@@ -3143,7 +3143,7 @@ impl SyscallDispatcher {
 
         let channel_id = ChannelId::from_raw(args.arg1);
 
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -3199,11 +3199,11 @@ impl SyscallDispatcher {
 
             let committed = {
                 let mut fa_guard = crate::FRAME_ALLOCATOR.lock();
-                // SAFETY: ctx.cr3 is the caller's own page-table root
+                // SAFETY: ctx.page_table_root is the caller's own page-table root
                 // (checked non-zero above), live for the whole syscall;
                 // FRAME_ALLOCATOR is held across the walk (ADR-034 §1,
                 // occupancy class 2).
-                let mut pt = unsafe { crate::memory::paging::page_table_from_cr3(ctx.cr3) };
+                let mut pt = unsafe { crate::memory::paging::page_table_from_cr3(ctx.page_table_root) };
 
                 // Map page by page, counting, so a failure part-way can
                 // unmap exactly what this call mapped. Bounded by
@@ -3564,7 +3564,7 @@ impl SyscallDispatcher {
         if buf_len < 46 || out_buf == 0 || out_buf >= USER_SPACE_END {
             return Err(SyscallError::InvalidArg);
         }
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -3793,7 +3793,7 @@ impl SyscallDispatcher {
         if members_ptr == 0 || members_ptr >= USER_SPACE_END {
             return Err(SyscallError::InvalidArg);
         }
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -4045,7 +4045,7 @@ impl SyscallDispatcher {
         if buf_len < CLUSTER_INFO_BYTES || out_buf == 0 || out_buf >= USER_SPACE_END {
             return Err(SyscallError::InvalidArg);
         }
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -4145,7 +4145,7 @@ impl SyscallDispatcher {
         if !(HEADER_MIN_LEN..=HEADER_MAX_LEN).contains(&header_len) {
             return Err(SyscallError::InvalidArg);
         }
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -4186,7 +4186,7 @@ impl SyscallDispatcher {
     /// Returns: 16384 (bytes written) on success;
     ///          `PermissionDenied` if caller is not the bootstrap
     ///          Principal; `InvalidArg` for buf_len too small or
-    ///          missing user-space cr3; `Enosys` if virtio-blk's
+    ///          missing user address space; `Enosys` if virtio-blk's
     ///          kernel-cmd path isn't initialized yet (e.g., on
     ///          AArch64 with no virtio-blk device); `OutOfMemory`
     ///          if a block read fails mid-read.
@@ -4227,10 +4227,10 @@ impl SyscallDispatcher {
         if buf_len < HEADER_BYTES {
             return Err(SyscallError::InvalidArg);
         }
-        // No explicit ctx.cr3 == 0 check here — UserWriteSlice::validate
-        // below handles invalid user buffers (including cr3=0) uniformly.
+        // No explicit ctx.page_table_root == 0 check here — UserWriteSlice::validate
+        // below handles invalid user buffers (including page_table_root=0) uniformly.
         // The earlier explicit check fired in dev-piv boot before
-        // BindPrincipal had stamped ctx.cr3 onto the syscall entry path;
+        // BindPrincipal had stamped ctx.page_table_root onto the syscall entry path;
         // surfaced at A-v.d.3 end-to-end as `read_volume_header: -1`.
 
         // Gated on the UnlockVolume capability (granted to fde-mount
@@ -4274,7 +4274,7 @@ impl SyscallDispatcher {
             kbuf[start..start + BLOCK_SIZE].copy_from_slice(&block);
         }
 
-        // Copy to user. UserWriteSlice handles cr3-aware page-walk
+        // Copy to user. UserWriteSlice handles the page-walk
         // copy + length validation.
         let slice = UserWriteSlice::validate(ctx, buf_ptr, HEADER_BYTES)?;
         slice.write_from(&kbuf)?;
@@ -4382,7 +4382,7 @@ impl SyscallDispatcher {
         }
 
         // Copy the master key from userspace into a kernel stack
-        // buffer via UserReadSlice (handles cr3-aware page-walk +
+        // buffer via UserReadSlice (handles the page-walk +
         // length validation).
         let mut master_key = [0u8; XTS_MASTER_KEY_LEN];
         let slice = UserReadSlice::validate(ctx, master_ptr, XTS_MASTER_KEY_LEN)?;
@@ -4664,7 +4664,7 @@ impl SyscallDispatcher {
     /// 3. PROCESS_TABLE(6) → allocate VMA → FRAME_ALLOCATOR(7) → map pages
     /// 4. AUDIT_RING → record consumer_pid + vaddr
     fn handle_audit_attach(_args: SyscallArgs, ctx: &SyscallContext) -> SyscallResult {
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -4708,9 +4708,9 @@ impl SyscallDispatcher {
             let flags = crate::memory::paging::flags::user_ro();
 
             let mut fa_guard = crate::FRAME_ALLOCATOR.lock();
-            // SAFETY: ctx.cr3 is a valid PML4/L0 for this process.
+            // SAFETY: ctx.page_table_root is a valid PML4/L0 for this process.
             unsafe {
-                let mut pt = crate::memory::paging::page_table_from_cr3(ctx.cr3);
+                let mut pt = crate::memory::paging::page_table_from_cr3(ctx.page_table_root);
                 crate::memory::paging::map_range(
                     &mut pt,
                     vaddr,
@@ -4827,7 +4827,7 @@ impl SyscallDispatcher {
         let out_buf = args.arg1;
         let buf_len = args.arg2 as u32;
 
-        if buf_len < 48 || out_buf == 0 || ctx.cr3 == 0 {
+        if buf_len < 48 || out_buf == 0 || ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -4899,7 +4899,7 @@ impl SyscallDispatcher {
         let old_window_id = args.arg2_u32();
         let owner_principal_ptr = args.arg3;
 
-        if ctx.cr3 == 0 {
+        if ctx.page_table_root == 0 {
             return Err(SyscallError::InvalidArg);
         }
 
@@ -4980,7 +4980,7 @@ impl SyscallDispatcher {
 // These tests exercise every check that runs before a handler touches a
 // kernel global. They cover:
 //   - read_user_buffer / write_user_buffer early-exit guards (zero-len,
-//     MAX_USER_BUFFER cap, USER_SPACE_END crossing, addr overflow, cr3=0).
+//     MAX_USER_BUFFER cap, USER_SPACE_END crossing, addr overflow, page_table_root=0).
 //   - Handler-level argument validation (length bounds, key length,
 //     buffer-size minimums).
 //   - Pure handlers (handle_get_pid).
@@ -5045,13 +5045,13 @@ mod tests {
     }
 
     /// Build a SyscallContext that handlers can read but that will fail
-    /// any call into read_user_buffer / write_user_buffer (cr3=0).
+    /// any call into read_user_buffer / write_user_buffer (page_table_root=0).
     /// This isolates pre-globals validation paths.
     fn fake_ctx() -> SyscallContext {
         SyscallContext {
             process_id: ProcessId::new(7, 1),
             task_id: TaskId::new(3, 0),
-            cr3: 0,
+            page_table_root: 0,
             caller_principal: Some(Principal::from_public_key([1u8; 32])),
         }
     }
@@ -5131,7 +5131,7 @@ mod tests {
 
     #[test]
     fn handle_write_to_kernel_endpoints_is_denied_before_the_buffer_is_read() {
-        // fake_ctx() has cr3 = 0, so any user-buffer read fails. A
+        // fake_ctx() has page_table_root = 0, so any user-buffer read fails. A
         // PermissionDenied for each of the four therefore comes from the
         // refusal or the identity gate, which must run before the read.
         // Host tests run with no manifest (no reservation on the block

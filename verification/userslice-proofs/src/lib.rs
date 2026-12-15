@@ -56,11 +56,11 @@ pub enum SyscallError {
 
 pub mod dispatcher {
     //! Stand-in for `crate::syscalls::dispatcher::SyscallContext`.
-    //! `validate()` reads only `ctx.cr3`; the rest of the kernel's
-    //! struct is omitted.
+    //! `validate()` reads only `ctx.page_table_root`; the rest of the
+    //! kernel's struct is omitted.
 
     pub struct SyscallContext {
-        pub cr3: u64,
+        pub page_table_root: u64,
     }
 }
 
@@ -194,7 +194,7 @@ mod proofs {
     // picks up whichever value the active target compiled.
 
     fn any_ctx() -> SyscallContext {
-        SyscallContext { cr3: kani::any() }
+        SyscallContext { page_table_root: kani::any() }
     }
 
     // ========================================================================
@@ -203,7 +203,7 @@ mod proofs {
 
     /// U1.1 — Zero length validates unconditionally.
     ///
-    /// For any cr3 (kernel or user) and any address (canonical or not),
+    /// For any page_table_root (kernel or user) and any address (canonical or not),
     /// `validate(ctx, addr, 0)` returns `Ok`. The kernel's contract is
     /// "zero-length reads are no-ops"; this is the base case.
     #[kani::proof]
@@ -214,14 +214,14 @@ mod proofs {
         assert!(result.is_ok());
     }
 
-    /// U1.2 — Non-zero length with kernel-task `cr3 == 0` is rejected.
+    /// U1.2 — Non-zero length with kernel-task `page_table_root == 0` is rejected.
     ///
     /// Captures the kernel-task carve-out: kernel tasks have no user
     /// address space, so any user-pointer copy is meaningless and must
     /// fail at the cheap-check stage.
     #[kani::proof]
-    fn proof_read_kernel_cr3_with_nonzero_len_rejects() {
-        let ctx = SyscallContext { cr3: 0 };
+    fn proof_read_kernel_root_with_nonzero_len_rejects() {
+        let ctx = SyscallContext { page_table_root: 0 };
         let addr: u64 = kani::any();
         let len: usize = kani::any();
         kani::assume(len > 0);
@@ -237,8 +237,8 @@ mod proofs {
     /// any page walk is attempted.
     #[kani::proof]
     fn proof_read_len_over_max_buffer_rejects() {
-        let ctx = SyscallContext { cr3: kani::any() };
-        kani::assume(ctx.cr3 != 0); // isolate the len check from the cr3 check
+        let ctx = SyscallContext { page_table_root: kani::any() };
+        kani::assume(ctx.page_table_root != 0); // isolate the len check from the page_table_root check
         let addr: u64 = kani::any();
         let len: usize = kani::any();
         kani::assume(len > MAX_USER_BUFFER);
@@ -254,8 +254,8 @@ mod proofs {
     /// silently wrap and read past `u64::MAX` — undefined.
     #[kani::proof]
     fn proof_read_addr_plus_len_overflow_rejects() {
-        let ctx = SyscallContext { cr3: kani::any() };
-        kani::assume(ctx.cr3 != 0);
+        let ctx = SyscallContext { page_table_root: kani::any() };
+        kani::assume(ctx.page_table_root != 0);
         let addr: u64 = kani::any();
         let len: usize = kani::any();
         kani::assume(len > 0 && len <= MAX_USER_BUFFER);
@@ -274,8 +274,8 @@ mod proofs {
     /// case must reject before any walk attempts to dereference.
     #[kani::proof]
     fn proof_read_addr_at_or_above_userspace_end_rejects() {
-        let ctx = SyscallContext { cr3: kani::any() };
-        kani::assume(ctx.cr3 != 0);
+        let ctx = SyscallContext { page_table_root: kani::any() };
+        kani::assume(ctx.page_table_root != 0);
         let addr: u64 = kani::any();
         kani::assume(addr >= USER_SPACE_END);
         let len: usize = kani::any();
@@ -291,13 +291,13 @@ mod proofs {
     /// U1.6 — Inputs satisfying every invariant succeed and round-trip
     /// the input length.
     ///
-    /// The complement of U1.2..U1.5: cr3 != 0, len in (0, MAX_USER_BUFFER],
+    /// The complement of U1.2..U1.5: page_table_root != 0, len in (0, MAX_USER_BUFFER],
     /// addr canonical, no overflow, end at or below USER_SPACE_END.
     /// `validate` must return `Ok(slice)` where `slice.len() == len`.
     #[kani::proof]
     fn proof_read_within_bounds_succeeds_preserves_len() {
-        let ctx = SyscallContext { cr3: kani::any() };
-        kani::assume(ctx.cr3 != 0);
+        let ctx = SyscallContext { page_table_root: kani::any() };
+        kani::assume(ctx.page_table_root != 0);
         let addr: u64 = kani::any();
         let len: usize = kani::any();
         kani::assume(len > 0 && len <= MAX_USER_BUFFER);
@@ -331,8 +331,8 @@ mod proofs {
 
     /// U2.2 — Twin of U1.2.
     #[kani::proof]
-    fn proof_write_kernel_cr3_with_nonzero_len_rejects() {
-        let ctx = SyscallContext { cr3: 0 };
+    fn proof_write_kernel_root_with_nonzero_len_rejects() {
+        let ctx = SyscallContext { page_table_root: 0 };
         let addr: u64 = kani::any();
         let len: usize = kani::any();
         kani::assume(len > 0);
@@ -344,8 +344,8 @@ mod proofs {
     /// U2.3 — Twin of U1.3.
     #[kani::proof]
     fn proof_write_len_over_max_buffer_rejects() {
-        let ctx = SyscallContext { cr3: kani::any() };
-        kani::assume(ctx.cr3 != 0);
+        let ctx = SyscallContext { page_table_root: kani::any() };
+        kani::assume(ctx.page_table_root != 0);
         let addr: u64 = kani::any();
         let len: usize = kani::any();
         kani::assume(len > MAX_USER_BUFFER);
@@ -357,8 +357,8 @@ mod proofs {
     /// U2.4 — Twin of U1.4.
     #[kani::proof]
     fn proof_write_addr_plus_len_overflow_rejects() {
-        let ctx = SyscallContext { cr3: kani::any() };
-        kani::assume(ctx.cr3 != 0);
+        let ctx = SyscallContext { page_table_root: kani::any() };
+        kani::assume(ctx.page_table_root != 0);
         let addr: u64 = kani::any();
         let len: usize = kani::any();
         kani::assume(len > 0 && len <= MAX_USER_BUFFER);
@@ -371,8 +371,8 @@ mod proofs {
     /// U2.5 — Twin of U1.5.
     #[kani::proof]
     fn proof_write_addr_at_or_above_userspace_end_rejects() {
-        let ctx = SyscallContext { cr3: kani::any() };
-        kani::assume(ctx.cr3 != 0);
+        let ctx = SyscallContext { page_table_root: kani::any() };
+        kani::assume(ctx.page_table_root != 0);
         let addr: u64 = kani::any();
         kani::assume(addr >= USER_SPACE_END);
         let len: usize = kani::any();
@@ -386,8 +386,8 @@ mod proofs {
     /// U2.6 — Twin of U1.6.
     #[kani::proof]
     fn proof_write_within_bounds_succeeds_preserves_len() {
-        let ctx = SyscallContext { cr3: kani::any() };
-        kani::assume(ctx.cr3 != 0);
+        let ctx = SyscallContext { page_table_root: kani::any() };
+        kani::assume(ctx.page_table_root != 0);
         let addr: u64 = kani::any();
         let len: usize = kani::any();
         kani::assume(len > 0 && len <= MAX_USER_BUFFER);

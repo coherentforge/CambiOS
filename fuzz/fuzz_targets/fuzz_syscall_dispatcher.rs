@@ -19,7 +19,7 @@
 //!   [48..56] u64 arg6
 //!
 //! Pointer-shaped args reach handler-side validation before any
-//! deref. The fixture uses `cr3 = 0`, so any user-pointer page-walk
+//! deref. The fixture's `page_table_root` is 0, so any user-pointer page-walk
 //! early-rejects via `UserReadSlice` / `UserWriteSlice`. Most handlers
 //! that need IPC / scheduler / frame-allocator state return typed
 //! errors when those subsystems are uninitialized.

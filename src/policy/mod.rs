@@ -476,7 +476,7 @@ unsafe impl Sync for PolicyCacheCell {}
 ///   cleared, so a policy service that later dies leaves enforcement on
 ///   (queries time out → Deny) until init restarts it.
 /// - Caller is the policy service → Allow (reentrancy prevention)
-/// - Caller is a kernel task (cr3 == 0) → Allow
+/// - Caller is a kernel task (`page_table_root == 0`) → Allow
 ///
 /// # Fail closed
 ///
@@ -501,7 +501,7 @@ unsafe impl Sync for PolicyCacheCell {}
 pub fn policy_check(
     process_id: ProcessId,
     task_id: TaskId,
-    cr3: u64,
+    page_table_root: u64,
     syscall_num: u32,
 ) -> InterceptDecision {
     use crate::ipc::interceptor::DenyReason;
@@ -519,8 +519,8 @@ pub fn policy_check(
         return InterceptDecision::Allow;
     }
 
-    // Kernel tasks (cr3 == 0, no user address space) bypass policy
-    if cr3 == 0 {
+    // Kernel tasks (page_table_root == 0, no user address space) bypass policy
+    if page_table_root == 0 {
         return InterceptDecision::Allow;
     }
 
@@ -732,7 +732,7 @@ pub fn policy_check(
 pub fn policy_check(
     _process_id: ProcessId,
     _task_id: TaskId,
-    _cr3: u64,
+    _page_table_root: u64,
     _syscall_num: u32,
 ) -> InterceptDecision {
     InterceptDecision::Allow

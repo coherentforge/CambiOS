@@ -302,7 +302,7 @@ extern "C" fn syscall_handler_inner(frame: *const SyscallFrame) -> i64 {
     use crate::ipc::ProcessId;
 
     // Look up the calling task and its metadata from the scheduler
-    let (task_id, process_id, cr3) = {
+    let (task_id, process_id, page_table_root) = {
         let sched = crate::local_scheduler().lock();
         match sched.as_ref().and_then(|s| {
             let tid = s.current_task()?;
@@ -318,7 +318,7 @@ extern "C" fn syscall_handler_inner(frame: *const SyscallFrame) -> i64 {
     let ctx = SyscallContext {
         process_id,
         task_id,
-        cr3,
+        page_table_root,
         caller_principal: None, // resolved in dispatch()
     };
 

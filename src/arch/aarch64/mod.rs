@@ -1143,7 +1143,7 @@ extern "C" fn svc_handler_inner(saved_sp: u64) -> u64 {
     use crate::ipc::ProcessId;
 
     // Look up the calling task and its metadata from the per-CPU scheduler
-    let (task_id, process_id, cr3) = {
+    let (task_id, process_id, page_table_root) = {
         let sched = crate::local_scheduler().lock();
         match sched.as_ref().and_then(|s| {
             let tid = s.current_task()?;
@@ -1159,7 +1159,7 @@ extern "C" fn svc_handler_inner(saved_sp: u64) -> u64 {
     let ctx = SyscallContext {
         process_id,
         task_id,
-        cr3,
+        page_table_root,
         caller_principal: None, // resolved in dispatch()
     };
 
