@@ -58,9 +58,14 @@ const PROBE_ENDPOINT: u32 = 59;
 /// What this program sends the probe once it is listening.
 const READY: &[u8] = b"victim-ready";
 
+/// ARCHITECTURAL: an endpoint no manifest row reserves, which the probe
+/// registers before it sends the `register-held` mode (shared with
+/// `user/regression-probe`; keep the two in step).
+const HELD_ENDPOINT: u32 = 40;
+
 /// Mode bytes, shared with `user/regression-probe` (keep the two in step).
 /// 1-10 are x86_64 instruction sequences, 11 and 14 riscv64's, 12 and 13
-/// aarch64's; 15 is the same on all three.
+/// aarch64's; 15 and 16 are the same on all three.
 #[cfg(target_arch = "x86_64")]
 const MODE_UD: u8 = 1;
 #[cfg(target_arch = "x86_64")]
@@ -90,6 +95,7 @@ const MODE_FP_FRESH: u8 = 13;
 #[cfg(target_arch = "riscv64")]
 const MODE_FP_OFF: u8 = 14;
 const MODE_EXEC_RO: u8 = 15;
+const MODE_REGISTER_HELD: u8 = 16;
 
 // `exec_ro_stub`: the instructions of `exit(0)` in libsys's syscall
 // convention, then a branch to itself, assembled into `.rodata.exec_ro_stub`
@@ -278,6 +284,9 @@ fn run() -> ! {
             sys::exit(4);
         }
     };
+    if mode == MODE_REGISTER_HELD {
+        register_held();
+    }
     execute(mode);
     sys::print(b"[REGRESS-VICTIM] BUG: the instruction did not fault\r\n");
     sys::exit(2)
@@ -608,6 +617,21 @@ fn exec_ro() -> ! {
         #[cfg(target_arch = "riscv64")]
         core::arch::asm!("jr {stub}", stub = in(reg) stub, options(noreturn, nostack));
     }
+}
+
+/// The `register-held` mode: register [`HELD_ENDPOINT`], which the probe
+/// registered first and still holds. No manifest row reserves it, so it is
+/// first-come (ADR-018 § 3): a correct kernel refuses and this program
+/// exits 0. A kernel that grants the registration has handed this program
+/// the right to read the probe's queue and has cleared that queue; this
+/// program then exits 9.
+fn register_held() -> ! {
+    sys::print(b"[REGRESS-VICTIM] register an endpoint another process holds\r\n");
+    if sys::register_endpoint(HELD_ENDPOINT) < 0 {
+        sys::exit(0)
+    }
+    sys::print(b"[REGRESS-VICTIM] BUG: the registration was granted\r\n");
+    sys::exit(9)
 }
 
 fn unknown_mode() -> ! {

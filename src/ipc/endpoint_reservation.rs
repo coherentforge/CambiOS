@@ -4,7 +4,9 @@
 //! Endpoint reservation table (ADR-018 § 5, migration step 3).
 //!
 //! Maps each endpoint id to either `Unreserved` (first-come
-//! registration, today's behavior) or `Reserved(aid)` (only the
+//! registration: `CapabilityManager::register_endpoint` keeps the record
+//! of who came first and refuses anyone else while that process lives)
+//! or `Reserved(aid)` (only the
 //! Principal with that AID may `SYS_REGISTER_ENDPOINT` it). Populated
 //! once at boot by the kernel's manifest transcription (migration
 //! step 4) from the ARCSIG-verified manifest blob; empty when no

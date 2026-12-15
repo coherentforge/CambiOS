@@ -788,17 +788,22 @@ impl SyscallDispatcher {
 
         let endpoint = crate::ipc::EndpointId(endpoint_id);
 
-        // ADR-018: endpoint reservation gate. A manifest-reserved
-        // endpoint may only be registered by the AID the manifest
-        // assigned to it. The reservation read is a self-contained
-        // lock-copy-unlock on a table outside the lock hierarchy
-        // (BOOTSTRAP_PRINCIPAL pattern) and deliberately happens
+        // ADR-018: who may register this endpoint. A manifest-reserved
+        // endpoint admits only the AID the manifest assigned to it; an
+        // unreserved one is first-come and admits the caller only while
+        // no other live process holds it. The reservation read is a
+        // self-contained lock-copy-unlock on a table outside the lock
+        // hierarchy (BOOTSTRAP_PRINCIPAL pattern) and deliberately happens
         // BEFORE CAPABILITY_MANAGER is acquired so the two are never
         // held together. Empty table (no manifest loaded) ⇒ every
-        // endpoint is Unreserved and this is a no-op.
+        // endpoint is unreserved.
         let reserved_owner =
             crate::ipc::endpoint_reservation::ENDPOINT_RESERVATIONS.owner(endpoint_id);
 
+        // The decision, the grant and the registrant record are one step
+        // under CAPABILITY_MANAGER (`CapabilityManager::register_endpoint`):
+        // two processes racing for an unreserved endpoint cannot both win.
+        //
         // Lock ordering: CAPABILITY_MANAGER(4) alone, released at the end
         // of this block — the IPC_MANAGER(3) acquisition below is lower
         // in the hierarchy and must not nest inside it. It did until
@@ -806,28 +811,21 @@ impl SyscallDispatcher {
         // 3) against a receiver in handle_try_recv_msg (holding 3,
         // waiting on 4) froze both CPUs the first time two services hit
         // the pair concurrently (udp-stack vs virtio-blk, QEMU, 2 CPUs).
-        {
+        let registered = {
             let mut cap_guard = crate::CAPABILITY_MANAGER.lock();
             let cap_mgr = cap_guard.as_mut().ok_or(SyscallError::InvalidArg)?;
-
-            if let Some(owner_aid) = reserved_owner {
-                let caller_matches = cap_mgr
-                    .get_principal(ctx.process_id)
-                    .map(|p| p.aid() == &owner_aid)
-                    .unwrap_or(false);
-                if !caller_matches {
-                    // Squat attempt on a reserved endpoint — a security
-                    // event, recorded like any other capability denial.
-                    crate::audit::emit(crate::audit::RawAuditEvent::capability_denied(
-                        ctx.process_id, endpoint, crate::audit::now(), 0,
-                    ));
-                    return Err(SyscallError::PermissionDenied);
-                }
-            }
-
-            cap_mgr
-                .grant_capability(ctx.process_id, endpoint, crate::ipc::CapabilityRights::FULL)
-                .map_err(|_| SyscallError::PermissionDenied)?;
+            cap_mgr.register_endpoint(ctx.process_id, endpoint, reserved_owner)
+        };
+        if registered.is_err() {
+            // A squat on a reserved endpoint, a takeover of an unreserved
+            // one another process holds, or a caller with no room for the
+            // capability: each is a denial, recorded like any other. The
+            // caller holds nothing new and the endpoint's queue is not
+            // touched.
+            crate::audit::emit(crate::audit::RawAuditEvent::capability_denied(
+                ctx.process_id, endpoint, crate::audit::now(), 0,
+            ));
+            return Err(SyscallError::PermissionDenied);
         }
 
         crate::audit::emit(crate::audit::RawAuditEvent::capability_granted(

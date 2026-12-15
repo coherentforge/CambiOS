@@ -74,6 +74,17 @@
 //!   FPCR, FPSR) were non-zero at its first instruction. A correct kernel
 //!   hands a new task the reset image: 0.
 
+//! - **ep-takeover** (`SYS_REGISTER_ENDPOINT` granted any caller an
+//!   endpoint the manifest does not reserve, whoever was already receiving
+//!   on it, and cleared its queue; ADR-018 § 3 makes such an endpoint
+//!   first-come): the probe registers endpoint 40, which no manifest row
+//!   reserves, and sends itself one message there. Then `regress-victim`,
+//!   a process with a different Principal, registers the same endpoint.
+//!   The kernel must refuse it (the child exits 0; 9 if it was granted)
+//!   and the probe's message must still be in the queue. The control
+//!   before it checks that the first registration of an unreserved
+//!   endpoint still succeeds.
+
 #![no_std]
 #![no_main]
 
@@ -255,6 +266,20 @@ const TRAP_STAGES: [(u8, &[u8], &[u8], i64, Requires); 1] = [
 /// regress-victim's `exec-ro` mode byte, the same on every architecture
 /// (shared with `user/regress-victim`; keep the two in step).
 const MODE_EXEC_RO: u8 = 15;
+
+/// regress-victim's `register-held` mode byte, the same on every
+/// architecture (shared with `user/regress-victim`; keep the two in step).
+const MODE_REGISTER_HELD: u8 = 16;
+
+/// ARCHITECTURAL: an endpoint no manifest row reserves (manifest.toml's
+/// endpoint map), so its registration is first-come. The ep-takeover stage
+/// registers it and regress-victim then tries to (shared with
+/// `user/regress-victim`; keep the two in step).
+const HELD_ENDPOINT: u32 = 40;
+
+/// What the probe sends itself on [`HELD_ENDPOINT`] before the takeover
+/// attempt, and must still find there after it.
+const HELD_MARKER: &[u8] = b"held-by-the-probe";
 
 /// What a correct kernel does in `trap-exec-ro`.
 const EXEC_RO_WHAT: &[u8] =
@@ -626,6 +651,52 @@ fn stage_trap(t: &mut Tally, mode: u8, id: &[u8], what: &[u8], expect: i64) {
     t.record(code == expect, id, what);
 }
 
+/// The ep-takeover stage: this process registers an unreserved endpoint
+/// and queues one message on it; a second process then registers the same
+/// endpoint. Passes when the second registration was refused and the
+/// message is still there.
+fn stage_takeover(t: &mut Tally) {
+    let held = sys::register_endpoint(HELD_ENDPOINT) >= 0
+        && sys::write(HELD_ENDPOINT, HELD_MARKER) >= 0;
+    t.record(
+        held,
+        b"ep-takeover control",
+        b"the first registration of an unreserved endpoint succeeds and the endpoint takes a message",
+    );
+    if !held {
+        return;
+    }
+
+    let id: &[u8] = b"ep-takeover";
+    let handle = match start_victim(MODE_REGISTER_HELD, id) {
+        Ok(h) => h,
+        Err(e) => {
+            t.record(false, id, e.reason());
+            return;
+        }
+    };
+    let code = sys::wait_task(handle);
+    Line::new().text(b"[REGRESS] ").text(id).text(b": regress-victim ended, wait rc=")
+        .hex(code as u64).emit();
+
+    let mut buf = [0u8; 96];
+    let kept = match sys::try_recv_verified(HELD_ENDPOINT, &mut buf) {
+        Some(msg) => msg.payload() == HELD_MARKER,
+        None => false,
+    };
+    let what: &[u8] = match (code == 0, kept) {
+        (true, true) => {
+            b"a second process could not register an endpoint this one holds, and the queue kept its message"
+        }
+        (true, false) => b"the second registration was refused, but the holder's queued message is gone",
+        (false, true) => b"a second process was granted an endpoint this one holds",
+        (false, false) => {
+            b"a second process was granted an endpoint this one holds, and the holder's queue was cleared"
+        }
+    };
+    t.record(code == 0 && kept, id, what);
+}
+
 /// Load `pattern` into v0-v31, FPCR and FPSR, hold it across spins,
 /// `get-time` and `yield` syscalls until the tick counter reaches
 /// `deadline`, then store the registers into `out`. One assembly block,
@@ -803,6 +874,7 @@ fn run() -> ! {
         }
         stage_trap(&mut t, mode, id, what, expect);
     }
+    stage_takeover(&mut t);
     #[cfg(target_arch = "aarch64")]
     stage_fp(&mut t);
     stage_reaper(&mut t);

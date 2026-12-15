@@ -6,7 +6,7 @@
 //! Enforces fine-grained access control for IPC operations.
 //! Each process holds capabilities that grant rights to communicate with endpoints.
 
-use crate::ipc::{ProcessId, EndpointId, CapabilityRights, Principal};
+use crate::ipc::{ProcessId, EndpointId, CapabilityRights, Principal, MAX_ENDPOINTS};
 extern crate alloc;
 use alloc::boxed::Box;
 use core::fmt;
@@ -462,6 +462,41 @@ impl IdentityBound {
     }
 }
 
+/// Who holds an endpoint's registration.
+///
+/// The record behind "first-come" for an endpoint the manifest does not
+/// reserve (ADR-018 § 3): while it is `Held`, a registration of that
+/// endpoint by any other process is refused. For a reserved endpoint the
+/// reservation decides and the record only names the process whose
+/// registration was accepted last.
+///
+/// Invariant: `Held(p)` implies `p` is registered with this manager.
+/// [`CapabilityManager::register_endpoint`] is the only writer of `Held`
+/// and requires it; [`CapabilityManager::unregister_process`] frees every
+/// record of the process it removes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointRegistrant {
+    /// No process holds the registration.
+    Free,
+    /// This process registered the endpoint and has not exited.
+    Held(ProcessId),
+}
+
+/// Why [`CapabilityManager::register_endpoint`] refused. Every variant is
+/// a denial: the caller received no capability and no record changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistrationError {
+    /// The endpoint id is not below `MAX_ENDPOINTS`.
+    EndpointOutOfRange,
+    /// The manifest reserves the endpoint for an AID that is not the
+    /// caller's (or the caller has no Principal bound).
+    NotReservationOwner,
+    /// The endpoint is unreserved and this other process holds it.
+    HeldByAnother(ProcessId),
+    /// The caller is not registered, or its capability table is full.
+    Capability(CapabilityError),
+}
+
 /// Global capability manager for the system
 ///
 /// Tracks capabilities for all processes. Central policy enforcement point.
@@ -475,6 +510,12 @@ pub struct CapabilityManager {
     process_caps: &'static mut [Option<ProcessCapabilities>],
     /// Number of active processes with capabilities
     process_count: u16,
+    /// The registrant of each endpoint, indexed by endpoint id. Sized by
+    /// `MAX_ENDPOINTS`: ARCHITECTURAL lockstep, not an independent bound
+    /// (an endpoint that exists has exactly one record). Kept here so
+    /// that the first-come decision, the grant and the record are one
+    /// step under `CAPABILITY_MANAGER`.
+    registrants: [EndpointRegistrant; MAX_ENDPOINTS],
 }
 
 impl CapabilityManager {
@@ -491,6 +532,7 @@ impl CapabilityManager {
         Some(Box::new(CapabilityManager {
             process_caps,
             process_count: 0,
+            registrants: [EndpointRegistrant::Free; MAX_ENDPOINTS],
         }))
     }
 
@@ -521,6 +563,7 @@ impl CapabilityManager {
         Box::new(CapabilityManager {
             process_caps: slice,
             process_count: 0,
+            registrants: [EndpointRegistrant::Free; MAX_ENDPOINTS],
         })
     }
 
@@ -575,13 +618,91 @@ impl CapabilityManager {
         Ok(())
     }
 
-    /// Unregister a process (revoke all its capabilities)
+    /// Unregister a process: drop its capability table and free every
+    /// endpoint registration it holds.
     pub fn unregister_process(&mut self, process_id: ProcessId) -> Result<(), CapabilityError> {
         // Verify generation before clearing the slot
         let _ = self.lookup(process_id)?;
         self.process_caps[process_id.slot() as usize] = None;
         self.process_count -= 1;
+        // Keeps the `EndpointRegistrant` invariant: no record names a
+        // process that is no longer registered. Bounded by MAX_ENDPOINTS.
+        for record in self.registrants.iter_mut() {
+            if *record == EndpointRegistrant::Held(process_id) {
+                *record = EndpointRegistrant::Free;
+            }
+        }
         Ok(())
+    }
+
+    /// `SYS_REGISTER_ENDPOINT`'s decision and its effect, as one step.
+    ///
+    /// `reserved_for` is the manifest's reservation of `endpoint`
+    /// (`ENDPOINT_RESERVATIONS.owner`, ADR-018): `Some(aid)` admits only
+    /// a caller bound to that AID; `None` is an unreserved endpoint,
+    /// which is first-come: the caller is admitted when no other
+    /// registered process holds it. A process may register its own
+    /// endpoint again.
+    ///
+    /// On `Ok` the caller holds `CapabilityRights::FULL` on the endpoint
+    /// and is its registrant. On `Err` nothing changed: the check runs
+    /// before the grant, and the record is written only after the grant
+    /// succeeded.
+    ///
+    /// Before 2026-12-14 the unreserved arm had no check, so any process
+    /// could register an endpoint another live process was receiving on,
+    /// gain the right to read its queue, and have that queue cleared.
+    ///
+    /// Deferred: an exiting process's registrations outlive its parent's wake.
+    /// Why: `reap_process` drops the capability table after the wake, an
+    /// order ADR-019 § Reap-path lock order fixes; no caller sees the gap.
+    /// Revisit when: a process that registers an unreserved endpoint is
+    /// respawned by a parent that waits on it. Such a child can be
+    /// refused for the instant between the two steps. The regression
+    /// probe holds the only unreserved endpoint today and is not
+    /// respawned.
+    pub fn register_endpoint(
+        &mut self,
+        process_id: ProcessId,
+        endpoint: EndpointId,
+        reserved_for: Option<[u8; 32]>,
+    ) -> Result<(), RegistrationError> {
+        let index = endpoint.0 as usize;
+        let Some(record) = self.registrants.get(index).copied() else {
+            return Err(RegistrationError::EndpointOutOfRange);
+        };
+        let caps = self.lookup(process_id).map_err(RegistrationError::Capability)?;
+        match reserved_for {
+            Some(owner_aid) => {
+                let caller_is_owner = caps
+                    .principal
+                    .map(|principal| principal.aid() == &owner_aid)
+                    .unwrap_or(false);
+                if !caller_is_owner {
+                    return Err(RegistrationError::NotReservationOwner);
+                }
+            }
+            None => match record {
+                EndpointRegistrant::Free => {}
+                EndpointRegistrant::Held(holder) if holder == process_id => {}
+                EndpointRegistrant::Held(holder) => {
+                    return Err(RegistrationError::HeldByAnother(holder));
+                }
+            },
+        }
+        self.grant_capability(process_id, endpoint, CapabilityRights::FULL)
+            .map_err(RegistrationError::Capability)?;
+        self.registrants[index] = EndpointRegistrant::Held(process_id);
+        Ok(())
+    }
+
+    /// The registrant record of `endpoint`; `Free` for an id that is not
+    /// below `MAX_ENDPOINTS`.
+    pub fn endpoint_registrant(&self, endpoint: EndpointId) -> EndpointRegistrant {
+        self.registrants
+            .get(endpoint.0 as usize)
+            .copied()
+            .unwrap_or(EndpointRegistrant::Free)
     }
 
     /// Grant a capability to a process
@@ -1832,5 +1953,147 @@ mod tests {
         let pid = ProcessId::new(5, 0);
         assert_eq!(pid.slot(), 5);
         assert_eq!(pid.generation(), 0);
+    }
+
+    // ========================================================================
+    // Endpoint registration — CapabilityManager::register_endpoint().
+    // ADR-018: a reserved endpoint admits its AID, an unreserved one is
+    // first-come.
+    // ========================================================================
+
+    /// Two registered processes with distinct Principals.
+    fn registration_fixture() -> (Box<CapabilityManager>, ProcessId, ProcessId) {
+        let mut mgr = CapabilityManager::new_for_test();
+        let first = ProcessId::new(1, 0);
+        let second = ProcessId::new(2, 0);
+        mgr.register_process(first).unwrap();
+        mgr.register_process(second).unwrap();
+        let _ = mgr.bind_principal(first, Principal::from_public_key([0x11; 32])).unwrap();
+        let _ = mgr.bind_principal(second, Principal::from_public_key([0x22; 32])).unwrap();
+        (mgr, first, second)
+    }
+
+    #[test]
+    fn test_register_unreserved_endpoint_is_first_come() {
+        let (mut mgr, first, second) = registration_fixture();
+        let endpoint = EndpointId(40);
+
+        assert_eq!(mgr.register_endpoint(first, endpoint, None), Ok(()));
+        assert_eq!(mgr.endpoint_registrant(endpoint), EndpointRegistrant::Held(first));
+        assert!(mgr.verify_access(first, endpoint, CapabilityRights::FULL).is_ok());
+
+        // The takeover: a second process registering the same endpoint.
+        assert_eq!(
+            mgr.register_endpoint(second, endpoint, None),
+            Err(RegistrationError::HeldByAnother(first)),
+        );
+        // It gained nothing and the record did not move.
+        assert!(mgr.verify_access(second, endpoint, CapabilityRights::RECV_ONLY).is_err());
+        assert_eq!(mgr.get_capabilities(second).unwrap().capability_count(), 0);
+        assert_eq!(mgr.endpoint_registrant(endpoint), EndpointRegistrant::Held(first));
+    }
+
+    #[test]
+    fn test_register_own_endpoint_again_succeeds() {
+        let (mut mgr, first, _second) = registration_fixture();
+        let endpoint = EndpointId(40);
+        assert_eq!(mgr.register_endpoint(first, endpoint, None), Ok(()));
+        assert_eq!(mgr.register_endpoint(first, endpoint, None), Ok(()));
+        assert_eq!(mgr.endpoint_registrant(endpoint), EndpointRegistrant::Held(first));
+        assert_eq!(mgr.get_capabilities(first).unwrap().capability_count(), 1);
+    }
+
+    #[test]
+    fn test_unregister_process_frees_its_registrations() {
+        let (mut mgr, first, second) = registration_fixture();
+        assert_eq!(mgr.register_endpoint(first, EndpointId(40), None), Ok(()));
+        assert_eq!(mgr.register_endpoint(first, EndpointId(41), None), Ok(()));
+        assert_eq!(mgr.register_endpoint(second, EndpointId(42), None), Ok(()));
+
+        mgr.unregister_process(first).unwrap();
+
+        assert_eq!(mgr.endpoint_registrant(EndpointId(40)), EndpointRegistrant::Free);
+        assert_eq!(mgr.endpoint_registrant(EndpointId(41)), EndpointRegistrant::Free);
+        // Another process's registration is untouched.
+        assert_eq!(mgr.endpoint_registrant(EndpointId(42)), EndpointRegistrant::Held(second));
+        // The freed endpoint is first-come again.
+        assert_eq!(mgr.register_endpoint(second, EndpointId(40), None), Ok(()));
+        assert_eq!(mgr.endpoint_registrant(EndpointId(40)), EndpointRegistrant::Held(second));
+    }
+
+    #[test]
+    fn test_register_reserved_endpoint_admits_only_its_aid() {
+        let (mut mgr, first, second) = registration_fixture();
+        let endpoint = EndpointId(16);
+        let reservation = Some([0x11; 32]);
+
+        assert_eq!(
+            mgr.register_endpoint(second, endpoint, reservation),
+            Err(RegistrationError::NotReservationOwner),
+        );
+        assert!(mgr.verify_access(second, endpoint, CapabilityRights::RECV_ONLY).is_err());
+        assert_eq!(mgr.endpoint_registrant(endpoint), EndpointRegistrant::Free);
+
+        assert_eq!(mgr.register_endpoint(first, endpoint, reservation), Ok(()));
+        assert_eq!(mgr.endpoint_registrant(endpoint), EndpointRegistrant::Held(first));
+    }
+
+    #[test]
+    fn test_register_reserved_endpoint_refuses_an_unbound_caller() {
+        let mut mgr = CapabilityManager::new_for_test();
+        let unbound = ProcessId::new(3, 0);
+        mgr.register_process(unbound).unwrap();
+        assert_eq!(
+            mgr.register_endpoint(unbound, EndpointId(16), Some([0x11; 32])),
+            Err(RegistrationError::NotReservationOwner),
+        );
+    }
+
+    #[test]
+    fn test_register_reserved_endpoint_follows_the_aid_not_the_record() {
+        // A restarted service binds the same manifest AID and registers the
+        // same endpoint (ADR-018 § Endpoint reservation check): the
+        // reservation decides, whatever the record says.
+        let mut mgr = CapabilityManager::new_for_test();
+        let old = ProcessId::new(1, 0);
+        let new = ProcessId::new(2, 0);
+        let aid = [0x33; 32];
+        for pid in [old, new] {
+            mgr.register_process(pid).unwrap();
+            let _ = mgr.bind_principal(pid, Principal::from_public_key(aid)).unwrap();
+        }
+        let endpoint = EndpointId(16);
+        assert_eq!(mgr.register_endpoint(old, endpoint, Some(aid)), Ok(()));
+        assert_eq!(mgr.register_endpoint(new, endpoint, Some(aid)), Ok(()));
+        assert_eq!(mgr.endpoint_registrant(endpoint), EndpointRegistrant::Held(new));
+        // The old process leaving does not free the new one's record.
+        mgr.unregister_process(old).unwrap();
+        assert_eq!(mgr.endpoint_registrant(endpoint), EndpointRegistrant::Held(new));
+    }
+
+    #[test]
+    fn test_register_refusals_change_nothing() {
+        let (mut mgr, first, _second) = registration_fixture();
+        // Out of range.
+        assert_eq!(
+            mgr.register_endpoint(first, EndpointId(MAX_ENDPOINTS as u32), None),
+            Err(RegistrationError::EndpointOutOfRange),
+        );
+        // Unregistered caller.
+        let ghost = ProcessId::new(9, 0);
+        assert_eq!(
+            mgr.register_endpoint(ghost, EndpointId(40), None),
+            Err(RegistrationError::Capability(CapabilityError::ProcessNotFound)),
+        );
+        assert_eq!(mgr.endpoint_registrant(EndpointId(40)), EndpointRegistrant::Free);
+        // A full capability table: the grant fails, so no record is written.
+        for ep in 0..MAX_CAPS_PER_PROCESS as u32 {
+            mgr.grant_capability(first, EndpointId(1000 + ep), CapabilityRights::SEND_ONLY).unwrap();
+        }
+        assert_eq!(
+            mgr.register_endpoint(first, EndpointId(40), None),
+            Err(RegistrationError::Capability(CapabilityError::CapabilityFull)),
+        );
+        assert_eq!(mgr.endpoint_registrant(EndpointId(40)), EndpointRegistrant::Free);
     }
 }

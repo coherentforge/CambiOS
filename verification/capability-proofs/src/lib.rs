@@ -30,6 +30,14 @@ pub mod ipc {
     //! `src/ipc/capability.rs` imports. Public API matches the kernel
     //! definitions closely enough that `capability.rs` compiles unchanged.
 
+    /// Number of endpoints: sizes the capability manager's registrant
+    /// table. The kernel's value is 64 (`src/ipc/mod.rs`); 8 here keeps
+    /// the table and the pass over it in `unregister_process` small for
+    /// the solver, the way `MAX_CAPS_PER_PROCESS` is 16 under `cfg(kani)`.
+    /// The registration properties are over which record an id selects
+    /// and who holds it, not over how many records there are.
+    pub const MAX_ENDPOINTS: usize = 8;
+
     /// Message endpoint identifier — mirrors `src/ipc/mod.rs`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     pub struct EndpointId(pub u32);
@@ -183,7 +191,7 @@ pub mod _capability_src;
 #[cfg(kani)]
 mod proofs {
     use super::ipc::capability::*;
-    use super::ipc::{CapabilityRights, EndpointId, ProcessId};
+    use super::ipc::{CapabilityRights, EndpointId, ProcessId, MAX_ENDPOINTS};
     extern crate alloc;
     use alloc::boxed::Box;
 
@@ -645,6 +653,129 @@ mod proofs {
             Err(CapabilityError::AccessDenied)
         ));
         assert!(mgr.verify_access(revoker, endpoint, revoker_rights).is_ok());
+    }
+
+    // ========================================================================
+    // Tier C — endpoint registration (`register_endpoint`)
+    //
+    // ADR-018: a reserved endpoint admits the AID the manifest names, an
+    // unreserved one is first-come.
+    // ========================================================================
+
+    /// C-20 — an unreserved endpoint has at most one registrant. For every
+    /// endpoint id below `MAX_ENDPOINTS`: once one process has registered
+    /// it, a registration by another process is
+    /// `Err(HeldByAnother(first))`, the other process holds no right on
+    /// the endpoint, and the record and the first process's capability
+    /// are as they were. The first process may register it again.
+    ///
+    /// Unwind covers: the `make_manager` init loop (3 iterations) and the
+    /// capability scans (at most one capability each).
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_unreserved_endpoint_admits_one_registrant() {
+        let mut mgr = make_manager(3);
+        let first = ProcessId::new(1, 0);
+        let second = ProcessId::new(2, 0);
+        mgr.register_process(first).unwrap();
+        mgr.register_process(second).unwrap();
+
+        let id: u32 = kani::any();
+        kani::assume((id as usize) < MAX_ENDPOINTS);
+        let endpoint = EndpointId(id);
+
+        assert!(mgr.register_endpoint(first, endpoint, None).is_ok());
+
+        let takeover = mgr.register_endpoint(second, endpoint, None);
+        assert!(matches!(takeover, Err(RegistrationError::HeldByAnother(holder)) if holder == first));
+        let any_right = any_rights();
+        kani::assume(any_right.send || any_right.receive || any_right.delegate || any_right.revoke);
+        assert!(mgr.verify_access(second, endpoint, any_right).is_err());
+        assert!(mgr.endpoint_registrant(endpoint) == EndpointRegistrant::Held(first));
+        assert!(mgr.verify_access(first, endpoint, CapabilityRights::FULL).is_ok());
+
+        assert!(mgr.register_endpoint(first, endpoint, None).is_ok());
+        assert!(mgr.endpoint_registrant(endpoint) == EndpointRegistrant::Held(first));
+    }
+
+    /// C-20 — a process that is unregistered holds no registration
+    /// afterwards, and no other process's record moves. This is the half
+    /// of the `EndpointRegistrant` invariant that `unregister_process`
+    /// keeps: a record never names a process that is gone, so an
+    /// endpoint cannot stay held by nobody.
+    ///
+    /// Unwind covers: `unregister_process`'s pass over the registrant
+    /// table (this crate's `MAX_ENDPOINTS` = 8 iterations).
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn proof_unregister_frees_every_registration() {
+        let mut mgr = make_manager(3);
+        let leaving = ProcessId::new(1, 0);
+        let staying = ProcessId::new(2, 0);
+        mgr.register_process(leaving).unwrap();
+        mgr.register_process(staying).unwrap();
+
+        let a: u32 = kani::any();
+        let b: u32 = kani::any();
+        let c: u32 = kani::any();
+        kani::assume((a as usize) < MAX_ENDPOINTS);
+        kani::assume((b as usize) < MAX_ENDPOINTS);
+        kani::assume((c as usize) < MAX_ENDPOINTS);
+        kani::assume(c != a && c != b);
+        assert!(mgr.register_endpoint(leaving, EndpointId(a), None).is_ok());
+        assert!(mgr.register_endpoint(leaving, EndpointId(b), None).is_ok());
+        assert!(mgr.register_endpoint(staying, EndpointId(c), None).is_ok());
+
+        assert!(mgr.unregister_process(leaving).is_ok());
+
+        let probe: u32 = kani::any();
+        assert!(mgr.endpoint_registrant(EndpointId(probe)) != EndpointRegistrant::Held(leaving));
+        assert!(mgr.endpoint_registrant(EndpointId(a)) == EndpointRegistrant::Free);
+        assert!(mgr.endpoint_registrant(EndpointId(c)) == EndpointRegistrant::Held(staying));
+        // Freed means first-come again.
+        assert!(mgr.register_endpoint(staying, EndpointId(a), None).is_ok());
+    }
+
+    /// C-20 — a reserved endpoint admits exactly the reservation's AID.
+    /// For a caller bound to one AID and every reservation AID:
+    /// registration succeeds if and only if the two are equal; when it
+    /// fails it is `Err(NotReservationOwner)`, the caller holds no right
+    /// on the endpoint and the record is `Free`. A caller with no
+    /// Principal bound is refused whatever the reservation. (The caller's
+    /// AID is one fixed value: with both sides symbolic the harness took
+    /// over five minutes to solve, and the comparison is symmetric.)
+    ///
+    /// Unwind covers: the 32-byte AID comparisons (`memcmp`, 32
+    /// iterations) and the `make_manager` init loop (3 iterations).
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn proof_reserved_endpoint_admits_only_its_aid() {
+        let mut mgr = make_manager(3);
+        let caller = ProcessId::new(1, 0);
+        let unbound = ProcessId::new(2, 0);
+        mgr.register_process(caller).unwrap();
+        mgr.register_process(unbound).unwrap();
+
+        let caller_aid = [0x5A_u8; 32];
+        assert!(mgr.bind_principal(caller, super::ipc::Principal::from_aid(caller_aid)).is_ok());
+        let reserved_aid: [u8; 32] = kani::any();
+        let endpoint = EndpointId(5);
+
+        assert!(matches!(
+            mgr.register_endpoint(unbound, endpoint, Some(reserved_aid)),
+            Err(RegistrationError::NotReservationOwner)
+        ));
+
+        let result = mgr.register_endpoint(caller, endpoint, Some(reserved_aid));
+        if caller_aid == reserved_aid {
+            assert!(result.is_ok());
+            assert!(mgr.endpoint_registrant(endpoint) == EndpointRegistrant::Held(caller));
+            assert!(mgr.verify_access(caller, endpoint, CapabilityRights::FULL).is_ok());
+        } else {
+            assert!(matches!(result, Err(RegistrationError::NotReservationOwner)));
+            assert!(mgr.endpoint_registrant(endpoint) == EndpointRegistrant::Free);
+            assert!(mgr.verify_access(caller, endpoint, CapabilityRights::RECV_ONLY).is_err());
+        }
     }
 
     // ------------------------------------------------------------------------

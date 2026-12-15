@@ -24,6 +24,8 @@
 #                                      59 regression-probe
 #                                      60 regress-victim (regress only)
 #   29 hello-window
+#   40 held by no row on purpose: regression-probe's ep-takeover stage
+#      registers it as an unreserved (first-come) endpoint
 # Apps (games, hello-window) are manifest entries with
 # `lifetime = "on-demand"` (ADR-018 step 9): init does NOT spawn them;
 # any CreateProcess holder (shell, terminal-window) spawns them by

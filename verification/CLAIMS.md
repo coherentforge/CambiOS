@@ -235,19 +235,28 @@ If a row would conflate two values (e.g. "Tested at the unit level but Proven at
 | Gap          | This is the table half of identity.md's forgery argument (closure 1). The other half, that a process's messages are stamped from this table and a `Sender::Kernel` message is built only by `ShardedIpcManager::send_from_kernel`, rests on the type (the private `Message::from_kernel` constructor) and on host tests, not on a proof; stating it needs the IPC send path in a proof crate. Overlaps C-11's gap. |
 | Cited where  | [identity.md](../docs/identity.md) § Kernel transcribes; never interprets, `src/ipc/capability.rs::CapabilityManager::bind_principal`, `cambios-abi::WireSender` |
 
+## C-20: An endpoint the manifest does not reserve has at most one registrant, and a reserved endpoint admits only the AID (Autonomic Identifier, the 32-byte Principal; ADR-025) it is reserved for
+
+| Layer        | 2 |
+| Status       | Proven |
+| Backing      | `verification/capability-proofs::{proof_unreserved_endpoint_admits_one_registrant, proof_unregister_frees_every_registration, proof_reserved_endpoint_admits_only_its_aid}`; host tests `src/ipc/capability.rs::tests::test_register_*` and `test_unregister_process_frees_its_registrations`; from ring 3, the `ep-takeover` stage of `user/regression-probe` (`make run-regress`) |
+| Bound        | 3-slot `CapabilityManager`, two registered processes. Unreserved: the endpoint id is symbolic over the proof crate's registrant table (8 records; the kernel's has 64); the second process's registration is refused with `HeldByAnother`, it holds no right on the endpoint (every non-empty combination of rights checked), and the first process's record and capability are unchanged. Exit: three symbolic endpoint ids, two held by the process that is unregistered; afterwards no record names it (symbolic probe id), the other process's record is unchanged and a freed endpoint can be registered again. Reserved: the caller's AID is one fixed value and the reservation's AID is fully symbolic; registration succeeds exactly when they are equal, and a process with no Principal bound is refused. |
+| Gap          | Per-function on the capability table: the proof does not cover `handle_register_endpoint` (the reservation lookup, the audit record, the queue clear that follows a granted registration), which the ring-3 stage exercises on one endpoint. The registrant table is 8 records in the proof crate against 64 in the kernel; nothing in the code depends on the count except the bound of one loop. A process that is mid-exit holds its registrations until `reap_process` reaches the capability cleanup, which is after its parent is woken (ADR-019 § Reap-path lock order): a parent that respawns at once can be refused for that instant, and no test covers the window. Two live processes bound to one AID can both register that AID's reserved endpoint; the second replaces the first as registrant (the restart case of ADR-018 § Endpoint reservation check), and nothing limits a manifest row to one live instance. |
+| Cited where  | [ADR-018](../docs/adr/018-init-process-and-boot-manifest.md) § 3 (unreserved endpoints are first-come) and § Endpoint reservation check, `src/ipc/capability.rs::CapabilityManager::register_endpoint` |
+
 ---
 
 # Status summary
 
-As of 2026-11-22:
+As of 2026-12-14:
 
 | Status | Layer 1 | Layer 2 | Layer 3 | Total |
 | --- | --- | --- | --- | --- |
-| Proven | 0 | 9 | 0 | 9 |
+| Proven | 0 | 10 | 0 | 10 |
 | Tested | 1 | 2 | 0 | 3 |
 | Asserted | 1 | 0 | 0 | 1 |
 | Aspirational | 0 | 4 | 2 | 6 |
-| **Total** | **2** | **15** | **2** | **19** |
+| **Total** | **2** | **16** | **2** | **20** |
 
 The shape is what it should be at this stage: most of the load-bearing safety properties (parsers, allocator, capability manager, user-slice validators) have proof backing; the cross-module identity / authorization properties are honestly Aspirational with a concrete pivot plan; the meaning-claims are Aspirational by their nature and the doc explicitly says so. The two weak-memory TLB-shootdown ordering invariants (C-16, C-17) are a third honest-Aspirational kind: the barrier/fence is provably emitted (disassembly) but the only witness QEMU can give is no-regression, so real weakly-ordered SMP hardware or a litmus/Kani model is the path to a stronger status.
 
