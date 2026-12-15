@@ -232,7 +232,7 @@ The Layer 1 transport changed. The diagram at the top of this ADR shows `Layer 1
 let decision = crate::policy::policy_check(
     ctx.process_id,
     ctx.task_id,
-    ctx.cr3,
+    ctx.page_table_root,
     syscall_num as u32,
 );
 if let InterceptDecision::Deny(_) = decision {
@@ -242,6 +242,8 @@ if let InterceptDecision::Deny(_) = decision {
     return Err(SyscallError::PermissionDenied);
 }
 ```
+
+(The third argument was written `ctx.cr3` here until 2026-12-14. `SyscallContext::cr3` was renamed `page_table_root` that day: the value is a page-table root on all three architectures, and CR3 is the x86_64 register that holds it.)
 
 `policy_check` is the in-kernel half of ADR-006's externalized policy service. It consults a per-CPU cache, may upcall to the userspace policy service on miss (blocking the calling task on `BlockReason::PolicyWait`), and returns an `InterceptDecision`. The kernel calls it directly: no trait, no enum dispatch, no virtual call. ADR-006's authority over Layer 1 is unchanged. Only the wiring changed.
 

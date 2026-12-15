@@ -286,7 +286,7 @@ Layer 1 (pre-dispatch policy) is not one of the interceptor's hooks — see [ADR
 
 **Current status: Scaffolding.** Returns `Allow` until the policy service registers; thereafter the per-CPU cache + userspace upcall path described in [ADR-006](adr/006-policy-service.md) governs the decision.
 
-Called at the top of `SyscallDispatcher::dispatch` after the identity gate and before any handler runs. Receives `(process_id, task_id, cr3, syscall_number)`. The intended use is per-process syscall allowlists:
+Called at the top of `SyscallDispatcher::dispatch` after the identity gate and before any handler runs. Receives `(process_id, task_id, page_table_root, syscall_number)`. The intended use is per-process syscall allowlists:
 
 ```
 Serial driver profile: [Write, WaitIrq, Yield, GetPid]

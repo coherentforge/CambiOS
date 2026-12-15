@@ -34,7 +34,7 @@ fn handle_write(args: SyscallArgs, ctx: &SyscallContext) -> SyscallResult {
     if len == 0 { return Ok(0); }
     if len > 256 { return Err(SyscallError::InvalidArg); }
     let mut kbuf = [0u8; 256];
-    read_user_buffer(ctx.cr3, user_buf, len, &mut kbuf)?;   // validation happens here
+    read_user_buffer(ctx.page_table_root, user_buf, len, &mut kbuf)?;   // validation happens here
     // ... kbuf is used ...
 }
 ```
@@ -53,7 +53,7 @@ Four specific gaps, compounding.
 
 **Problem 2 — `(addr, len)` is not a unitary value.** Callers threading this pair across multiple functions can (today, accidentally tomorrow) pass a `len` from one context and an `addr` from another. The compiler cannot complain. This is the exact structural weakness Biffle flagged.
 
-**Problem 3 — the handler and the helper don't share a lifetime.** The validation in `read_user_buffer` is a function of `(cr3, addr, len)`. If the handler held onto `addr` past the end of its invocation — stored it in a static, passed it to a worker thread — and read from it later, the page-walk that validated it at time T says nothing about readability at time T+N. Today no handler does this, but nothing structurally prevents it.
+**Problem 3 — the handler and the helper don't share a lifetime.** The validation in `read_user_buffer` is a function of `(page_table_root, addr, len)`. If the handler held onto `addr` past the end of its invocation — stored it in a static, passed it to a worker thread — and read from it later, the page-walk that validated it at time T says nothing about readability at time T+N. Today no handler does this, but nothing structurally prevents it.
 
 **Problem 4 — read and write direction is a runtime argument.** `read_user_buffer` and `write_user_buffer` are separate functions and today's handlers call the right one by convention. A generalized helper or a refactor that tries to unify them risks introducing an API shape where the direction is a runtime argument, one `if` away from reading where a write was intended.
 
@@ -67,7 +67,7 @@ The validated facts the slice carries by construction:
 - Address is in the canonical user-space range.
 - Length is non-zero and within the per-syscall maximum.
 - Address + length does not overflow or cross the user-space end.
-- Caller's `cr3` is non-zero (kernel tasks can't meaningfully pass user pointers).
+- Caller's `page_table_root` is non-zero (kernel tasks can't meaningfully pass user pointers).
 
 The facts it does *not* yet carry (and may never, per the validation-timing discussion below):
 - Every page in the range is currently mapped in the caller's page table with the access the slice's direction needs (user-accessible at every level of the walk, and writable for a write), and backed by RAM the kernel's direct map covers. That check happens at read/write time, per-page, in `copy_from_user_pages` / `copy_to_user_pages`.
@@ -100,7 +100,7 @@ Two types instead of one direction-enum because every current handler uses each 
 impl<'ctx> UserReadSlice<'ctx> {
     /// Validate a user-pointer pair from syscall arguments.
     ///
-    /// Checks: cr3 non-zero, len in (0, MAX_USER_BUFFER], address canonical,
+    /// Checks: page_table_root non-zero, len in (0, MAX_USER_BUFFER], address canonical,
     /// address + length does not overflow or cross USER_SPACE_END.
     ///
     /// Does not page-walk. Read operations page-walk per page at read time.
@@ -181,7 +181,7 @@ Validation failures return the existing `SyscallError::InvalidArg`. A new varian
 `SyscallContext` is passed to every handler as `ctx: &SyscallContext` (by reference; see [src/syscalls/dispatcher.rs](../../src/syscalls/dispatcher.rs) for the type definition). `UserReadSlice<'ctx>` holds `&'ctx SyscallContext`, so the borrow checker enforces:
 
 1. A slice cannot outlive its context (compile error if stashed in a static, returned from the handler, etc.).
-2. The slice carries the context internally; callers of `read_into` / `write_from` don't re-pass `ctx`, making the call sites shorter than today's `read_user_buffer(ctx.cr3, addr, len, &mut kbuf)`.
+2. The slice carries the context internally; callers of `read_into` / `write_from` don't re-pass `ctx`, making the call sites shorter than today's `read_user_buffer(ctx.page_table_root, addr, len, &mut kbuf)`.
 3. The slice is `Copy` or `Clone` only where semantically safe. Default: neither. A slice is consumed once by `read_into` / `write_from`; wanting two reads is a rare need that can be added explicitly if it ever arises.
 
 ### Validation timing (decided: lazy page-walk)
@@ -196,7 +196,7 @@ A handler that needs both a read-slice and a write-slice constructs both indepen
 
 ### Test coverage migration
 
-The existing tests on `read_user_buffer` / `write_user_buffer` edge cases (zero length, length > max, cr3 == 0, address at user-space end, overflow, page-boundary crossing) transplant directly onto `UserReadSlice::validate` / `UserWriteSlice::validate`. New tests added: lifetime tests (compile-fail tests that a slice cannot outlive its context), direction tests (compile-fail that `UserWriteSlice::read_into` does not exist).
+The existing tests on `read_user_buffer` / `write_user_buffer` edge cases (zero length, length > max, page_table_root == 0, address at user-space end, overflow, page-boundary crossing) transplant directly onto `UserReadSlice::validate` / `UserWriteSlice::validate`. New tests added: lifetime tests (compile-fail tests that a slice cannot outlive its context), direction tests (compile-fail that `UserWriteSlice::read_into` does not exist).
 
 ## Threat Model Impact
 
@@ -293,3 +293,5 @@ Many handlers read or write a fixed-size struct (e.g., `ExitInfo`, `ChannelInfo`
 The body above reflects the implemented design. The original wordings, with the date and commit where they changed, are preserved here.
 
 - **The use-time page check covers permissions and backing, not only presence** (2026-11-23, bb32b7b). The per-page walk in the copy helpers accepted any present mapping, so a process could have the kernel write into its own read-only pages, and a page backed by device memory was copied through as if it were RAM (sandbox review run 003, finding R4). `paging::translate_user` now returns a frame only if every level of the walk grants the user the access the copy's direction needs, and the copy refuses a frame that is not RAM in the boot memory map. The check stays where § Validation timing puts it: at use time, per page. *Prior wording (§ The Reframe, the facts the slice does not carry): "Every page in the range is currently mapped in the caller's page table. That check happens at read/write time, per-page, in `copy_from_user_pages` / `copy_to_user_pages`."*
+
+- **The context field and the parameters are `page_table_root`, not `cr3`** (2026-12-14, with the code change). `SyscallContext::cr3` was renamed `page_table_root`, and so was the `cr3` parameter of `read_user_buffer`, `write_user_buffer` and the per-page lookup under them: the value is the caller's page-table root on all three architectures, and CR3 is the x86_64 register that holds it. The code samples in this document use the new name throughout, including the two that show the handlers as they were before this ADR, so a reader can match them against today's source. Nothing about the slice types, the validation timing or the proofs changed. The two Kani harnesses that carried the old name are now `proof_read_kernel_root_with_nonzero_len_rejects` and `proof_write_kernel_root_with_nonzero_len_rejects`. *Prior wording: the samples read `ctx.cr3`, and the prose said `(cr3, addr, len)`, "Caller's `cr3` is non-zero" and "cr3 == 0".*
