@@ -471,7 +471,7 @@ impl BinaryVerifier for SignedBinaryVerifier {
 pub struct LoadedProcess {
     pub process_id: ProcessId,
     pub task_id: TaskId,
-    pub cr3: u64,
+    pub page_table_root: u64,
     pub entry_point: u64,
 }
 
@@ -606,7 +606,7 @@ pub fn verify_image<'a, V: BinaryVerifier>(
 #[derive(Debug)]
 pub struct BuiltProcess {
     process_id: ProcessId,
-    cr3: u64,
+    page_table_root: u64,
     entry_point: u64,
     saved_ctx_addr: u64,
     kstack_top: u64,
@@ -619,7 +619,7 @@ impl BuiltProcess {
 
     /// Physical address of the process's page-table root.
     pub fn page_table_root(&self) -> u64 {
-        self.cr3
+        self.page_table_root
     }
 }
 
@@ -647,13 +647,13 @@ pub fn build_process(
         .create_process(frame_alloc, /* create_page_table = */ true)
         .map_err(|_| LoaderError::ProcessCreationFailed)?;
 
-    let cr3 = process_table.get_cr3(process_id);
-    if cr3 == 0 {
+    let page_table_root = process_table.get_page_table_root(process_id);
+    if page_table_root == 0 {
         destroy_unrun_process(process_id, process_table, frame_alloc);
         return Err(LoaderError::ProcessCreationFailed);
     }
 
-    if let Err(e) = map_user_image(verified, process_id, cr3, process_table, frame_alloc) {
+    if let Err(e) = map_user_image(verified, process_id, page_table_root, process_table, frame_alloc) {
         destroy_unrun_process(process_id, process_table, frame_alloc);
         return Err(e);
     }
@@ -669,7 +669,7 @@ pub fn build_process(
 
     Ok(BuiltProcess {
         process_id,
-        cr3,
+        page_table_root,
         entry_point,
         saved_ctx_addr,
         kstack_top,
@@ -677,13 +677,13 @@ pub fn build_process(
 }
 
 /// Map a verified binary's LOAD segments and the user stack into the
-/// address space rooted at `cr3`, recording each region in the process's
+/// address space rooted at `page_table_root`, recording each region in the process's
 /// VMA tracker. On an `Err` the caller destroys the process, which frees
 /// every page recorded here.
 fn map_user_image(
     verified: &VerifiedImage<'_>,
     process_id: ProcessId,
-    cr3: u64,
+    page_table_root: u64,
     process_table: &mut ProcessTable,
     frame_alloc: &mut FrameAllocator,
 ) -> Result<(), LoaderError> {
@@ -726,11 +726,11 @@ fn map_user_image(
             // Check if this page was already mapped by a prior segment (e.g.,
             // .text and .rodata sharing the same 4 KiB page). If so, reuse
             // the existing frame instead of allocating and re-mapping.
-            // SAFETY: cr3 is a valid PML4/L0 physical address allocated by
+            // SAFETY: page_table_root is a valid PML4/L0 physical address allocated by
             // create_process. page_table_from_cr3 creates a temporary reference
             // via the HHDM. translate performs a read-only walk.
             let frame_phys = unsafe {
-                let pt = paging::page_table_from_cr3(cr3);
+                let pt = paging::page_table_from_cr3(page_table_root);
                 paging::translate(&pt, page_vaddr)
             };
 
@@ -750,10 +750,10 @@ fn map_user_image(
                     core::ptr::write_bytes((frame.addr + hhdm) as *mut u8, 0, PAGE_SIZE as usize);
                 }
 
-                // SAFETY: cr3 is a valid PML4 from create_process_page_table(). The
+                // SAFETY: page_table_root is a valid PML4 from create_process_page_table(). The
                 // frame is freshly allocated and zeroed.
                 let mapped = unsafe {
-                    let mut pt = paging::page_table_from_cr3(cr3);
+                    let mut pt = paging::page_table_from_cr3(page_table_root);
                     paging::map_page(&mut pt, page_vaddr, frame.addr, flags, frame_alloc)
                 };
                 if mapped.is_err() {
@@ -818,10 +818,10 @@ fn map_user_image(
             core::ptr::write_bytes((frame.addr + hhdm) as *mut u8, 0, PAGE_SIZE as usize);
         }
 
-        // SAFETY: cr3 is valid, frame is freshly allocated. user_rw grants
+        // SAFETY: page_table_root is valid, frame is freshly allocated. user_rw grants
         // read/write/user-accessible permission for the stack.
         let mapped = unsafe {
-            let mut pt = paging::page_table_from_cr3(cr3);
+            let mut pt = paging::page_table_from_cr3(page_table_root);
             paging::map_page(
                 &mut pt,
                 stack_base + (i as u64 * PAGE_SIZE),
@@ -1061,13 +1061,13 @@ fn place_at_slot(
     // Set process_id and CR3 on the task
     if let Some(task) = scheduler.get_task_mut_pub(task_id) {
         task.process_id = Some(built.process_id);
-        task.page_table_root = built.cr3;
+        task.page_table_root = built.page_table_root;
     }
 
     Ok(LoadedProcess {
         process_id: built.process_id,
         task_id,
-        cr3: built.cr3,
+        page_table_root: built.page_table_root,
         entry_point: built.entry_point,
     })
 }
@@ -1998,7 +1998,7 @@ mod tests {
     fn built_for_test(process_slot: u32) -> BuiltProcess {
         BuiltProcess {
             process_id: ProcessId::new(process_slot, 3),
-            cr3: 0x1234_5000,
+            page_table_root: 0x1234_5000,
             entry_point: 0x400000,
             saved_ctx_addr: 0xFFFF_8000_0010_7F00,
             kstack_top: 0xFFFF_8000_0010_8000,
@@ -2015,7 +2015,7 @@ mod tests {
             .expect("an empty slot takes the task");
         assert_eq!(loaded.task_id.slot(), 5);
         assert_eq!(loaded.process_id, ProcessId::new(9, 3));
-        assert_eq!(loaded.cr3, 0x1234_5000);
+        assert_eq!(loaded.page_table_root, 0x1234_5000);
         assert_eq!(loaded.entry_point, 0x400000);
         assert_eq!(sched.task_count(), before + 1);
 

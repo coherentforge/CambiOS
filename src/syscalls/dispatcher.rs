@@ -3646,9 +3646,9 @@ impl SyscallDispatcher {
                     if let Some(vma) = pt.vma_mut(record.creator_pid) {
                         vma.free_region(record.creator_vaddr);
                     }
-                    let creator_cr3 = pt.get_cr3(record.creator_pid);
-                    if creator_cr3 != 0 {
-                        // SAFETY: `creator_cr3` is a valid root page-table
+                    let creator_root = pt.get_page_table_root(record.creator_pid);
+                    if creator_root != 0 {
+                        // SAFETY: `creator_root` is a valid root page-table
                         // physical address obtained from the process table.
                         // The channel record was already taken out of
                         // `ChannelManager` so no other code path is mutating
@@ -3656,7 +3656,7 @@ impl SyscallDispatcher {
                         // FRAME_ALLOCATOR for the duration of the walk.
                         unsafe {
                             let mut page_table =
-                                crate::memory::paging::page_table_from_cr3(creator_cr3);
+                                crate::memory::paging::page_table_from_cr3(creator_root);
                             let remap_creator = !creator_writable && tombstone != 0;
                             for i in 0..record.num_pages as u64 {
                                 let vaddr = record.creator_vaddr + i * 4096;
@@ -3691,12 +3691,12 @@ impl SyscallDispatcher {
                         if let Some(vma) = pt.vma_mut(peer_pid) {
                             vma.free_region(record.peer_vaddr);
                         }
-                        let peer_cr3 = pt.get_cr3(peer_pid);
-                        if peer_cr3 != 0 {
+                        let peer_root = pt.get_page_table_root(peer_pid);
+                        if peer_root != 0 {
                             // SAFETY: same reasoning as creator side.
                             unsafe {
                                 let mut page_table =
-                                    crate::memory::paging::page_table_from_cr3(peer_cr3);
+                                    crate::memory::paging::page_table_from_cr3(peer_root);
                                 let remap_peer = !peer_writable && tombstone != 0;
                                 for i in 0..record.num_pages as u64 {
                                     let vaddr = record.peer_vaddr + i * 4096;

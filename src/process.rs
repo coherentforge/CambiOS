@@ -598,8 +598,8 @@ pub enum SlotState {
 ///
 /// - `state == Empty` ⇒ every field equals [`Self::empty_literal`]'s.
 /// - The remaining invariants hold for `state == Live`:
-/// - `cr3 == 0` means the process uses the kernel page table (kernel tasks).
-/// - `cr3 != 0` is a valid physical address of a PML4/L0 page table with
+/// - `page_table_root == 0` means the process uses the kernel page table (kernel tasks).
+/// - `page_table_root != 0` is a valid physical address of a PML4/L0 page table with
 ///   kernel-half entries (256..511 on x86_64) cloned from the kernel PML4.
 /// - `phys_base` is page-aligned and within the physical address range
 ///   covered by the frame allocator.
@@ -629,8 +629,8 @@ pub struct ProcessDescriptor {
     pub virt_base: u64,
     /// Heap size in bytes
     pub heap_size: u64,
-    /// Physical address of PML4 page table (CR3 value). 0 = uses kernel page table.
-    pub cr3: u64,
+    /// Physical address of the root page table (the CR3, TTBR0_EL1 or satp value). 0 = uses kernel page table.
+    pub page_table_root: u64,
     /// Tracks user-space virtual memory allocations (for SYS_ALLOCATE / SYS_FREE)
     pub vma: VmaTracker,
     /// Per-process file descriptor table for POSIX `FileDescriptor`s
@@ -662,7 +662,7 @@ impl ProcessDescriptor {
             phys_base: 0,
             virt_base: 0,
             heap_size: 0,
-            cr3: 0,
+            page_table_root: 0,
             vma: VmaTracker::new(),
             fds: FdTable::new(),
             registered_endpoints: 0,
@@ -714,7 +714,7 @@ impl ProcessDescriptor {
         unsafe { f.write(0) };
         // SAFETY: `dst` is valid, aligned and exclusively owned (fn contract);
         // addr_of_mut! projects the field without forming a reference.
-        let f = unsafe { core::ptr::addr_of_mut!((*dst).cr3) };
+        let f = unsafe { core::ptr::addr_of_mut!((*dst).page_table_root) };
         // SAFETY: f is a valid, aligned, exclusively owned field slot, written once.
         unsafe { f.write(0) };
         // SAFETY: `dst` is valid, aligned and exclusively owned (fn contract);
@@ -745,7 +745,7 @@ impl ProcessDescriptor {
             phys_base,
             virt_base,
             heap_size,
-            cr3,
+            page_table_root,
             vma,
             fds,
             registered_endpoints,
@@ -754,7 +754,7 @@ impl ProcessDescriptor {
         *phys_base = 0;
         *virt_base = 0;
         *heap_size = 0;
-        *cr3 = 0;
+        *page_table_root = 0;
         vma.reset();
         fds.reset();
         *registered_endpoints = 0;
@@ -762,7 +762,7 @@ impl ProcessDescriptor {
 
     /// Bring an `Empty` slot to `Live`: allocate the process heap from
     /// the frame allocator, place a fresh `BuddyAllocator` at the start
-    /// of that heap, and write every field in place. `cr3` is left at 0
+    /// of that heap, and write every field in place. `page_table_root` is left at 0
     /// (kernel page table); `ProcessTable::create_process` sets a
     /// per-process root afterwards when asked to.
     ///
@@ -845,7 +845,7 @@ impl ProcessDescriptor {
         self.phys_base = phys_base;
         self.virt_base = virt_base;
         self.heap_size = HEAP_SIZE;
-        self.cr3 = 0; // 0 = uses kernel page table until create_process sets one
+        self.page_table_root = 0; // 0 = uses kernel page table until create_process sets one
         self.vma.reset();
         self.fds.reset();
         self.registered_endpoints = 0;
@@ -916,7 +916,7 @@ impl ProcessDescriptor {
         &mut self,
         frame_alloc: &mut FrameAllocator,
     ) -> usize {
-        if self.cr3 == 0 {
+        if self.page_table_root == 0 {
             // Kernel tasks have no per-process page table or user VMAs.
             return 0;
         }
@@ -937,14 +937,14 @@ impl ProcessDescriptor {
         for &base in &bases[..base_count] {
             if let Some(entry) = self.vma.free_region(base) {
                 // Unmap each page and free its physical frame.
-                // SAFETY: self.cr3 is a valid PML4 physical address
+                // SAFETY: self.page_table_root is a valid PML4 physical address
                 // (set by create_process_page_table in ProcessTable::
                 // create_process). We hold exclusive access to the
                 // ProcessDescriptor (via &mut self), and the process
                 // is terminated so its page table is not loaded in
                 // any CPU's CR3.
                 let mut pt = unsafe {
-                    paging::page_table_from_cr3(self.cr3)
+                    paging::page_table_from_cr3(self.page_table_root)
                 };
                 for page_idx in 0..entry.num_pages as usize {
                     let vaddr = entry.base_vaddr + (page_idx as u64) * PAGE_SIZE;
@@ -966,13 +966,13 @@ impl ProcessDescriptor {
     /// Test-only stub: drains the VMA tracker without touching page
     /// tables (which don't exist in host tests). Returns the number of
     /// VMA entries that were drained. Mirrors the kernel behavior of
-    /// returning 0 for kernel tasks (cr3 == 0).
+    /// returning 0 for kernel tasks (page_table_root == 0).
     #[cfg(test)]
     pub fn reclaim_user_vmas(
         &mut self,
         _frame_alloc: &mut FrameAllocator,
     ) -> usize {
-        if self.cr3 == 0 {
+        if self.page_table_root == 0 {
             return 0;
         }
         let mut reclaimed = 0usize;
@@ -1217,8 +1217,8 @@ impl ProcessTable {
         // Optionally create a per-process page table
         if create_page_table {
             match paging::create_process_page_table(frame_alloc) {
-                Ok(cr3) => {
-                    desc.cr3 = cr3;
+                Ok(page_table_root) => {
+                    desc.page_table_root = page_table_root;
                     // Kernel access to the process heap is already available
                     // via the cloned HHDM mappings in the kernel half (entries 256..512).
                     // User-space mappings at low addresses are set up separately.
@@ -1338,7 +1338,7 @@ impl ProcessTable {
     /// frees it from a clean context after the task has yielded off it.
     ///
     /// Returns `Some(root_phys)` for a process with a per-process page table,
-    /// `None` for a kernel task (`cr3 == 0`) or a stale / unknown / unoccupied
+    /// `None` for a kernel task (`page_table_root == 0`) or a stale / unknown / unoccupied
     /// `process_id` (nothing to defer).
     #[must_use = "the returned page-table root must be enqueued for the reaper, \
                   or it leaks"]
@@ -1373,8 +1373,8 @@ impl ProcessTable {
 
         // Step 2: Page-table frames (root + intermediates) are NOT freed
         // here — see the doc comment. Capture the root for the reaper.
-        // `None` when cr3 == 0 (kernel task, no per-process table).
-        let deferred_root = if desc.cr3 != 0 { Some(desc.cr3) } else { None };
+        // `None` when page_table_root == 0 (kernel task, no per-process table).
+        let deferred_root = if desc.page_table_root != 0 { Some(desc.page_table_root) } else { None };
 
         // Step 3: Reclaim the heap region.
         let _ = desc.reclaim_heap(frame_alloc);
@@ -1392,9 +1392,9 @@ impl ProcessTable {
 
     /// Get a process's CR3 (PML4 physical address). Returns 0 if no
     /// per-process page table, or for a stale / unknown `process_id`.
-    pub fn get_cr3(&self, process_id: ProcessId) -> u64 {
+    pub fn get_page_table_root(&self, process_id: ProcessId) -> u64 {
         match self.resolve(process_id) {
-            Some(idx) => self.processes[idx].cr3,
+            Some(idx) => self.processes[idx].page_table_root,
             None => 0,
         }
     }
@@ -1743,7 +1743,7 @@ mod tests {
             phys_base: 0x1000_0000,
             virt_base: 0xFFFF_8001_0000_0000,
             heap_size: HEAP_SIZE,
-            cr3: 0x2000_0000, // non-zero → has per-process PT
+            page_table_root: 0x2000_0000, // non-zero → has per-process PT
             vma: VmaTracker::new(),
             fds: FdTable::new(),
             registered_endpoints: 0,
@@ -1777,7 +1777,7 @@ mod tests {
     #[test]
     fn test_reclaim_user_vmas_kernel_task_is_noop() {
         let mut desc = test_descriptor();
-        desc.cr3 = 0; // kernel task — no per-process page table
+        desc.page_table_root = 0; // kernel task — no per-process page table
         let mut fa = FrameAllocator::new();
 
         // Even with VMA entries, a kernel task's reclaim is a no-op
@@ -2004,14 +2004,14 @@ mod tests {
 
         // Slot 0 occupied at generation 0 with recognizable resources.
         let mut occupant = test_descriptor();
-        occupant.cr3 = 0xAAAA_0000;
+        occupant.page_table_root = 0xAAAA_0000;
         occupant.phys_base = 0xBBBB_0000;
         table.processes[0] = occupant;
         let current = ProcessId::new(0, 0);
 
         // The current id resolves to its own resources.
         assert!(table.slot_occupied(current));
-        assert_eq!(table.get_cr3(current), 0xAAAA_0000);
+        assert_eq!(table.get_page_table_root(current), 0xAAAA_0000);
         assert_eq!(table.get_heap_base(current), 0xBBBB_0000);
         assert!(table.vma(current).is_some());
 
@@ -2020,7 +2020,7 @@ mod tests {
         // fabricated frame state, so we install the post-reuse state
         // directly: generation bumped, new occupant.)
         let mut new_occupant = test_descriptor();
-        new_occupant.cr3 = 0xCCCC_0000;
+        new_occupant.page_table_root = 0xCCCC_0000;
         new_occupant.phys_base = 0xDDDD_0000;
         table.processes[0] = new_occupant;
         table.generations[0] = 1;
@@ -2030,7 +2030,7 @@ mod tests {
 
         // The stale id must NOT leak the new occupant's resources.
         assert!(!table.slot_occupied(stale));
-        assert_eq!(table.get_cr3(stale), 0, "stale id leaked new occupant cr3");
+        assert_eq!(table.get_page_table_root(stale), 0, "stale id leaked new occupant page_table_root");
         assert_eq!(table.get_heap_base(stale), 0);
         assert_eq!(table.get_heap_size(stale), 0);
         assert!(table.vma(stale).is_none());
@@ -2038,7 +2038,7 @@ mod tests {
 
         // The current occupant still resolves correctly.
         assert!(table.slot_occupied(reused));
-        assert_eq!(table.get_cr3(reused), 0xCCCC_0000);
+        assert_eq!(table.get_page_table_root(reused), 0xCCCC_0000);
         assert!(table.vma_mut(reused).is_some());
     }
 
@@ -2070,7 +2070,7 @@ mod tests {
         assert_eq!(
             table.destroy_process(current, &mut fa),
             Some(0x2000_0000),
-            "destroy must defer the descriptor's cr3 root"
+            "destroy must defer the descriptor's page-table root"
         );
         assert_eq!(table.processes[0].state, SlotState::Empty);
         assert_eq!(table.generations[0], 6);
@@ -2091,7 +2091,7 @@ mod tests {
         assert_eq!(d.phys_base, lit.phys_base);
         assert_eq!(d.virt_base, lit.virt_base);
         assert_eq!(d.heap_size, lit.heap_size);
-        assert_eq!(d.cr3, lit.cr3);
+        assert_eq!(d.page_table_root, lit.page_table_root);
         assert_eq!(d.registered_endpoints, lit.registered_endpoints);
         assert_eq!(d.vma.count(), 0);
         assert!(d.vma.entries.iter().all(|e| e.is_none()));
@@ -2178,7 +2178,7 @@ mod tests {
         assert_eq!(table.processes[0].state, SlotState::Live);
         assert_eq!(table.get_heap_base(a), fake_phys_base);
         assert_eq!(table.get_heap_size(a), HEAP_SIZE);
-        assert_eq!(table.get_cr3(a), 0);
+        assert_eq!(table.get_page_table_root(a), 0);
         assert_eq!(fa.free_count(), free_at_start - HEAP_PAGES);
 
         // The in-heap allocator was placed: an allocation succeeds and
@@ -2193,7 +2193,7 @@ mod tests {
 
         // Destroy A: slot returns to the canonical Empty value in place,
         // the heap frames come back, the generation moves on.
-        assert_eq!(table.destroy_process(a, &mut fa), None, "cr3 == 0 defers no root");
+        assert_eq!(table.destroy_process(a, &mut fa), None, "page_table_root == 0 defers no root");
         assert_is_empty_literal(&table.processes[0]);
         assert_eq!(table.generations[0], 1);
         assert_eq!(fa.free_count(), free_at_start - HEAP_PAGES);
