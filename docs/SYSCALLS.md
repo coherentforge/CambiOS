@@ -162,7 +162,7 @@ int sys_wait_irq(uint32_t irq_number);
 
 ### SYS_REGISTER_ENDPOINT (6)
 
-Register a message endpoint and grant the calling process full capabilities (send/recv/delegate) on it.
+Register a message endpoint. The caller becomes the endpoint's registrant, the one process that may receive on it, and gains send and receive on it; rights it already held there are kept. Registration confers neither `delegate` nor `revoke`. An endpoint the manifest reserves admits only a process bound to the reservation's AID; an unreserved one is first-come. Endpoint 0 cannot be registered.
 
 ```
 int sys_register_endpoint(uint32_t endpoint_id, uint32_t flags);
@@ -392,8 +392,9 @@ ssize_t sys_obj_list(void *out_buf, size_t out_buf_len);
 
 All IPC syscalls are subject to capability checks via [`src/ipc/capability.rs`](../src/ipc/capability.rs):
 
-- **SYS_WRITE / SYS_READ / SYS_RECV_MSG**: Require SEND or RECEIVE capability on the endpoint
-- **SYS_REGISTER_ENDPOINT**: Grants FULL capability (send/recv/delegate) to the caller
+- **SYS_WRITE**: requires the SEND capability on the endpoint
+- **SYS_READ / SYS_RECV_MSG / SYS_TRY_RECV_MSG**: require the RECEIVE capability on the endpoint and that the caller is its registrant
+- **SYS_REGISTER_ENDPOINT**: makes the caller the endpoint's registrant and grants it send and receive there
 
 Additionally, the zero-trust interceptor ([`src/ipc/interceptor.rs`](../src/ipc/interceptor.rs)) runs a pre-dispatch policy check on every syscall and enforces send/recv hooks on IPC operations.
 

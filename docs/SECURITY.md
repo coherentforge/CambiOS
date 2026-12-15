@@ -178,7 +178,7 @@ CapabilityRights {
 
 There are exactly two paths:
 
-1. **SYS_REGISTER_ENDPOINT** — A process registers a new IPC endpoint. The kernel grants the registering process full rights (send + recv + delegate) on that endpoint. This is the only way to create a new capability from nothing.
+1. **SYS_REGISTER_ENDPOINT** — A process registers an IPC endpoint. The kernel makes it the endpoint's registrant, the one process that may receive there, and grants it send and receive on that endpoint. Registration does not confer `delegate` or `revoke`.
 
 2. **Delegation** — A process that holds a capability with `delegate = true` can grant a subset of its rights to another process. You cannot delegate more rights than you hold. You cannot delegate without the delegate right.
 

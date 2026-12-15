@@ -897,8 +897,11 @@ impl SyscallDispatcher {
             return Err(deny_endpoint(ctx, endpoint));
         }
 
+        // Rights bitmap 0b0011: send and receive, what a registration
+        // confers (`CapabilityManager::register_endpoint`). It was 0x0F,
+        // every right, while registration granted every right.
         crate::audit::emit(crate::audit::RawAuditEvent::capability_granted(
-            ctx.process_id, ctx.process_id, endpoint, 0x0F, crate::audit::now(), 0,
+            ctx.process_id, ctx.process_id, endpoint, 0b0011, crate::audit::now(), 0,
         ));
 
         // Registration starts a fresh queue. `reap_process` clears the
@@ -930,19 +933,12 @@ impl SyscallDispatcher {
             crate::println!("  [Policy] policy service listening on endpoint {}; enforcement enabled", endpoint_id);
         }
 
-        // Remember the registration so `reap_process` can clear this
-        // endpoint's queue when the process exits. Lock ordering:
-        // PROCESS_TABLE(7) alone; nothing else held here.
-        {
-            let mut pt_guard = crate::PROCESS_TABLE.lock();
-            if let Some(pt) = pt_guard.as_mut() {
-                pt.note_registered_endpoint(ctx.process_id, endpoint_id);
-            }
-        }
-
-        // The first endpoint a process registers is the one its messages
-        // name as `from` by default. `register_endpoint` recorded that
-        // above, in the capability table, with the registration itself.
+        // Two things this handler used to record separately are now part
+        // of the registration itself, in the capability manager: which
+        // endpoints this process holds (the registrant records, which
+        // `reap_process` gets back from `unregister_process` to clear
+        // their queues), and the first endpoint it registered (the
+        // default `from` of its messages).
 
         Ok(0)
     }

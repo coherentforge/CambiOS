@@ -87,8 +87,8 @@ src/boot/limine.rs:16:for-now
 src/boot/riscv.rs:24:deferred
 src/boot/riscv.rs:750:deferred
 src/fs/block.rs:174:eventually
-src/ipc/capability.rs:1004:deferred
-src/ipc/capability.rs:1063:TODO
+src/ipc/capability.rs:1171:deferred
+src/ipc/capability.rs:1230:TODO
 src/lib.rs:105:TBD
 src/lib.rs:1339:deferred
 src/lib.rs:1347:deferred
@@ -101,13 +101,13 @@ src/microkernel/main.rs:2249:deferred
 src/microkernel/main.rs:2278:deferred
 src/microkernel/main.rs:2657:for-now
 src/platform/mod.rs:334:for-now
-src/process.rs:1327:deferred
-src/process.rs:1328:deferred
+src/process.rs:1310:deferred
+src/process.rs:1311:deferred
 src/reaper.rs:4:deferred
 src/reaper.rs:9:deferred
 src/reaper.rs:45:deferred
 src/reaper.rs:67:deferred
-src/syscalls/dispatcher.rs:4687:for-now
+src/syscalls/dispatcher.rs:4683:for-now
 src/syscalls/userspace.rs:31:for-now
 src/syscalls/userspace.rs:53:TODO
 src/syscalls/userspace.rs:54:for-now

@@ -274,9 +274,11 @@ lifetime = "on-demand"
 # and the trap stages (x86_64, riscv64) and the FP/SIMD stages (aarch64,
 # ADR-041) spawn regress-victim. Endpoint 59 + register-endpoint +
 # try-recv-msg: regress-victim reports there that it is listening.
+# revoke-capability: the ep-rights stage's call must reach the capability
+# check and be refused there, not by the policy service before it.
 [[service]]
 name = "regression-probe"
-syscalls = ["exit", "get-principal", "get-time", "map-mmio", "print", "register-endpoint", "spawn", "try-recv-msg", "wait-task", "write", "yield"]
+syscalls = ["exit", "get-principal", "get-time", "map-mmio", "print", "register-endpoint", "revoke-capability", "spawn", "try-recv-msg", "wait-task", "write", "yield"]
 endpoints = [59]
 system = ["create-process"]
 lifetime = "one-shot"

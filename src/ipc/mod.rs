@@ -874,6 +874,10 @@ impl IpcManager {
     /// Receive a message with capability enforcement and interceptor check.
     ///
     /// Pipeline: capability check → interceptor check → dequeue.
+    ///
+    /// The capability check is `CapabilityManager::verify_receive`: the
+    /// receive right and being the endpoint's registrant. A queue has
+    /// one reader, the process that registered the endpoint.
     pub fn recv_message_with_capability(
         &mut self,
         recv_process: ProcessId,
@@ -882,7 +886,7 @@ impl IpcManager {
     ) -> Result<Option<Message>, IpcError> {
         // Layer 1: Capability check
         cap_mgr
-            .verify_access(recv_process, endpoint, CapabilityRights::RECV_ONLY)
+            .verify_receive(recv_process, endpoint)
             .map_err(|_| IpcError::PermissionDenied)?;
 
         // Layer 2: Interceptor check (defense-in-depth)
@@ -1596,6 +1600,54 @@ mod tests {
         let from = cap_mgr.sender_endpoint(sender, Some(EndpointId(41))).unwrap();
         mgr.send_message_with_capability(sender, dest, from, b"c", &cap_mgr).unwrap();
         assert_eq!(mgr.recv_message(dest).unwrap().from, EndpointId(41));
+    }
+
+    #[test]
+    fn test_recv_with_capability_admits_only_the_registrant() {
+        // A queue has one reader. The receive right alone, which a
+        // manifest row holds on its reserved endpoints from spawn, does
+        // not make a process that reader: registering the endpoint does.
+        use crate::ipc::capability::CapabilityManager;
+
+        let mut mgr = IpcManager::new();
+        let mut cap_mgr = CapabilityManager::new_for_test();
+        let old = ProcessId::new(1, 0);
+        let new = ProcessId::new(2, 0);
+        let aid = [0x33; 32];
+        let endpoint = EndpointId(16);
+        for pid in [old, new] {
+            cap_mgr.register_process(pid).unwrap();
+            let _bound = cap_mgr.bind_principal(pid, Principal::from_aid(aid)).unwrap();
+            cap_mgr.grant_capability(pid, endpoint, CapabilityRights::RECV_ONLY).unwrap();
+        }
+        mgr.send_message(endpoint, Message::new(EndpointId(0), endpoint, Principal::from_aid(aid)))
+            .unwrap();
+
+        // Nobody has registered it: nobody reads it.
+        assert_eq!(
+            mgr.recv_message_with_capability(old, endpoint, &cap_mgr).err(),
+            Some(IpcError::PermissionDenied),
+        );
+
+        cap_mgr.register_endpoint(old, endpoint, Some(aid)).unwrap();
+        assert_eq!(
+            mgr.recv_message_with_capability(new, endpoint, &cap_mgr).err(),
+            Some(IpcError::PermissionDenied),
+        );
+        assert!(mgr.has_message(endpoint));
+
+        // A second process of the same row takes the endpoint over: it
+        // is the reader now, and its predecessor is not.
+        cap_mgr.register_endpoint(new, endpoint, Some(aid)).unwrap();
+        assert_eq!(
+            mgr.recv_message_with_capability(old, endpoint, &cap_mgr).err(),
+            Some(IpcError::PermissionDenied),
+        );
+        assert!(mgr.has_message(endpoint));
+        assert!(mgr
+            .recv_message_with_capability(new, endpoint, &cap_mgr)
+            .unwrap()
+            .is_some());
     }
 
     #[test]

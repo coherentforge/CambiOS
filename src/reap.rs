@@ -227,7 +227,7 @@ pub fn reap_process(
     // Per ADR-007 §"What this gives us", process exit invokes
     // revoke_all_for_process() to prevent stale capabilities from
     // accumulating in the capability table.
-    let revoked_count = {
+    let (revoked_count, freed_endpoints) = {
         let mut cap_guard = crate::CAPABILITY_MANAGER.lock();
         if let Some(cap_mgr) = cap_guard.as_mut() {
             let count = cap_mgr.revoke_all_for_process(process_id).unwrap_or(0);
@@ -238,37 +238,39 @@ pub fn reap_process(
             // stale entry's), and the new process boots with no caps.
             // Observable symptom before this fix: second `play <game>`
             // logged "ERROR: register_endpoint" and exit(1).
-            let _ = cap_mgr.unregister_process(process_id);
-            count
+            //
+            // It also frees the endpoints this process is the registrant
+            // of and says which they were.
+            let freed = cap_mgr
+                .unregister_process(process_id)
+                .unwrap_or(crate::ipc::capability::EndpointSet::EMPTY);
+            (count, freed)
         } else {
-            0
+            (0, crate::ipc::capability::EndpointSet::EMPTY)
         }
     };
 
-    // Clear the queues of every endpoint this process registered, so the
-    // next process to register one of them starts empty. Lock ordering:
-    // PROCESS_TABLE(7) to copy the bitmask out, released, then
-    // IPC_MANAGER(3) alone; the sharded manager's per-endpoint locks are
-    // an independent domain. (Observed before this: a relaunched game
-    // read the previous instance's leftover input event where it
-    // expected the compositor's welcome.)
-    let registered = {
-        let pt_guard = crate::PROCESS_TABLE.lock();
-        pt_guard
-            .as_ref()
-            .map(|pt| pt.registered_endpoints(process_id))
-            .unwrap_or(0)
-    };
-    if registered != 0 {
+    // Clear the queues of the endpoints this process held when it died,
+    // so the next process to register one of them starts empty. Lock
+    // ordering: IPC_MANAGER(3) alone, CAPABILITY_MANAGER(4) released
+    // above; the sharded manager's per-endpoint locks are an independent
+    // domain. (Observed before this: a relaunched game read the previous
+    // instance's leftover input event where it expected the compositor's
+    // welcome.)
+    //
+    // Only those endpoints. This used to clear every endpoint the process
+    // had ever registered, from a bitmask in the process table. A
+    // restarted service can take over its predecessor's reserved endpoint
+    // while the predecessor is still being reaped (the parent is woken
+    // above, before this point), and the predecessor's exit would then
+    // empty the queue its successor was already reading.
+    if !freed_endpoints.is_empty() {
         let mut ipc_guard = crate::IPC_MANAGER.lock();
-        for ep in 0..crate::ipc::MAX_ENDPOINTS as u32 {
-            if registered & (1u64 << ep) != 0 {
-                let endpoint = crate::ipc::EndpointId(ep);
-                if let Some(mgr) = ipc_guard.as_mut() {
-                    mgr.clear_endpoint(endpoint);
-                }
-                crate::SHARDED_IPC.clear_endpoint(endpoint);
+        for endpoint in freed_endpoints.iter() {
+            if let Some(mgr) = ipc_guard.as_mut() {
+                mgr.clear_endpoint(endpoint);
             }
+            crate::SHARDED_IPC.clear_endpoint(endpoint);
         }
     }
 

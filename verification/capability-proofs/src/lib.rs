@@ -693,7 +693,7 @@ mod proofs {
         kani::assume(any_right.send || any_right.receive || any_right.delegate || any_right.revoke);
         assert!(mgr.verify_access(second, endpoint, any_right).is_err());
         assert!(mgr.endpoint_registrant(endpoint) == EndpointRegistrant::Held(first));
-        assert!(mgr.verify_access(first, endpoint, CapabilityRights::FULL).is_ok());
+        assert!(mgr.verify_access(first, endpoint, SEND_AND_RECEIVE).is_ok());
 
         assert!(mgr.register_endpoint(first, endpoint, None).is_ok());
         assert!(mgr.endpoint_registrant(endpoint) == EndpointRegistrant::Held(first));
@@ -727,7 +727,13 @@ mod proofs {
         assert!(mgr.register_endpoint(leaving, EndpointId(b), None).is_ok());
         assert!(mgr.register_endpoint(staying, EndpointId(c), None).is_ok());
 
-        assert!(mgr.unregister_process(leaving).is_ok());
+        // It reports exactly the endpoints it freed: the caller clears
+        // those queues and no other.
+        let freed = mgr.unregister_process(leaving).unwrap();
+        assert!(freed.contains(EndpointId(a)) && freed.contains(EndpointId(b)));
+        assert!(!freed.contains(EndpointId(c)));
+        let member: u32 = kani::any();
+        assert!(freed.contains(EndpointId(member)) == (member == a || member == b));
 
         let probe: u32 = kani::any();
         assert!(mgr.endpoint_registrant(EndpointId(probe)) != EndpointRegistrant::Held(leaving));
@@ -771,12 +777,102 @@ mod proofs {
         if caller_aid == reserved_aid {
             assert!(result.is_ok());
             assert!(mgr.endpoint_registrant(endpoint) == EndpointRegistrant::Held(caller));
-            assert!(mgr.verify_access(caller, endpoint, CapabilityRights::FULL).is_ok());
+            assert!(mgr.verify_access(caller, endpoint, SEND_AND_RECEIVE).is_ok());
         } else {
             assert!(matches!(result, Err(RegistrationError::NotReservationOwner)));
             assert!(mgr.endpoint_registrant(endpoint) == EndpointRegistrant::Free);
             assert!(mgr.verify_access(caller, endpoint, CapabilityRights::RECV_ONLY).is_err());
         }
+    }
+
+    /// C-20 — a registration confers send and receive and nothing else.
+    /// For every endpoint id and every set of rights the caller may hold
+    /// on it beforehand (none included): after a granted registration its
+    /// rights are send and receive plus exactly the `delegate` and
+    /// `revoke` it held before. So registering never yields the right to
+    /// hand an endpoint on or to revoke another holder, and never narrows
+    /// a manifest row's grant.
+    ///
+    /// Unwind covers: the `make_manager` init loop (2 iterations) and the
+    /// capability scans (one capability).
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn proof_registration_confers_send_and_receive_only() {
+        let mut mgr = make_manager(2);
+        let caller = ProcessId::new(1, 0);
+        mgr.register_process(caller).unwrap();
+
+        let id: u32 = kani::any();
+        kani::assume(id != 0 && (id as usize) < MAX_ENDPOINTS);
+        let endpoint = EndpointId(id);
+
+        let held = any_rights();
+        let had_capability: bool = kani::any();
+        if had_capability {
+            mgr.grant_capability(caller, endpoint, held).unwrap();
+        }
+        let delegate_before = had_capability && held.delegate;
+        let revoke_before = had_capability && held.revoke;
+
+        assert!(mgr.register_endpoint(caller, endpoint, None).is_ok());
+
+        let after = mgr.get_capabilities(caller).unwrap().get(endpoint).unwrap().rights;
+        assert!(after.send && after.receive);
+        assert!(after.delegate == delegate_before);
+        assert!(after.revoke == revoke_before);
+    }
+
+    /// C-20 — a queue has one reader: `verify_receive` admits a process
+    /// exactly when it holds the receive right on the endpoint and is the
+    /// endpoint's registrant. Two processes of one manifest row (a
+    /// restarted service and its predecessor) are on any endpoint; the
+    /// second holds the receive right its row gives it at spawn. The
+    /// first registers the endpoint, and the second may or may not
+    /// replace it as registrant. Whichever the record names is admitted
+    /// and the other is refused, so the two never both read the queue,
+    /// and the registration is what a row's receive grant alone lacks.
+    ///
+    /// The replacement enters at the effect step
+    /// (`install_registrant_for_proof`): through `register_endpoint` it
+    /// takes the AID comparison, whose 34-iteration bound on every loop
+    /// made this harness 35 million solver variables.
+    ///
+    /// Unwind covers: the `make_manager` init loop (3 iterations) and
+    /// the capability scans (one capability each).
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_receive_admits_only_the_registrant() {
+        let mut mgr = make_manager(3);
+        let old = ProcessId::new(1, 0);
+        let new = ProcessId::new(2, 0);
+        let id: u32 = kani::any();
+        kani::assume(id != 0 && (id as usize) < MAX_ENDPOINTS);
+        let endpoint = EndpointId(id);
+        mgr.register_process(old).unwrap();
+        mgr.register_process(new).unwrap();
+        // What the manifest row gives a process at spawn.
+        mgr.grant_capability(new, endpoint, CapabilityRights::RECV_ONLY).unwrap();
+
+        // The right alone does not admit it.
+        assert!(mgr.verify_receive(new, endpoint).is_err());
+        assert!(mgr.verify_receive(old, endpoint).is_err());
+
+        assert!(mgr.register_endpoint(old, endpoint, None).is_ok());
+        let taken_over: bool = kani::any();
+        if taken_over {
+            assert!(mgr.install_registrant_for_proof(new, endpoint).is_ok());
+        }
+
+        let old_reads = mgr.verify_receive(old, endpoint).is_ok();
+        let new_reads = mgr.verify_receive(new, endpoint).is_ok();
+        assert!(old_reads != new_reads);
+        assert!(new_reads == taken_over);
+        assert!(old_reads == (mgr.endpoint_registrant(endpoint) == EndpointRegistrant::Held(old)));
+
+        // The registrant without the right is refused too.
+        let reader = if taken_over { new } else { old };
+        mgr.revoke_capability(reader, endpoint).unwrap();
+        assert!(mgr.verify_receive(reader, endpoint).is_err());
     }
 
     // ========================================================================
@@ -881,6 +977,14 @@ mod proofs {
     // ------------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------------
+
+    /// What a registration confers.
+    const SEND_AND_RECEIVE: CapabilityRights = CapabilityRights {
+        send: true,
+        receive: true,
+        delegate: false,
+        revoke: false,
+    };
 
     fn any_rights() -> CapabilityRights {
         CapabilityRights {

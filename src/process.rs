@@ -639,15 +639,7 @@ pub struct ProcessDescriptor {
     /// in (ADR-029 step 6+). Reclaimed on process exit alongside the
     /// VMA tracker.
     pub fds: FdTable,
-    /// Endpoints this process has registered, one bit per endpoint id.
-    /// Read by `reap_process` to clear their queues on exit so the
-    /// next registrant never sees this process's leftovers.
-    /// ARCHITECTURAL: `MAX_ENDPOINTS` (64) is exactly one `u64` of bits;
-    /// the assertion below pins that.
-    pub registered_endpoints: u64,
 }
-
-const _: () = assert!(crate::ipc::MAX_ENDPOINTS <= 64);
 
 impl ProcessDescriptor {
     /// Reference field initializer, kept as a compile-time-checked
@@ -665,7 +657,6 @@ impl ProcessDescriptor {
             page_table_root: 0,
             vma: VmaTracker::new(),
             fds: FdTable::new(),
-            registered_endpoints: 0,
         }
     }
 
@@ -727,11 +718,6 @@ impl ProcessDescriptor {
         let fds = unsafe { core::ptr::addr_of_mut!((*dst).fds) };
         // SAFETY: fds is a valid, aligned, exclusively owned FdTable slot.
         unsafe { FdTable::init_empty_at(fds) };
-        // SAFETY: `dst` is valid, aligned and exclusively owned (fn contract);
-        // addr_of_mut! projects the field without forming a reference.
-        let f = unsafe { core::ptr::addr_of_mut!((*dst).registered_endpoints) };
-        // SAFETY: f is a valid, aligned, exclusively owned field slot, written once.
-        unsafe { f.write(0) };
     }
 
     /// Return the descriptor to `Empty` in place: every field to its
@@ -748,7 +734,6 @@ impl ProcessDescriptor {
             page_table_root,
             vma,
             fds,
-            registered_endpoints,
         } = self;
         *state = SlotState::Empty;
         *phys_base = 0;
@@ -757,7 +742,6 @@ impl ProcessDescriptor {
         *page_table_root = 0;
         vma.reset();
         fds.reset();
-        *registered_endpoints = 0;
     }
 
     /// Bring an `Empty` slot to `Live`: allocate the process heap from
@@ -848,7 +832,6 @@ impl ProcessDescriptor {
         self.page_table_root = 0; // 0 = uses kernel page table until create_process sets one
         self.vma.reset();
         self.fds.reset();
-        self.registered_endpoints = 0;
         self.state = SlotState::Live;
         Ok(())
     }
@@ -1447,24 +1430,6 @@ impl ProcessTable {
             .map(|vma| vma.owns_dma_range(paddr, len))
             .unwrap_or(false)
     }
-
-    /// Record that `process_id` registered `endpoint`. `false` for a
-    /// stale / unknown `process_id` or an endpoint id past the bitmask.
-    pub fn note_registered_endpoint(&mut self, process_id: ProcessId, endpoint: u32) -> bool {
-        if endpoint as usize >= crate::ipc::MAX_ENDPOINTS {
-            return false;
-        }
-        let Some(idx) = self.resolve(process_id) else { return false };
-        self.processes[idx].registered_endpoints |= 1u64 << endpoint;
-        true
-    }
-
-    /// The endpoints `process_id` registered, one bit per id; 0 for a
-    /// stale / unknown `process_id`.
-    pub fn registered_endpoints(&self, process_id: ProcessId) -> u64 {
-        let Some(idx) = self.resolve(process_id) else { return 0 };
-        self.processes[idx].registered_endpoints
-    }
 }
 
 // ============================================================================
@@ -1746,7 +1711,6 @@ mod tests {
             page_table_root: 0x2000_0000, // non-zero → has per-process PT
             vma: VmaTracker::new(),
             fds: FdTable::new(),
-            registered_endpoints: 0,
         }
     }
 
@@ -2092,7 +2056,6 @@ mod tests {
         assert_eq!(d.virt_base, lit.virt_base);
         assert_eq!(d.heap_size, lit.heap_size);
         assert_eq!(d.page_table_root, lit.page_table_root);
-        assert_eq!(d.registered_endpoints, lit.registered_endpoints);
         assert_eq!(d.vma.count(), 0);
         assert!(d.vma.entries.iter().all(|e| e.is_none()));
         assert_eq!(d.vma.next_vaddr, VMA_ALLOC_BASE);
@@ -2115,7 +2078,6 @@ mod tests {
         d.vma.register_region(0x400000, 1);
         let (id, rights, backing) = dummy_open_args();
         d.fds.allocate(id, rights, backing).unwrap();
-        d.registered_endpoints = 0b1010;
         assert_eq!(d.state, SlotState::Live);
 
         d.clear();

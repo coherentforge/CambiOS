@@ -474,8 +474,11 @@ impl IdentityBound {
 /// The record behind "first-come" for an endpoint the manifest does not
 /// reserve (ADR-018 § 3): while it is `Held`, a registration of that
 /// endpoint by any other process is refused. For a reserved endpoint the
-/// reservation decides and the record only names the process whose
-/// registration was accepted last.
+/// reservation decides who may register, and a later process of the same
+/// AID replaces the record. Reserved or not, the process the record names
+/// is the endpoint's one reader ([`CapabilityManager::verify_receive`])
+/// and the only process that may name it as a message's `from`
+/// ([`CapabilityManager::sender_endpoint`]).
 ///
 /// Invariant: `Held(p)` implies `p` is registered with this manager.
 /// [`CapabilityManager::register_endpoint`] is the only writer of `Held`
@@ -485,7 +488,8 @@ impl IdentityBound {
 pub enum EndpointRegistrant {
     /// No process holds the registration.
     Free,
-    /// This process registered the endpoint and has not exited.
+    /// This process registered the endpoint, has not exited, and has not
+    /// been replaced by a later process of the same reservation.
     Held(ProcessId),
 }
 
@@ -516,6 +520,68 @@ impl FromEndpoint {
     /// True when there is no endpoint to answer.
     pub fn is_none(self) -> bool {
         self.0 == Self::NONE.0
+    }
+}
+
+/// ARCHITECTURAL: words in an [`EndpointSet`], one bit per endpoint.
+/// Derived from `MAX_ENDPOINTS`, not a bound of its own: the set grows
+/// when the endpoint space does.
+const ENDPOINT_SET_WORDS: usize = MAX_ENDPOINTS.div_ceil(u64::BITS as usize);
+
+/// A set of endpoint ids below `MAX_ENDPOINTS`, one bit each.
+///
+/// An id that is not below `MAX_ENDPOINTS` is never a member: `insert`
+/// ignores it and `contains` answers false, so no caller indexes outside
+/// the words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointSet([u64; ENDPOINT_SET_WORDS]);
+
+impl EndpointSet {
+    /// The set with no members.
+    pub const EMPTY: Self = EndpointSet([0; ENDPOINT_SET_WORDS]);
+
+    /// The word and the bit within it that hold `endpoint`, or `None` for
+    /// an id that is not below `MAX_ENDPOINTS`.
+    fn position(endpoint: EndpointId) -> Option<(usize, u64)> {
+        let index = endpoint.0 as usize;
+        if index >= MAX_ENDPOINTS {
+            return None;
+        }
+        Some((index / u64::BITS as usize, 1u64 << (index % u64::BITS as usize)))
+    }
+
+    /// Add `endpoint`. An id that is not an endpoint is not added.
+    pub fn insert(&mut self, endpoint: EndpointId) {
+        if let Some((word, bit)) = Self::position(endpoint) {
+            self.0[word] |= bit;
+        }
+    }
+
+    /// Remove `endpoint`, if it is a member.
+    pub fn remove(&mut self, endpoint: EndpointId) {
+        if let Some((word, bit)) = Self::position(endpoint) {
+            self.0[word] &= !bit;
+        }
+    }
+
+    /// Whether `endpoint` is a member.
+    pub fn contains(&self, endpoint: EndpointId) -> bool {
+        match Self::position(endpoint) {
+            Some((word, bit)) => self.0[word] & bit != 0,
+            None => false,
+        }
+    }
+
+    /// Whether the set has no members.
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|word| *word == 0)
+    }
+
+    /// The members in ascending order. Bounded by `MAX_ENDPOINTS`.
+    pub fn iter(&self) -> impl Iterator<Item = EndpointId> + '_ {
+        (0..MAX_ENDPOINTS as u32)
+            .map(EndpointId)
+            .filter(move |endpoint| self.contains(*endpoint))
     }
 }
 
@@ -661,19 +727,28 @@ impl CapabilityManager {
 
     /// Unregister a process: drop its capability table and free every
     /// endpoint registration it holds.
-    pub fn unregister_process(&mut self, process_id: ProcessId) -> Result<(), CapabilityError> {
+    ///
+    /// Returns the endpoints it freed: the ones this process was the
+    /// registrant of at this moment. Their queues held messages addressed
+    /// to it, and the caller clears exactly those. An endpoint this
+    /// process once registered and a later process of the same manifest
+    /// row has since taken over is not in the set: its queue is the later
+    /// process's now.
+    pub fn unregister_process(&mut self, process_id: ProcessId) -> Result<EndpointSet, CapabilityError> {
         // Verify generation before clearing the slot
         let _ = self.lookup(process_id)?;
         self.process_caps[process_id.slot() as usize] = None;
         self.process_count -= 1;
         // Keeps the `EndpointRegistrant` invariant: no record names a
         // process that is no longer registered. Bounded by MAX_ENDPOINTS.
-        for record in self.registrants.iter_mut() {
+        let mut freed = EndpointSet::EMPTY;
+        for (index, record) in self.registrants.iter_mut().enumerate() {
             if *record == EndpointRegistrant::Held(process_id) {
                 *record = EndpointRegistrant::Free;
+                freed.insert(EndpointId(index as u32));
             }
         }
-        Ok(())
+        Ok(freed)
     }
 
     /// `SYS_REGISTER_ENDPOINT`'s decision and its effect, as one step.
@@ -685,14 +760,27 @@ impl CapabilityManager {
     /// registered process holds it. A process may register its own
     /// endpoint again.
     ///
-    /// On `Ok` the caller holds `CapabilityRights::FULL` on the endpoint
-    /// and is its registrant. On `Err` nothing changed: the check runs
-    /// before the grant, and the record is written only after the grant
-    /// succeeded.
+    /// On `Ok` the caller is the endpoint's registrant and holds send and
+    /// receive on it, added to whatever rights it already held there (a
+    /// manifest row's grant is not narrowed by registering). Registration
+    /// confers neither `delegate` nor `revoke`: a process that registers
+    /// an endpoint may use it, and may not hand it on or take it from
+    /// anyone. On `Err` nothing changed: the check runs before the grant,
+    /// and the record is written only after the grant succeeded.
+    ///
+    /// A reserved endpoint has one registrant at a time as well. A second
+    /// process bound to the reservation's AID (a restarted service whose
+    /// predecessor is not reaped yet) replaces the record; the process it
+    /// replaces can no longer receive on the endpoint
+    /// ([`Self::verify_receive`]) or name it as its `from`
+    /// ([`Self::sender_endpoint`]).
     ///
     /// Before 2026-12-14 the unreserved arm had no check, so any process
     /// could register an endpoint another live process was receiving on,
     /// gain the right to read its queue, and have that queue cleared.
+    /// Before 2026-12-15 the grant was every right, `delegate` and
+    /// `revoke` included, which no caller had asked for and no manifest
+    /// row had declared (sandbox review R11).
     ///
     /// Deferred: an exiting process's registrations outlive its parent's wake.
     /// Why: `reap_process` drops the capability table after the wake, an
@@ -704,6 +792,18 @@ impl CapabilityManager {
     /// respawned.
     pub fn register_endpoint(
         &mut self,
+        process_id: ProcessId,
+        endpoint: EndpointId,
+        reserved_for: Option<[u8; 32]>,
+    ) -> Result<(), RegistrationError> {
+        self.registration_decision(process_id, endpoint, reserved_for)?;
+        self.install_registrant(process_id, endpoint)
+    }
+
+    /// The decision half of [`Self::register_endpoint`]: whether
+    /// `process_id` may become `endpoint`'s registrant. Reads only.
+    fn registration_decision(
+        &self,
         process_id: ProcessId,
         endpoint: EndpointId,
         reserved_for: Option<[u8; 32]>,
@@ -734,9 +834,36 @@ impl CapabilityManager {
                 }
             },
         }
+        Ok(())
+    }
+
+    /// The effect half of [`Self::register_endpoint`]: the grant and the
+    /// registrant record. Called
+    /// only after [`Self::registration_decision`] admitted the caller. On
+    /// `Err` nothing changed: the record is written after the grant.
+    fn install_registrant(
+        &mut self,
+        process_id: ProcessId,
+        endpoint: EndpointId,
+    ) -> Result<(), RegistrationError> {
+        let index = endpoint.0 as usize;
+        if index >= self.registrants.len() {
+            return Err(RegistrationError::EndpointOutOfRange);
+        }
         let caps = self.lookup_mut(process_id).map_err(RegistrationError::Capability)?;
-        caps.grant(endpoint, CapabilityRights::FULL)
-            .map_err(RegistrationError::Capability)?;
+        // `grant` replaces an existing entry's rights, so the rights the
+        // caller already holds on this endpoint are carried over here.
+        let held = caps
+            .get(endpoint)
+            .map(|capability| capability.rights)
+            .unwrap_or(CapabilityRights::EMPTY);
+        let rights = CapabilityRights {
+            send: true,
+            receive: true,
+            delegate: held.delegate,
+            revoke: held.revoke,
+        };
+        caps.grant(endpoint, rights).map_err(RegistrationError::Capability)?;
         // The first registration names the endpoint this process is
         // answered on by default; later ones leave it alone.
         if caps.first_endpoint.is_none() {
@@ -744,6 +871,24 @@ impl CapabilityManager {
         }
         self.registrants[index] = EndpointRegistrant::Held(process_id);
         Ok(())
+    }
+
+    /// Proof entry to [`Self::install_registrant`], compiled only under
+    /// Kani. The one way a registrant is replaced is a second process of
+    /// a reserved endpoint's AID, and reaching that through
+    /// [`Self::register_endpoint`] takes the 32-byte AID comparison,
+    /// whose loop bound then applies to every loop in the harness. The
+    /// harnesses for what a replacement ends enter here instead; who the
+    /// decision admits is proven separately
+    /// (`proof_reserved_endpoint_admits_only_its_aid`), and the two halves
+    /// meet in the two lines of `register_endpoint`.
+    #[cfg(kani)]
+    pub fn install_registrant_for_proof(
+        &mut self,
+        process_id: ProcessId,
+        endpoint: EndpointId,
+    ) -> Result<(), RegistrationError> {
+        self.install_registrant(process_id, endpoint)
     }
 
     /// The registrant record of `endpoint`; `Free` for an id that is not
@@ -790,6 +935,28 @@ impl CapabilityManager {
             (false, None) => Ok(FromEndpoint::NONE),
             (false, Some(_)) => Err(CapabilityError::AccessDenied),
         }
+    }
+
+    /// Whether `receiver` may take a message off `endpoint`'s queue: it
+    /// holds the receive right there and it is the endpoint's registrant.
+    ///
+    /// The right alone is not enough. A manifest row is granted receive
+    /// on its reserved endpoints at spawn, so two live processes of one
+    /// row (a restarted service and a predecessor not yet reaped) both
+    /// hold it; only the one the record names reads the queue. That is
+    /// what "one registrant at a time" means for a reserved endpoint. An
+    /// endpoint nobody has registered has no reader.
+    pub fn verify_receive(
+        &self,
+        receiver: ProcessId,
+        endpoint: EndpointId,
+    ) -> Result<(), CapabilityError> {
+        self.lookup(receiver)?
+            .verify_access(endpoint, CapabilityRights::RECV_ONLY)?;
+        if self.endpoint_registrant(endpoint) != EndpointRegistrant::Held(receiver) {
+            return Err(CapabilityError::AccessDenied);
+        }
+        Ok(())
     }
 
     /// Grant a capability to a process
@@ -2067,7 +2234,8 @@ mod tests {
 
         assert_eq!(mgr.register_endpoint(first, endpoint, None), Ok(()));
         assert_eq!(mgr.endpoint_registrant(endpoint), EndpointRegistrant::Held(first));
-        assert!(mgr.verify_access(first, endpoint, CapabilityRights::FULL).is_ok());
+        assert!(mgr.verify_access(first, endpoint, CapabilityRights::SEND_ONLY).is_ok());
+        assert!(mgr.verify_receive(first, endpoint).is_ok());
 
         // The takeover: a second process registering the same endpoint.
         assert_eq!(
@@ -2202,6 +2370,195 @@ mod tests {
         assert_eq!(mgr.endpoint_registrant(EndpointId(0)), EndpointRegistrant::Free);
         assert_eq!(mgr.get_capabilities(first).unwrap().capability_count(), 0);
         assert_eq!(mgr.sender_endpoint(first, None), Ok(FromEndpoint::NONE));
+    }
+
+    // ========================================================================
+    // What a registration grants, and who may read a queue.
+    // ========================================================================
+
+    const DELEGATE_ONLY: CapabilityRights =
+        CapabilityRights { send: false, receive: false, delegate: true, revoke: false };
+    const REVOKE_ONLY: CapabilityRights =
+        CapabilityRights { send: false, receive: false, delegate: false, revoke: true };
+
+    #[test]
+    fn test_registration_grants_send_and_receive_only() {
+        // It used to grant every right: a process that registered an
+        // endpoint could delegate it to any other process and revoke
+        // other holders' capabilities on it, with no manifest row saying so.
+        let (mut mgr, first, second) = registration_fixture();
+        let endpoint = EndpointId(40);
+        assert_eq!(mgr.register_endpoint(first, endpoint, None), Ok(()));
+
+        assert!(mgr.verify_access(first, endpoint, CapabilityRights::SEND_ONLY).is_ok());
+        assert!(mgr.verify_access(first, endpoint, CapabilityRights::RECV_ONLY).is_ok());
+        assert!(mgr.verify_access(first, endpoint, DELEGATE_ONLY).is_err());
+        assert!(mgr.verify_access(first, endpoint, REVOKE_ONLY).is_err());
+        assert!(mgr.verify_access(first, endpoint, CapabilityRights::FULL).is_err());
+
+        // What the missing rights were for: neither works now.
+        assert!(mgr
+            .delegate_capability(first, second, endpoint, CapabilityRights::SEND_ONLY)
+            .is_err());
+        assert!(mgr.verify_access(second, endpoint, CapabilityRights::SEND_ONLY).is_err());
+        mgr.grant_capability(second, endpoint, CapabilityRights::SEND_ONLY).unwrap();
+        assert!(mgr.revoke(second, endpoint, first).is_err());
+        assert!(mgr.verify_access(second, endpoint, CapabilityRights::SEND_ONLY).is_ok());
+    }
+
+    #[test]
+    fn test_registration_keeps_rights_already_held() {
+        // A manifest row's grants are installed at spawn, before the
+        // process registers anything. Registering must add to them, not
+        // replace them: `grant` overwrites an entry's rights.
+        let (mut mgr, first, _second) = registration_fixture();
+
+        // Receive only (a reserved endpoint's row grant): send is added.
+        mgr.grant_capability(first, EndpointId(40), CapabilityRights::RECV_ONLY).unwrap();
+        assert_eq!(mgr.register_endpoint(first, EndpointId(40), None), Ok(()));
+        assert!(mgr.verify_access(first, EndpointId(40), CapabilityRights::SEND_ONLY).is_ok());
+        assert!(mgr.verify_access(first, EndpointId(40), CapabilityRights::RECV_ONLY).is_ok());
+        assert!(mgr.verify_access(first, EndpointId(40), DELEGATE_ONLY).is_err());
+        assert!(mgr.verify_access(first, EndpointId(40), REVOKE_ONLY).is_err());
+
+        // A row that declares revoke keeps it; registration adds no delegate.
+        mgr.grant_capability(first, EndpointId(41), REVOKE_ONLY).unwrap();
+        assert_eq!(mgr.register_endpoint(first, EndpointId(41), None), Ok(()));
+        assert!(mgr.verify_access(first, EndpointId(41), REVOKE_ONLY).is_ok());
+        assert!(mgr.verify_access(first, EndpointId(41), CapabilityRights::SEND_ONLY).is_ok());
+        assert!(mgr.verify_access(first, EndpointId(41), CapabilityRights::RECV_ONLY).is_ok());
+        assert!(mgr.verify_access(first, EndpointId(41), DELEGATE_ONLY).is_err());
+
+        // Every right held stays held, and registering twice changes nothing.
+        mgr.grant_capability(first, EndpointId(42), CapabilityRights::FULL).unwrap();
+        assert_eq!(mgr.register_endpoint(first, EndpointId(42), None), Ok(()));
+        assert_eq!(mgr.register_endpoint(first, EndpointId(42), None), Ok(()));
+        assert!(mgr.verify_access(first, EndpointId(42), CapabilityRights::FULL).is_ok());
+        assert_eq!(mgr.get_capabilities(first).unwrap().capability_count(), 3);
+    }
+
+    #[test]
+    fn test_receive_needs_the_right_and_the_registration() {
+        let (mut mgr, first, second) = registration_fixture();
+        let endpoint = EndpointId(40);
+
+        // The right without the registration: a row's receive grant on an
+        // endpoint the process has not registered. Nobody reads that queue.
+        mgr.grant_capability(first, endpoint, CapabilityRights::RECV_ONLY).unwrap();
+        assert_eq!(mgr.verify_receive(first, endpoint), Err(CapabilityError::AccessDenied));
+
+        assert_eq!(mgr.register_endpoint(first, endpoint, None), Ok(()));
+        assert_eq!(mgr.verify_receive(first, endpoint), Ok(()));
+
+        // Another process handed the receive right is still not the reader.
+        mgr.grant_capability(second, endpoint, CapabilityRights::FULL).unwrap();
+        assert_eq!(mgr.verify_receive(second, endpoint), Err(CapabilityError::AccessDenied));
+
+        // The registration without the right (the capability revoked
+        // after registering): refused as well.
+        mgr.revoke_capability(first, endpoint).unwrap();
+        assert_eq!(mgr.verify_receive(first, endpoint), Err(CapabilityError::AccessDenied));
+
+        // No capability at all, an id that is not an endpoint, a process
+        // that is not registered.
+        assert_eq!(mgr.verify_receive(second, EndpointId(41)), Err(CapabilityError::AccessDenied));
+        assert_eq!(
+            mgr.verify_receive(first, EndpointId(MAX_ENDPOINTS as u32)),
+            Err(CapabilityError::AccessDenied),
+        );
+        assert_eq!(
+            mgr.verify_receive(ProcessId::new(9, 0), endpoint),
+            Err(CapabilityError::ProcessNotFound),
+        );
+    }
+
+    #[test]
+    fn test_reserved_endpoint_has_one_reader_at_a_time() {
+        // Two live processes of one manifest row: a restarted service and
+        // a predecessor that is not reaped yet. Both hold the row's
+        // receive grant. Before this rule both could drain the queue.
+        let mut mgr = CapabilityManager::new_for_test();
+        let old = ProcessId::new(1, 0);
+        let new = ProcessId::new(2, 0);
+        let aid = [0x33; 32];
+        let endpoint = EndpointId(16);
+        for pid in [old, new] {
+            mgr.register_process(pid).unwrap();
+            let _ = mgr.bind_principal(pid, Principal::from_public_key(aid)).unwrap();
+            mgr.grant_capability(pid, endpoint, CapabilityRights::RECV_ONLY).unwrap();
+        }
+
+        assert_eq!(mgr.register_endpoint(old, endpoint, Some(aid)), Ok(()));
+        assert_eq!(mgr.verify_receive(old, endpoint), Ok(()));
+        assert_eq!(mgr.verify_receive(new, endpoint), Err(CapabilityError::AccessDenied));
+
+        assert_eq!(mgr.register_endpoint(new, endpoint, Some(aid)), Ok(()));
+        assert_eq!(mgr.verify_receive(new, endpoint), Ok(()));
+        assert_eq!(mgr.verify_receive(old, endpoint), Err(CapabilityError::AccessDenied));
+
+        // The predecessor's exit frees nothing of the successor's.
+        let freed = mgr.unregister_process(old).unwrap();
+        assert!(freed.is_empty());
+        assert_eq!(mgr.verify_receive(new, endpoint), Ok(()));
+    }
+
+    #[test]
+    fn test_unregister_process_returns_the_endpoints_it_freed() {
+        let (mut mgr, first, second) = registration_fixture();
+        assert_eq!(mgr.register_endpoint(first, EndpointId(40), None), Ok(()));
+        assert_eq!(mgr.register_endpoint(first, EndpointId(63), None), Ok(()));
+        assert_eq!(mgr.register_endpoint(second, EndpointId(42), None), Ok(()));
+        // A capability on an endpoint is not a registration of it.
+        mgr.grant_capability(first, EndpointId(43), CapabilityRights::FULL).unwrap();
+
+        let freed = mgr.unregister_process(first).unwrap();
+        let mut members = freed.iter();
+        assert_eq!(members.next(), Some(EndpointId(40)));
+        assert_eq!(members.next(), Some(EndpointId(63)));
+        assert_eq!(members.next(), None);
+        assert!(!freed.contains(EndpointId(42)));
+        assert!(!freed.contains(EndpointId(43)));
+
+        // A process that registered nothing frees nothing.
+        let third = ProcessId::new(3, 0);
+        mgr.register_process(third).unwrap();
+        assert!(mgr.unregister_process(third).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_endpoint_set_membership() {
+        let mut set = EndpointSet::EMPTY;
+        assert!(set.is_empty());
+        assert_eq!(set.iter().next(), None);
+
+        let last = EndpointId(MAX_ENDPOINTS as u32 - 1);
+        set.insert(EndpointId(0));
+        set.insert(EndpointId(5));
+        set.insert(last);
+        set.insert(EndpointId(5));
+        assert!(!set.is_empty());
+        assert!(set.contains(EndpointId(0)));
+        assert!(set.contains(EndpointId(5)));
+        assert!(set.contains(last));
+        assert!(!set.contains(EndpointId(4)));
+        assert_eq!(set.iter().count(), 3);
+
+        // An id that is not an endpoint is never a member, in or out.
+        let beyond = EndpointId(MAX_ENDPOINTS as u32);
+        set.insert(beyond);
+        set.insert(EndpointId(u32::MAX));
+        assert!(!set.contains(beyond));
+        assert!(!set.contains(EndpointId(u32::MAX)));
+        set.remove(beyond);
+        assert_eq!(set.iter().count(), 3);
+
+        set.remove(EndpointId(5));
+        set.remove(EndpointId(5));
+        assert!(!set.contains(EndpointId(5)));
+        set.remove(EndpointId(0));
+        set.remove(last);
+        assert!(set.is_empty());
+        assert_eq!(set, EndpointSet::EMPTY);
     }
 
     // ========================================================================

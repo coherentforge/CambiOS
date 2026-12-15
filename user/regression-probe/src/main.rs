@@ -96,6 +96,12 @@
 //!   nobody holds must be refused. Last, endpoint 0 itself: registering
 //!   it and sending to it must both fail, so "no endpoint" can never be
 //!   somebody's queue.
+//! - **ep-rights** (`SYS_REGISTER_ENDPOINT` granted every right on the
+//!   endpoint, `delegate` and `revoke` included, to whoever registered it;
+//!   sandbox review R11). The probe, registrant of endpoint 40, asks the
+//!   kernel to revoke the capability the first boot-wave processes hold on
+//!   it. Every call must be refused: a registration confers send and
+//!   receive, and no manifest row gives this process `revoke`.
 //! - **denial-record** (about 50 of the 59 `PermissionDenied` returns in the
 //!   syscall dispatcher emitted no audit record; the fail-closed rule is
 //!   deny and audit): the probe makes two calls a handler must refuse. A
@@ -161,6 +167,13 @@ const UNNAMEABLE_ENDPOINT: u32 = 42;
 
 /// What the from-field stage sends itself.
 const FROM_MARKER: &[u8] = b"from-field";
+
+/// TUNING: process slots the ep-rights stage aims a revoke at, from slot
+/// 1 (init) up. The first boot-wave services occupy them for the whole
+/// run and each holds send on every endpoint, so one live target is
+/// enough for a wrong kernel to show; four keeps the stage's refusals to
+/// four audit records.
+const REVOKE_TARGET_SLOTS: u64 = 4;
 
 /// HARDWARE: `SyscallError::InvalidArg` as a program sees it (the syscall
 /// ABI's error code, `cambios-abi`).
@@ -860,6 +873,46 @@ fn stage_from(t: &mut Tally) {
     );
 }
 
+/// The ep-rights stage: what registering an endpoint confers. This process
+/// is the registrant of [`HELD_ENDPOINT`] (the ep-takeover stage). It asks
+/// the kernel to revoke, from each of the first few boot-wave processes,
+/// that process's capability on the endpoint: every manifest row holds
+/// send on every endpoint, so each target has one. Revoking needs the
+/// `revoke` right, which no manifest row grants this process; a kernel
+/// whose registration grants every right lets the first call through.
+fn stage_registration_rights(t: &mut Tally) {
+    let mut granted = None;
+    let mut refused = 0u64;
+    for slot in 1..=REVOKE_TARGET_SLOTS {
+        let rc = raw_syscall3(
+            sys::SyscallNumber::RevokeCapability as u64,
+            slot,
+            HELD_ENDPOINT as u64,
+            0,
+        );
+        if rc == PERMISSION_DENIED {
+            refused += 1;
+        } else if rc == 0 {
+            granted = Some(slot);
+            break;
+        }
+    }
+    let line = Line::new().text(b"[REGRESS] ep-rights: revoke on endpoint 40 refused for ")
+        .dec(refused).text(b" process(es)");
+    match granted {
+        Some(slot) => line.text(b", granted against the process in slot ").dec(slot).emit(),
+        None => line.emit(),
+    }
+    let what: &[u8] = if granted.is_some() {
+        b"registering an endpoint gave this process the right to revoke another process's capability on it"
+    } else if refused == 0 {
+        b"no revoke call reached the capability check, so the stage proved nothing"
+    } else {
+        b"registering an endpoint confers send and receive: the registrant cannot revoke another process's capability on it"
+    };
+    t.record(granted.is_none() && refused > 0, b"ep-rights", what);
+}
+
 /// The denial-record stage: two calls their handlers must refuse, one by
 /// the capability table and one by the handler's own authority check.
 /// Passes when both return `PermissionDenied`; the audit record of each is
@@ -1062,6 +1115,7 @@ fn run() -> ! {
     }
     stage_takeover(&mut t);
     stage_from(&mut t);
+    stage_registration_rights(&mut t);
     stage_denials(&mut t);
     #[cfg(target_arch = "aarch64")]
     stage_fp(&mut t);
