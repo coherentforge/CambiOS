@@ -64,7 +64,7 @@ void sys_exit(int exit_code);
 Send data through an IPC endpoint. The kernel reads the user buffer via page-table walk, builds an IPC `Message` with `sender_principal` stamped by the kernel (unforgeable), and enqueues it after capability + interceptor checks.
 
 ```
-ssize_t sys_write(uint32_t endpoint_id, const void *buffer, size_t len);
+ssize_t sys_write(uint32_t endpoint_id, const void *buffer, size_t len, uint32_t from);
 ```
 
 | Arg | Register (x86/arm) | Description |
@@ -72,10 +72,13 @@ ssize_t sys_write(uint32_t endpoint_id, const void *buffer, size_t len);
 | endpoint_id | RDI / x0 | Target endpoint ID |
 | buffer | RSI / x1 | Pointer to data to send |
 | len | RDX / x2 | Bytes to send (max 256) |
+| from | R10 / x3 | Which of the caller's own registered endpoints the receiver should answer; 0 selects the first one it registered |
+
+The kernel writes the message's `from` field, never the caller: the endpoint named in `from` if the caller is its registrant, else the caller's first registered endpoint, else 0. A receiver that answers `from` therefore reaches the sender or nobody. Endpoint 0 means "no endpoint": it cannot be registered or sent to.
 
 **Returns:** Bytes written on success.
 
-**Errors:** `PermissionDenied` (no SEND capability), `InvalidArg` (bad buffer/len)
+**Errors:** `PermissionDenied` (no SEND capability on `endpoint_id`, or `from` names an endpoint the caller is not the registrant of), `InvalidArg` (bad buffer/len, `from` is not an endpoint id, or `endpoint_id` is 0)
 
 ---
 

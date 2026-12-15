@@ -175,6 +175,12 @@ pub struct ProcessCapabilities {
     /// there is no userspace binding syscall. Once bound, cannot be
     /// rebound without explicit unbind (prevents identity theft).
     principal: Option<Principal>,
+    /// The first endpoint this process registered: the `from` of its
+    /// messages when it names none (ADR-005 § 1). `None` until its first
+    /// granted registration. Read only through
+    /// [`CapabilityManager::sender_endpoint`], which also checks that the
+    /// process is still that endpoint's registrant.
+    first_endpoint: Option<EndpointId>,
     /// System capability: can this process create new processes?
     /// ADR-008 § Migration Path. Checked at process-creation call sites
     /// before invoking `ProcessTable::create_process`.
@@ -231,6 +237,7 @@ impl ProcessCapabilities {
             capabilities: [None; MAX_CAPS_PER_PROCESS],
             count: 0,
             principal: None,
+            first_endpoint: None,
             create_process: false,
             create_channel: false,
             legacy_port_io: false,
@@ -482,12 +489,46 @@ pub enum EndpointRegistrant {
     Held(ProcessId),
 }
 
+/// The `from` field of a message a process sends: one of the sender's own
+/// registered endpoints, or none.
+///
+/// The field is private and the only constructor besides [`Self::NONE`]
+/// is [`CapabilityManager::sender_endpoint`], which returns an endpoint
+/// only when the sender is its registrant. So a message built from this
+/// value never names an endpoint its sender does not hold: a receiver
+/// that answers `from` reaches the sender or nobody.
+///
+/// Endpoint 0 is the encoding of "none" on the wire. No process can
+/// register it ([`RegistrationError::SentinelEndpoint`]), so the two
+/// meanings cannot collide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FromEndpoint(EndpointId);
+
+impl FromEndpoint {
+    /// The sender has no endpoint to be answered on.
+    pub const NONE: Self = FromEndpoint(EndpointId(0));
+
+    /// The value written into the message.
+    pub fn endpoint(self) -> EndpointId {
+        self.0
+    }
+
+    /// True when there is no endpoint to answer.
+    pub fn is_none(self) -> bool {
+        self.0 == Self::NONE.0
+    }
+}
+
 /// Why [`CapabilityManager::register_endpoint`] refused. Every variant is
 /// a denial: the caller received no capability and no record changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistrationError {
     /// The endpoint id is not below `MAX_ENDPOINTS`.
     EndpointOutOfRange,
+    /// Endpoint 0: the value a message's `from` carries when its sender
+    /// has no endpoint ([`FromEndpoint::NONE`]). Nobody may hold it, or a
+    /// reply to "nobody" would be delivered to somebody.
+    SentinelEndpoint,
     /// The manifest reserves the endpoint for an AID that is not the
     /// caller's (or the caller has no Principal bound).
     NotReservationOwner,
@@ -667,6 +708,9 @@ impl CapabilityManager {
         endpoint: EndpointId,
         reserved_for: Option<[u8; 32]>,
     ) -> Result<(), RegistrationError> {
+        if endpoint == FromEndpoint::NONE.endpoint() {
+            return Err(RegistrationError::SentinelEndpoint);
+        }
         let index = endpoint.0 as usize;
         let Some(record) = self.registrants.get(index).copied() else {
             return Err(RegistrationError::EndpointOutOfRange);
@@ -690,8 +734,14 @@ impl CapabilityManager {
                 }
             },
         }
-        self.grant_capability(process_id, endpoint, CapabilityRights::FULL)
+        let caps = self.lookup_mut(process_id).map_err(RegistrationError::Capability)?;
+        caps.grant(endpoint, CapabilityRights::FULL)
             .map_err(RegistrationError::Capability)?;
+        // The first registration names the endpoint this process is
+        // answered on by default; later ones leave it alone.
+        if caps.first_endpoint.is_none() {
+            caps.first_endpoint = Some(endpoint);
+        }
         self.registrants[index] = EndpointRegistrant::Held(process_id);
         Ok(())
     }
@@ -703,6 +753,43 @@ impl CapabilityManager {
             .get(endpoint.0 as usize)
             .copied()
             .unwrap_or(EndpointRegistrant::Free)
+    }
+
+    /// The `from` of a message `sender` is about to send.
+    ///
+    /// `named` is the endpoint the sender asked to be answered on
+    /// (`SYS_WRITE`'s fourth argument): it is accepted only when the
+    /// sender is that endpoint's registrant, and refused otherwise
+    /// (`AccessDenied`), so a process cannot have replies delivered to a
+    /// queue it does not hold. With `None` the answer is the first
+    /// endpoint the sender registered, if it is still the registrant, and
+    /// otherwise [`FromEndpoint::NONE`]: a sender with no endpoint has no
+    /// reply path, and says so.
+    ///
+    /// Before 2026-12-15 the fallback was the sender's process slot, a
+    /// number in the endpoint namespace that usually belonged to another
+    /// service (sandbox review R10).
+    pub fn sender_endpoint(
+        &self,
+        sender: ProcessId,
+        named: Option<EndpointId>,
+    ) -> Result<FromEndpoint, CapabilityError> {
+        let caps = self.lookup(sender)?;
+        let candidate = match named {
+            Some(endpoint) => endpoint,
+            None => match caps.first_endpoint {
+                Some(endpoint) => endpoint,
+                None => return Ok(FromEndpoint::NONE),
+            },
+        };
+        let held = self.endpoint_registrant(candidate) == EndpointRegistrant::Held(sender);
+        match (held, named) {
+            (true, _) => Ok(FromEndpoint(candidate)),
+            // The default endpoint was taken over by a later process of
+            // the same manifest row: no reply path, not an error.
+            (false, None) => Ok(FromEndpoint::NONE),
+            (false, Some(_)) => Err(CapabilityError::AccessDenied),
+        }
     }
 
     /// Grant a capability to a process
@@ -2095,5 +2182,146 @@ mod tests {
             Err(RegistrationError::Capability(CapabilityError::CapabilityFull)),
         );
         assert_eq!(mgr.endpoint_registrant(EndpointId(40)), EndpointRegistrant::Free);
+    }
+
+    #[test]
+    fn test_register_endpoint_zero_is_refused() {
+        // Endpoint 0 is what `from` carries when the sender has no
+        // endpoint. If a process could hold it, an answer to "nobody"
+        // would land in that process's queue.
+        let (mut mgr, first, _second) = registration_fixture();
+        assert_eq!(
+            mgr.register_endpoint(first, EndpointId(0), None),
+            Err(RegistrationError::SentinelEndpoint),
+        );
+        // A reservation does not change that.
+        assert_eq!(
+            mgr.register_endpoint(first, EndpointId(0), Some([0x11; 32])),
+            Err(RegistrationError::SentinelEndpoint),
+        );
+        assert_eq!(mgr.endpoint_registrant(EndpointId(0)), EndpointRegistrant::Free);
+        assert_eq!(mgr.get_capabilities(first).unwrap().capability_count(), 0);
+        assert_eq!(mgr.sender_endpoint(first, None), Ok(FromEndpoint::NONE));
+    }
+
+    // ========================================================================
+    // A message's `from` — CapabilityManager::sender_endpoint().
+    // ADR-005 § 1: the sender's own endpoint, or none.
+    // ========================================================================
+
+    #[test]
+    fn test_sender_with_no_endpoint_sends_from_none() {
+        // The process slot used to stand in here. Slot 1 and endpoint 1
+        // are different things: endpoint 1 is another process's queue.
+        let (mut mgr, first, second) = registration_fixture();
+        assert_eq!(mgr.register_endpoint(second, EndpointId(1), None), Ok(()));
+
+        let from = mgr.sender_endpoint(first, None).unwrap();
+        assert!(from.is_none());
+        assert_eq!(from.endpoint(), EndpointId(0));
+        assert_ne!(from.endpoint().0, first.slot());
+    }
+
+    #[test]
+    fn test_sender_default_is_its_first_registered_endpoint() {
+        let (mut mgr, first, _second) = registration_fixture();
+        assert_eq!(mgr.register_endpoint(first, EndpointId(40), None), Ok(()));
+        assert_eq!(mgr.register_endpoint(first, EndpointId(41), None), Ok(()));
+        // Registering the first one again does not move the default.
+        assert_eq!(mgr.register_endpoint(first, EndpointId(41), None), Ok(()));
+
+        let from = mgr.sender_endpoint(first, None).unwrap();
+        assert!(!from.is_none());
+        assert_eq!(from.endpoint(), EndpointId(40));
+    }
+
+    #[test]
+    fn test_sender_may_name_any_endpoint_it_holds() {
+        let (mut mgr, first, _second) = registration_fixture();
+        assert_eq!(mgr.register_endpoint(first, EndpointId(40), None), Ok(()));
+        assert_eq!(mgr.register_endpoint(first, EndpointId(41), None), Ok(()));
+
+        let from = mgr.sender_endpoint(first, Some(EndpointId(41))).unwrap();
+        assert_eq!(from.endpoint(), EndpointId(41));
+        let from = mgr.sender_endpoint(first, Some(EndpointId(40))).unwrap();
+        assert_eq!(from.endpoint(), EndpointId(40));
+    }
+
+    #[test]
+    fn test_sender_may_not_name_an_endpoint_it_does_not_hold() {
+        let (mut mgr, first, second) = registration_fixture();
+        assert_eq!(mgr.register_endpoint(first, EndpointId(40), None), Ok(()));
+        assert_eq!(mgr.register_endpoint(second, EndpointId(42), None), Ok(()));
+
+        // Another process's endpoint: replies would land in its queue.
+        assert_eq!(
+            mgr.sender_endpoint(first, Some(EndpointId(42))),
+            Err(CapabilityError::AccessDenied),
+        );
+        // An endpoint nobody holds.
+        assert_eq!(
+            mgr.sender_endpoint(first, Some(EndpointId(43))),
+            Err(CapabilityError::AccessDenied),
+        );
+        // A capability on the endpoint is not a registration of it.
+        mgr.grant_capability(first, EndpointId(42), CapabilityRights::FULL).unwrap();
+        assert_eq!(
+            mgr.sender_endpoint(first, Some(EndpointId(42))),
+            Err(CapabilityError::AccessDenied),
+        );
+        // Out of range, and the sentinel named outright.
+        assert_eq!(
+            mgr.sender_endpoint(first, Some(EndpointId(MAX_ENDPOINTS as u32))),
+            Err(CapabilityError::AccessDenied),
+        );
+        assert_eq!(
+            mgr.sender_endpoint(first, Some(EndpointId(0))),
+            Err(CapabilityError::AccessDenied),
+        );
+    }
+
+    #[test]
+    fn test_sender_default_is_none_once_its_endpoint_is_taken_over() {
+        // A restarted service registers the reserved endpoint its
+        // predecessor still names as its default. The predecessor's
+        // messages must stop claiming that queue.
+        let mut mgr = CapabilityManager::new_for_test();
+        let old = ProcessId::new(1, 0);
+        let new = ProcessId::new(2, 0);
+        let aid = [0x33; 32];
+        for pid in [old, new] {
+            mgr.register_process(pid).unwrap();
+            let _ = mgr.bind_principal(pid, Principal::from_public_key(aid)).unwrap();
+        }
+        let endpoint = EndpointId(16);
+        assert_eq!(mgr.register_endpoint(old, endpoint, Some(aid)), Ok(()));
+        assert_eq!(mgr.sender_endpoint(old, None).unwrap().endpoint(), endpoint);
+
+        assert_eq!(mgr.register_endpoint(new, endpoint, Some(aid)), Ok(()));
+        assert_eq!(mgr.sender_endpoint(old, None), Ok(FromEndpoint::NONE));
+        assert_eq!(mgr.sender_endpoint(new, None).unwrap().endpoint(), endpoint);
+        assert_eq!(
+            mgr.sender_endpoint(old, Some(endpoint)),
+            Err(CapabilityError::AccessDenied),
+        );
+    }
+
+    #[test]
+    fn test_sender_endpoint_does_not_survive_slot_reuse() {
+        // The default lives in the capability table, which is dropped
+        // with the process: the next occupant of the slot starts with
+        // none, whatever its predecessor registered.
+        let (mut mgr, first, _second) = registration_fixture();
+        assert_eq!(mgr.register_endpoint(first, EndpointId(40), None), Ok(()));
+        mgr.unregister_process(first).unwrap();
+
+        let reborn = ProcessId::new(first.slot(), first.generation() + 1);
+        mgr.register_process(reborn).unwrap();
+        assert_eq!(mgr.sender_endpoint(reborn, None), Ok(FromEndpoint::NONE));
+        // The stale id resolves to nothing.
+        assert_eq!(
+            mgr.sender_endpoint(first, None),
+            Err(CapabilityError::ProcessNotFound),
+        );
     }
 }

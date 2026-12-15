@@ -253,6 +253,15 @@ If a row would conflate two values (e.g. "Tested at the unit level but Proven at
 | Gap          | A scan of source text, not a proof. It shows no handler builds the error without a helper; it does not show every path that should refuse reaches one. A handler that answers a refusal with another error (`InvalidArg`, `EndpointNotFound`) writes no record and the test does not see it. `audit::emit` is compiled out of host tests, so the host test observes no record; the ring-3 stage observes two of the sites. The record is staged per CPU and can be dropped when the staging ring is full (ADR-007; `AuditInfo` reports the drop count). `spawn_load_error`'s record is the loader's and this row does not check it. Refusals made below the dispatcher reach it as an error it maps (`IpcError::PermissionDenied`, `ChannelError::PermissionDenied`); a new error variant that means refusal has to be mapped to a helper by hand. |
 | Cited where  | [ADR-007](../docs/adr/007-capability-revocation-and-telemetry.md) (the audit taxonomy: which layer refused), CLAUDE.md § Formal Verification (enforcement fails closed: deny and audit), `.claude/rules/syscalls.md` § Refusals |
 
+## C-22: A message's `from` is one of the sender's own registered endpoints or zero, and zero is nobody's endpoint
+
+| Layer        | 2 |
+| Status       | Proven |
+| Backing      | `verification/capability-proofs::{proof_from_is_the_senders_own_endpoint_or_none, proof_endpoint_zero_is_never_registered}`; host tests `src/ipc/capability.rs::tests::{test_sender_*, test_register_endpoint_zero_is_refused}` and `src/ipc/mod.rs::tests::{test_send_with_capability_writes_the_from_it_is_given, test_send_with_capability_refuses_endpoint_zero}`; from ring 3, the `from-unregistered`, `from-named` and `ep-zero` stages of `user/regression-probe` (`make run-regress`) |
+| Bound        | 4-slot `CapabilityManager`. Two processes each hold one endpoint (any two distinct ids in the proof crate's 8-record table); the sender also holds a capability with any rights on the other's. Naming no endpoint answers the sender's own; naming any `u32` answers that endpoint only when the sender is its registrant and is `AccessDenied` otherwise, whatever capability it holds there; a process that has registered nothing gets zero. Endpoint 0: for no reservation, for a reservation of the caller's own AID and for any other AID, the registration is `SentinelEndpoint`, the record stays `Free` and the caller holds no right on 0. From ring 3: a child that has registered nothing sends with `from = 0`; a named endpoint the caller does not hold is refused; a registration of 0 and a send to 0 are refused. Against the kernel before the fix the same stages failed: the child's `from` was 18, the number of its process slot and of the shell's endpoint (issue #18). |
+| Gap          | The proof is of `CapabilityManager::sender_endpoint`. That `handle_write` passes its answer, and nothing else, to the message is by reading and by the host test on `send_message_with_capability`; the kernel's own sends write a `from` of the kernel's choosing and are outside the statement. The default is the *first* endpoint a process registered, which for a service that calls another service is its command endpoint: such a service has to name a second endpoint, and nothing checks that it does. A receiver that ignores `from` and answers a number carried in the payload is outside the statement too (the compositor's `CreateWindow.reply_endpoint` is one). |
+| Cited where  | [ADR-005](../docs/adr/005-ipc-primitives-control-and-bulk.md) § 1, `src/ipc/capability.rs::CapabilityManager::sender_endpoint`, `.claude/rules/syscalls.md` § Write |
+
 ---
 
 # Status summary
@@ -261,11 +270,11 @@ As of 2026-12-15:
 
 | Status | Layer 1 | Layer 2 | Layer 3 | Total |
 | --- | --- | --- | --- | --- |
-| Proven | 0 | 10 | 0 | 10 |
+| Proven | 0 | 11 | 0 | 11 |
 | Tested | 1 | 3 | 0 | 4 |
 | Asserted | 1 | 0 | 0 | 1 |
 | Aspirational | 0 | 4 | 2 | 6 |
-| **Total** | **2** | **17** | **2** | **21** |
+| **Total** | **2** | **18** | **2** | **22** |
 
 The shape is what it should be at this stage: most of the load-bearing safety properties (parsers, allocator, capability manager, user-slice validators) have proof backing; the cross-module identity / authorization properties are honestly Aspirational with a concrete pivot plan; the meaning-claims are Aspirational by their nature and the doc explicitly says so. The two weak-memory TLB-shootdown ordering invariants (C-16, C-17) are a third honest-Aspirational kind: the barrier/fence is provably emitted (disassembly) but the only witness QEMU can give is no-regression, so real weakly-ordered SMP hardware or a litmus/Kani model is the path to a stronger status.
 

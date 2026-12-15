@@ -425,8 +425,8 @@ fn main() {
         for &ep in &svc.endpoints {
             if ep == 0 || ep == registry.init.endpoint {
                 eprintln!(
-                    "service '{}' reserves endpoint {} (0 is the REPLY_ENDPOINT \
-                     sentinel; {} is init's)",
+                    "service '{}' reserves endpoint {} (0 means \"no endpoint\" \
+                     in a message's from field; {} is init's)",
                     svc.name, ep, registry.init.endpoint
                 );
                 exit(1);

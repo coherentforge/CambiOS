@@ -66,8 +66,8 @@ use zeroize::Zeroize;
 
 /// Reply endpoint registered by `fde-mount`. Picked from the next
 /// available slot after usb-host (31). Used as the caller's reply
-/// queue for all libsys IPC wrappers + `SYS_REGISTER_ENDPOINT`'s
-/// reply-endpoint registry.
+/// queue for all libsys IPC wrappers: registered first, so it is the
+/// `from` the kernel writes on this process's requests.
 const FDE_MOUNT_ENDPOINT: u32 = 32;
 
 /// HARDWARE: the `SYS_READ_VOLUME_HEADER` syscall reads LBA 0..=3

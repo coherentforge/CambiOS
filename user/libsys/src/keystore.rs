@@ -720,10 +720,9 @@ pub fn decode_attest_response(buf: &[u8], out: &mut [u8]) -> Result<usize, PivEr
 // **Caller contract:** the caller MUST have called
 // `sys::register_endpoint(reply_endpoint)` before invoking any of
 // these. The reply endpoint is the queue the wrapper drains for the
-// response — typically the caller's first registered endpoint, also
-// reflected in the kernel's `REPLY_ENDPOINT` table per CLAUDE.md §
-// "IPC reply-endpoint registry". Different callers should not share
-// a reply endpoint (cross-talk hazard).
+// response — typically the caller's first registered endpoint, which
+// is what the kernel writes as `from` on the request. Different
+// callers should not share a reply endpoint (cross-talk hazard).
 //
 // **Threading:** these block. A service-loop process cannot call them
 // from the same task that is `recv_verified`-ing on the same endpoint

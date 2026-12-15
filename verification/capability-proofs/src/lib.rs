@@ -680,8 +680,9 @@ mod proofs {
         mgr.register_process(first).unwrap();
         mgr.register_process(second).unwrap();
 
+        // Endpoint 0 is nobody's (`proof_endpoint_zero_is_never_registered`).
         let id: u32 = kani::any();
-        kani::assume((id as usize) < MAX_ENDPOINTS);
+        kani::assume(id != 0 && (id as usize) < MAX_ENDPOINTS);
         let endpoint = EndpointId(id);
 
         assert!(mgr.register_endpoint(first, endpoint, None).is_ok());
@@ -718,9 +719,9 @@ mod proofs {
         let a: u32 = kani::any();
         let b: u32 = kani::any();
         let c: u32 = kani::any();
-        kani::assume((a as usize) < MAX_ENDPOINTS);
-        kani::assume((b as usize) < MAX_ENDPOINTS);
-        kani::assume((c as usize) < MAX_ENDPOINTS);
+        kani::assume(a != 0 && (a as usize) < MAX_ENDPOINTS);
+        kani::assume(b != 0 && (b as usize) < MAX_ENDPOINTS);
+        kani::assume(c != 0 && (c as usize) < MAX_ENDPOINTS);
         kani::assume(c != a && c != b);
         assert!(mgr.register_endpoint(leaving, EndpointId(a), None).is_ok());
         assert!(mgr.register_endpoint(leaving, EndpointId(b), None).is_ok());
@@ -776,6 +777,105 @@ mod proofs {
             assert!(mgr.endpoint_registrant(endpoint) == EndpointRegistrant::Free);
             assert!(mgr.verify_access(caller, endpoint, CapabilityRights::RECV_ONLY).is_err());
         }
+    }
+
+    // ========================================================================
+    // Tier D — a message's `from` (`sender_endpoint`)
+    //
+    // ADR-005 § 1: the kernel writes `from`, and it is one of the sender's
+    // own registered endpoints or none.
+    // ========================================================================
+
+    /// C-22 — endpoint 0 is never registered. For every reservation (none,
+    /// or any AID, the caller's own included) the registration is
+    /// `Err(SentinelEndpoint)`, the caller holds no right on endpoint 0
+    /// and the record stays `Free`. 0 is what `from` carries when a
+    /// sender has no endpoint, so it must be nobody's queue.
+    ///
+    /// Unwind covers: the `make_manager` init loop (2 iterations); the
+    /// refusal returns before any AID comparison.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn proof_endpoint_zero_is_never_registered() {
+        let mut mgr = make_manager(2);
+        let caller = ProcessId::new(1, 0);
+        mgr.register_process(caller).unwrap();
+        let caller_aid = [0x5A_u8; 32];
+        assert!(mgr.bind_principal(caller, super::ipc::Principal::from_aid(caller_aid)).is_ok());
+
+        let reservation: Option<[u8; 32]> = if kani::any() {
+            if kani::any() { Some(caller_aid) } else { Some(kani::any()) }
+        } else {
+            None
+        };
+        assert!(matches!(
+            mgr.register_endpoint(caller, EndpointId(0), reservation),
+            Err(RegistrationError::SentinelEndpoint)
+        ));
+        assert!(mgr.endpoint_registrant(EndpointId(0)) == EndpointRegistrant::Free);
+        let any_right = any_rights();
+        kani::assume(any_right.send || any_right.receive || any_right.delegate || any_right.revoke);
+        assert!(mgr.verify_access(caller, EndpointId(0), any_right).is_err());
+    }
+
+    /// C-22 — the `from` of a message is one of the sender's own
+    /// registered endpoints, or none. Two processes each hold one
+    /// endpoint (any two distinct ids); the sender also holds a
+    /// capability with any rights on the other's. For every endpoint the
+    /// sender may name, and for naming none:
+    ///
+    /// - an `Ok` answer is `NONE` or an endpoint whose registrant is the
+    ///   sender, and it is never the other process's endpoint;
+    /// - naming none answers the sender's own endpoint;
+    /// - naming an endpoint the sender is not the registrant of is
+    ///   `Err(AccessDenied)`, whatever capability it holds there;
+    /// - a process that has registered nothing gets `NONE`.
+    ///
+    /// Unwind covers: the `make_manager` init loop (3 iterations) and
+    /// the capability scans (at most two capabilities).
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_from_is_the_senders_own_endpoint_or_none() {
+        let mut mgr = make_manager(4);
+        let sender = ProcessId::new(1, 0);
+        let other = ProcessId::new(2, 0);
+        let bare = ProcessId::new(3, 0);
+        mgr.register_process(sender).unwrap();
+        mgr.register_process(other).unwrap();
+        mgr.register_process(bare).unwrap();
+
+        let own: u32 = kani::any();
+        let theirs: u32 = kani::any();
+        kani::assume(own != 0 && (own as usize) < MAX_ENDPOINTS);
+        kani::assume(theirs != 0 && (theirs as usize) < MAX_ENDPOINTS);
+        kani::assume(own != theirs);
+        assert!(mgr.register_endpoint(sender, EndpointId(own), None).is_ok());
+        assert!(mgr.register_endpoint(other, EndpointId(theirs), None).is_ok());
+        // A capability on an endpoint is not a registration of it.
+        mgr.grant_capability(sender, EndpointId(theirs), any_rights()).unwrap();
+
+        // Naming none: the sender's own endpoint.
+        let default = mgr.sender_endpoint(sender, None);
+        assert!(matches!(default, Ok(from) if from.endpoint() == EndpointId(own)));
+
+        // Naming any endpoint id at all.
+        let named = EndpointId(kani::any());
+        match mgr.sender_endpoint(sender, Some(named)) {
+            Ok(from) => {
+                assert!(named == EndpointId(own));
+                assert!(from.endpoint() == named);
+                assert!(mgr.endpoint_registrant(from.endpoint()) == EndpointRegistrant::Held(sender));
+                assert!(!from.is_none());
+            }
+            Err(e) => {
+                assert!(named != EndpointId(own));
+                assert!(matches!(e, CapabilityError::AccessDenied));
+            }
+        }
+
+        // A process with no endpoint has no reply path, and says so.
+        let none = mgr.sender_endpoint(bare, None);
+        assert!(matches!(none, Ok(from) if from.is_none() && from.endpoint() == EndpointId(0)));
     }
 
     // ------------------------------------------------------------------------

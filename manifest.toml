@@ -10,8 +10,8 @@
 # HERE, and client const tables (libsys / libfs-proto / libgui-proto /
 # libscanout) must agree until they are generated from this file.
 #
-# Endpoint map (kernel MAX_ENDPOINTS = 64; 0 = REPLY_ENDPOINT sentinel,
-# unusable; 1 = init):
+# Endpoint map (kernel MAX_ENDPOINTS = 64; 0 = "no endpoint" in a
+# message's from field, unusable; 1 = init):
 #   15 terminal-window   24/25/26 block driver (virtio-blk | nvme) client/
 #   16 fs-service                               kernel-reply/kernel-cmd
 #   17 key-store-service               27 scanout driver
@@ -26,6 +26,8 @@
 #   29 hello-window
 #   40 held by no row on purpose: regression-probe's ep-takeover stage
 #      registers it as an unreserved (first-come) endpoint
+#   41, 42 held by no row and registered by nobody, on purpose: the
+#      probe's denial-record and from-named stages must be refused there
 # Apps (games, hello-window) are manifest entries with
 # `lifetime = "on-demand"` (ADR-018 step 9): init does NOT spawn them;
 # any CreateProcess holder (shell, terminal-window) spawns them by

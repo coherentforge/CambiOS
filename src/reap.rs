@@ -272,20 +272,12 @@ pub fn reap_process(
         }
     }
 
-    // Clear this pid slot's reply-endpoint registration. REPLY_ENDPOINT
-    // is set by register_endpoint via compare_exchange(0, ep), which
-    // silently fails if a stale non-zero remains from a previous
-    // process in this slot. The new process then has handle_write
-    // stamp outgoing messages with the OLD process's reply endpoint,
-    // so replies route to a queue nobody reads -- the new process
-    // blocks forever on recv. Observable symptom before this fix:
-    // game B after game A in the same pid slot rendered nothing and
-    // was completely unresponsive (Ctrl+Q dead) because Client::open
-    // never received Welcome.
-    let slot = process_id.slot() as usize;
-    if slot < crate::REPLY_ENDPOINT.len() {
-        crate::REPLY_ENDPOINT[slot].store(0, core::sync::atomic::Ordering::Release);
-    }
+    // The endpoint this process's messages named as `from` went with its
+    // capability table above (`ProcessCapabilities::first_endpoint`): the
+    // next process in this slot starts with none. It used to be a
+    // separate per-slot static that this path had to remember to clear;
+    // when it did not, game B after game A in the same slot sent with A's
+    // reply endpoint and never received the compositor's Welcome.
 
 
     // Revoke all channels the exiting process is

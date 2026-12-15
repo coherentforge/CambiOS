@@ -328,8 +328,38 @@ pub fn get_principal(out: &mut [u8; 32]) -> i64 {
 }
 
 /// Send IPC message (Write syscall).
+///
+/// The receiver sees this process's first registered endpoint as the
+/// message's `from`, or 0 when it has registered none. The fourth
+/// argument is passed as 0 explicitly: the kernel reads it as the
+/// endpoint to be answered on, and a register left as it was would be
+/// taken for one.
 pub fn write(endpoint: u32, buf: &[u8]) -> i64 {
-    syscall_raw3(SyscallNumber::Write as u64, endpoint as u64, buf.as_ptr() as u64, buf.len() as u64)
+    syscall_raw4(
+        SyscallNumber::Write as u64,
+        endpoint as u64,
+        buf.as_ptr() as u64,
+        buf.len() as u64,
+        0,
+    )
+}
+
+/// Send IPC message, naming which of this process's own endpoints the
+/// receiver should answer (`from`). The kernel accepts `from` only if
+/// this process is its registrant and refuses the send otherwise
+/// (`PermissionDenied`); the kernel, not the caller, writes the field.
+///
+/// A service that calls other services registers a second endpoint for
+/// their answers and names it here, so that what it is given the right to
+/// be answered on is not its command endpoint (ADR-005 § 1).
+pub fn write_from(endpoint: u32, from: u32, buf: &[u8]) -> i64 {
+    syscall_raw4(
+        SyscallNumber::Write as u64,
+        endpoint as u64,
+        buf.as_ptr() as u64,
+        buf.len() as u64,
+        from as u64,
+    )
 }
 
 /// Receive IPC message with sender identity (blocking).

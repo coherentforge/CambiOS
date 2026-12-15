@@ -824,14 +824,28 @@ impl IpcManager {
     /// Principal is refused (`PermissionDenied`): there is no anonymous
     /// message to send. The syscall identity gate already refuses such a
     /// caller before it gets here; this is the same rule, held by the type.
+    ///
+    /// `from` is a [`capability::FromEndpoint`], which only
+    /// `CapabilityManager::sender_endpoint` produces: the message names
+    /// one of the sender's own registered endpoints or none.
+    ///
+    /// Endpoint 0 is not a destination (`EndpointNotFound`): it is what
+    /// `from` carries when a sender has no endpoint, nobody can register
+    /// it, and so nothing sent there could ever be received. A service
+    /// that answers a message whose `from` is 0 is told there is nobody
+    /// to answer.
     pub fn send_message_with_capability(
         &mut self,
         from_process: ProcessId,
         endpoint: EndpointId,
-        from: EndpointId,
+        from: capability::FromEndpoint,
         payload: &[u8],
         cap_mgr: &capability::CapabilityManager,
     ) -> Result<(), IpcError> {
+        if endpoint == capability::FromEndpoint::NONE.endpoint() {
+            return Err(IpcError::EndpointNotFound);
+        }
+
         // Layer 1: Capability check
         cap_mgr
             .verify_access(from_process, endpoint, CapabilityRights::SEND_ONLY)
@@ -841,7 +855,7 @@ impl IpcManager {
         let sender = cap_mgr
             .get_principal(from_process)
             .map_err(|_| IpcError::PermissionDenied)?;
-        let mut msg = Message::new(from, endpoint, sender);
+        let mut msg = Message::new(from.endpoint(), endpoint, sender);
         msg.set_payload(payload)?;
 
         // Layer 2: Interceptor check (defense-in-depth)
@@ -1488,7 +1502,7 @@ mod tests {
         let _bound = cap_mgr.bind_principal(proc_id, principal).unwrap();
 
         // Send a message through the capability-checked path
-        mgr.send_message_with_capability(proc_id, endpoint, EndpointId(0), b"x", &cap_mgr)
+        mgr.send_message_with_capability(proc_id, endpoint, capability::FromEndpoint::NONE, b"x", &cap_mgr)
             .unwrap();
 
         // Verify: the received message is stamped with the bound Principal
@@ -1510,17 +1524,78 @@ mod tests {
         let principal = Principal::from_aid([0x5A; 32]);
         cap_mgr.register_process(proc_id).unwrap();
         let _bound = cap_mgr.bind_principal(proc_id, principal).unwrap();
-        for ep in 0..MAX_ENDPOINTS as u32 {
+        // Endpoint 0 is not a destination; see the test below.
+        for ep in 1..MAX_ENDPOINTS as u32 {
             let endpoint = EndpointId(ep);
             cap_mgr.grant_capability(proc_id, endpoint, CapabilityRights::FULL).unwrap();
             // The interceptor's no-self-send rule does not apply: no
             // interceptor is installed on a test manager.
-            mgr.send_message_with_capability(proc_id, endpoint, EndpointId(0), b"x", &cap_mgr)
+            mgr.send_message_with_capability(proc_id, endpoint, capability::FromEndpoint::NONE, b"x", &cap_mgr)
                 .unwrap();
             let received = mgr.recv_message(endpoint).unwrap();
             assert_eq!(received.sender(), Sender::Process(principal), "endpoint {ep}");
             assert_ne!(received.sender().wire(), cambios_abi::KERNEL_ORIGIN_SENDER);
         }
+    }
+
+    #[test]
+    fn test_send_with_capability_refuses_endpoint_zero() {
+        // 0 is what `from` carries when the sender has no endpoint. A
+        // service that answers such a message must not leave the answer
+        // in a queue nobody can ever read, even holding a capability on
+        // endpoint 0.
+        use crate::ipc::capability::CapabilityManager;
+
+        let mut mgr = IpcManager::new();
+        let mut cap_mgr = CapabilityManager::new_for_test();
+        let proc_id = ProcessId::new(1, 0);
+        cap_mgr.register_process(proc_id).unwrap();
+        let _bound = cap_mgr
+            .bind_principal(proc_id, Principal::from_aid([0x5A; 32]))
+            .unwrap();
+        cap_mgr.grant_capability(proc_id, EndpointId(0), CapabilityRights::FULL).unwrap();
+
+        assert_eq!(
+            mgr.send_message_with_capability(
+                proc_id, EndpointId(0), capability::FromEndpoint::NONE, b"x", &cap_mgr,
+            ),
+            Err(IpcError::EndpointNotFound),
+        );
+        assert!(!mgr.has_message(EndpointId(0)));
+    }
+
+    #[test]
+    fn test_send_with_capability_writes_the_from_it_is_given() {
+        // The message's `from` is the capability manager's answer and
+        // nothing else: the sender's first endpoint by default, the one it
+        // names when it holds it, 0 when it has none.
+        use crate::ipc::capability::CapabilityManager;
+
+        let mut mgr = IpcManager::new();
+        let mut cap_mgr = CapabilityManager::new_for_test();
+        let sender = ProcessId::new(7, 0);
+        let dest = EndpointId(5);
+        cap_mgr.register_process(sender).unwrap();
+        let _bound = cap_mgr
+            .bind_principal(sender, Principal::from_aid([0x5A; 32]))
+            .unwrap();
+        cap_mgr.grant_capability(sender, dest, CapabilityRights::SEND_ONLY).unwrap();
+
+        // No endpoint registered: 0, not the process slot (7).
+        let from = cap_mgr.sender_endpoint(sender, None).unwrap();
+        mgr.send_message_with_capability(sender, dest, from, b"a", &cap_mgr).unwrap();
+        assert_eq!(mgr.recv_message(dest).unwrap().from, EndpointId(0));
+
+        cap_mgr.register_endpoint(sender, EndpointId(40), None).unwrap();
+        cap_mgr.register_endpoint(sender, EndpointId(41), None).unwrap();
+
+        let from = cap_mgr.sender_endpoint(sender, None).unwrap();
+        mgr.send_message_with_capability(sender, dest, from, b"b", &cap_mgr).unwrap();
+        assert_eq!(mgr.recv_message(dest).unwrap().from, EndpointId(40));
+
+        let from = cap_mgr.sender_endpoint(sender, Some(EndpointId(41))).unwrap();
+        mgr.send_message_with_capability(sender, dest, from, b"c", &cap_mgr).unwrap();
+        assert_eq!(mgr.recv_message(dest).unwrap().from, EndpointId(41));
     }
 
     #[test]
@@ -1539,7 +1614,7 @@ mod tests {
 
         // No Principal bound: there is no anonymous message to send.
         assert_eq!(
-            mgr.send_message_with_capability(proc_id, endpoint, EndpointId(0), b"x", &cap_mgr),
+            mgr.send_message_with_capability(proc_id, endpoint, capability::FromEndpoint::NONE, b"x", &cap_mgr),
             Err(IpcError::PermissionDenied),
         );
         assert!(!mgr.has_message(endpoint));

@@ -65,8 +65,9 @@ pub const MANIFEST_USER_VADDR: u64 = 0x0100_0000;
 
 /// Default endpoint init listens on for readiness pings. The header's
 /// `init_endpoint` field carries the authoritative value (v1 build
-/// tooling always writes 1); endpoint 0 is structurally unusable —
-/// it is the kernel's `REPLY_ENDPOINT` "unset" sentinel.
+/// tooling always writes 1); endpoint 0 is structurally unusable:
+/// it is what a message's `from` carries when its sender has no
+/// endpoint, and the kernel registers it for nobody.
 pub const INIT_ENDPOINT: u32 = 1;
 
 /// First payload byte of the readiness ping a spawned service sends
@@ -435,8 +436,8 @@ pub enum ManifestError {
     /// Strings region overlaps the entries region, overflows, or
     /// exceeds the blob.
     StringsRange,
-    /// `init_endpoint` is 0 (the kernel's REPLY_ENDPOINT sentinel —
-    /// structurally unusable as a real endpoint).
+    /// `init_endpoint` is 0 (the "no endpoint" value of a message's
+    /// `from`: structurally unusable as a real endpoint).
     InitEndpointZero,
     /// A per-entry defect, with the entry index.
     Entry(u32, EntryError),

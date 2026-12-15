@@ -55,8 +55,11 @@ pub enum SyscallNumber {
     /// Terminate the calling process
     Exit = 0,
 
-    /// write(endpoint: u32, buffer: *const u8, len: usize) -> isize
-    /// Send data through an endpoint
+    /// write(endpoint: u32, buffer: *const u8, len: usize, from: u32) -> isize
+    /// Send data through an endpoint. `from` names which of the caller's
+    /// own registered endpoints the receiver should answer; 0 selects the
+    /// first one it registered. The kernel writes the message's `from`
+    /// field and refuses an endpoint the caller is not the registrant of.
     Write = 1,
 
     /// read(endpoint: u32, buffer: *mut u8, len: usize) -> isize

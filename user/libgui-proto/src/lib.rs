@@ -276,8 +276,8 @@ impl MsgTag {
 /// `reply_endpoint` is the endpoint the compositor sends the
 /// matching WelcomeClient back to. v0 single-window clients pass 0
 /// to mean "use the kernel-stamped sender endpoint" (matches the
-/// pre-z-index behavior — the kernel's `REPLY_ENDPOINT` is set on
-/// first-register and stays sticky). Multi-layer clients
+/// pre-z-index behavior: the kernel writes the client's first
+/// registered endpoint as `from`). Multi-layer clients
 /// (terminal-window's back+front) pass the layer's specific
 /// endpoint here so each handshake routes back to the matching
 /// `recv_verified` call regardless of which endpoint registered

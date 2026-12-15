@@ -411,8 +411,9 @@ use crate::keystore::KEY_STORE_ENDPOINT;
 /// `VaultStatus::Ok`.
 ///
 /// `reply_endpoint` must be an endpoint the caller has already
-/// registered via `SYS_REGISTER_ENDPOINT`. The kernel routes the
-/// vault's reply there via the `REPLY_ENDPOINT` registry.
+/// registered via `SYS_REGISTER_ENDPOINT`, and the first one it
+/// registered: the vault answers the `from` the kernel wrote on the
+/// request, which is the caller's first registered endpoint.
 pub fn vault_bind_for_spawn(
     reply_endpoint: u32,
     context: &[u8],

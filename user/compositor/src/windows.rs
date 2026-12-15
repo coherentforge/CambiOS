@@ -73,8 +73,8 @@ pub struct Window {
     /// Client Principal that created this window. Future authz
     /// (can-this-process-destroy-that-window) compares against this.
     pub owner_principal: [u8; 32],
-    /// Endpoint the compositor replies to (REPLY_ENDPOINT of the
-    /// client at CreateWindow time).
+    /// Endpoint the compositor replies to: the kernel-written `from`
+    /// of the client's CreateWindow, unless the request named another.
     pub client_endpoint: u32,
     /// Top-left position in scanout coordinates. New windows land at
     /// `(0, 0)` today; movement comes via the `DragWindowBy` wire

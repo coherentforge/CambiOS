@@ -527,7 +527,11 @@ impl SyscallDispatcher {
 
     /// SYS_WRITE: Send data through an IPC endpoint.
     ///
-    /// Args: arg1 = endpoint_id, arg2 = buffer (user vaddr), arg3 = len
+    /// Args: arg1 = endpoint_id, arg2 = buffer (user vaddr), arg3 = len,
+    /// arg4 = the caller's endpoint to be answered on, or 0 for its first
+    /// registered endpoint (ADR-005 § 1). arg4 is read for an ordinary
+    /// endpoint only; the two kernel-consumed endpoints have no receiver
+    /// that answers.
     ///
     /// Pipeline: validate args → read user buffer → create Message →
     /// capability check + interceptor check → IPC enqueue.
@@ -535,6 +539,7 @@ impl SyscallDispatcher {
         let endpoint_id = args.arg1_u32();
         let user_buf = args.arg2;
         let len = args.arg_usize(3);
+        let named_from = args.arg4;
 
         if len == 0 {
             return Ok(0);
@@ -562,7 +567,9 @@ impl SyscallDispatcher {
             }
             KernelEndpoint::BlockReply => Self::write_block_reply(ctx, endpoint_id, user_buf, len),
             KernelEndpoint::PolicyReply => Self::write_policy_reply(ctx, endpoint_id, user_buf, len),
-            KernelEndpoint::Ordinary => Self::write_ordinary(ctx, endpoint_id, user_buf, len),
+            KernelEndpoint::Ordinary => {
+                Self::write_ordinary(ctx, endpoint_id, user_buf, len, named_from)
+            }
         }
     }
 
@@ -676,24 +683,20 @@ impl SyscallDispatcher {
         endpoint_id: u32,
         user_buf: u64,
         len: usize,
+        named_from: u64,
     ) -> SyscallResult {
-        let kbuf = read_user_message(ctx, user_buf, len)?;
-
-        // Build IPC message. `from` is the sender's reply endpoint (the
-        // first endpoint they registered), so receivers can route replies
-        // via `msg.from_endpoint()`. Falls back to the process slot if
-        // the sender has never registered an endpoint.
-        let endpoint = crate::ipc::EndpointId(endpoint_id);
-        let slot = ctx.process_id.slot() as usize;
-        let reply_ep = if slot < crate::REPLY_ENDPOINT.len() {
-            crate::REPLY_ENDPOINT[slot].load(core::sync::atomic::Ordering::Acquire)
-        } else {
-            0
+        // The endpoint the caller asks to be answered on: 0 is "my first
+        // registered endpoint", anything else must be an endpoint id.
+        // Whether the caller holds it is decided below, under the
+        // capability lock.
+        let named_from = match named_from {
+            0 => None,
+            n if n < crate::ipc::MAX_ENDPOINTS as u64 => Some(crate::ipc::EndpointId(n as u32)),
+            _ => return Err(SyscallError::InvalidArg),
         };
-        let from_ep = if reply_ep != 0 { reply_ep } else { ctx.process_id.slot() };
-        // The message itself is built inside send_message_with_capability,
-        // stamped with the sender's bound Principal from the capability
-        // table.
+
+        let kbuf = read_user_message(ctx, user_buf, len)?;
+        let endpoint = crate::ipc::EndpointId(endpoint_id);
 
         // Lock ordering: IPC_MANAGER(3) → CAPABILITY_MANAGER(4)
         let mut ipc_guard = crate::IPC_MANAGER.lock();
@@ -701,6 +704,23 @@ impl SyscallDispatcher {
 
         let ipc_mgr = ipc_guard.as_mut().ok_or(SyscallError::InvalidArg)?;
         let cap_mgr = cap_guard.as_ref().ok_or_else(|| deny(ctx))?;
+
+        // `from` is the kernel's to write: one of the sender's own
+        // registered endpoints (the one it named, else its first), or
+        // none. A receiver that answers `msg.from_endpoint()` therefore
+        // reaches the sender or nobody. A named endpoint the caller does
+        // not hold is a refusal about that endpoint. The message itself
+        // is built inside send_message_with_capability, stamped with the
+        // sender's bound Principal from the capability table.
+        let from = match cap_mgr.sender_endpoint(ctx.process_id, named_from) {
+            Ok(from) => from,
+            Err(_) => {
+                return Err(match named_from {
+                    Some(named) => deny_endpoint(ctx, named),
+                    None => deny(ctx),
+                });
+            }
+        };
 
         // Distinguish security-relevant denials (capability + interceptor)
         // from operational backpressure (QueueFull). The audit ring is for
@@ -714,7 +734,7 @@ impl SyscallDispatcher {
         match ipc_mgr.send_message_with_capability(
             ctx.process_id,
             endpoint,
-            crate::ipc::EndpointId(from_ep),
+            from,
             &kbuf[..len],
             cap_mgr,
         ) {
@@ -869,8 +889,9 @@ impl SyscallDispatcher {
         };
         if registered.is_err() {
             // A squat on a reserved endpoint, a takeover of an unreserved
-            // one another process holds, or a caller with no room for the
-            // capability: each is a denial, recorded like any other. The
+            // one another process holds, endpoint 0 (the "no reply path"
+            // value, which nobody may hold), or a caller with no room for
+            // the capability: each is a denial, recorded like any other. The
             // caller holds nothing new and the endpoint's queue is not
             // touched.
             return Err(deny_endpoint(ctx, endpoint));
@@ -919,19 +940,9 @@ impl SyscallDispatcher {
             }
         }
 
-        // Record the first-registered endpoint as this process's reply
-        // endpoint. Subsequent register_endpoint calls do not overwrite
-        // it — the first one wins. Receivers use msg.from_endpoint() to
-        // route replies back to a queue the sender actually listens on.
-        let slot = ctx.process_id.slot() as usize;
-        if slot < crate::REPLY_ENDPOINT.len() {
-            let _ = crate::REPLY_ENDPOINT[slot].compare_exchange(
-                0,
-                endpoint_id,
-                core::sync::atomic::Ordering::Release,
-                core::sync::atomic::Ordering::Relaxed,
-            );
-        }
+        // The first endpoint a process registers is the one its messages
+        // name as `from` by default. `register_endpoint` recorded that
+        // above, in the capability table, with the registration itself.
 
         Ok(0)
     }

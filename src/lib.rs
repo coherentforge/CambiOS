@@ -1210,21 +1210,6 @@ pub static JOURNAL_LOCK: Spinlock<Option<fs::journal::Journal>> = Spinlock::new(
 pub static BOOT_MODULE_REGISTRY: Spinlock<boot_modules::BootModuleRegistry> =
     Spinlock::new(boot_modules::BootModuleRegistry::new());
 
-/// Per-process reply-endpoint registry. Indexed by `ProcessId::slot()`.
-/// Stores the first endpoint the process registered via `SYS_REGISTER_ENDPOINT`
-/// — this becomes the `from` field of messages the process sends, so that
-/// receivers can `sys::write(msg.from_endpoint(), reply)` back to a queue
-/// the sender is actually listening on.
-///
-/// A zero value means "not yet registered" — handle_write falls back to
-/// the process slot number in that case (same as before this registry
-/// existed, so old paths degrade gracefully).
-///
-/// SCAFFOLDING: fixed-size `[AtomicU32; 256]`. Why: matches scheduler's
-/// `MAX_TASKS = 256`. Replace when: process/task slot model changes.
-pub static REPLY_ENDPOINT: [core::sync::atomic::AtomicU32; 256] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 256];
-
 // ============================================================================
 // Policy service infrastructure (ADR-006)
 // ============================================================================

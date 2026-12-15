@@ -37,8 +37,12 @@
 //! program can then serve every hostile stage instead of one crate per
 //! instruction.
 //!
-//! Handshake: the entry macro registers [`VICTIM_ENDPOINT`] and pings init;
-//! this program writes `READY` to the probe's endpoint, then blocks on its
+//! Handshake: this program writes `UNREGISTERED` to the probe's endpoint
+//! before it has registered any endpoint of its own, so the probe can see
+//! what `from` the kernel writes for a sender that has none (0; before
+//! 2026-12-15 the sender's process slot, a number in the endpoint
+//! namespace that usually named another service). Then it registers
+//! [`VICTIM_ENDPOINT`], pings init, writes `READY`, and blocks on its
 //! own endpoint for the mode byte. The manifest row carries the `regress`
 //! profile only, so no shipping image contains this program. Anyone who can
 //! send to its endpoint chooses which fault it takes, which is all it does.
@@ -57,6 +61,10 @@ const PROBE_ENDPOINT: u32 = 59;
 
 /// What this program sends the probe once it is listening.
 const READY: &[u8] = b"victim-ready";
+
+/// What this program sends the probe before it registers an endpoint
+/// (shared with `user/regression-probe`; keep the two in step).
+const UNREGISTERED: &[u8] = b"victim-unregistered";
 
 /// ARCHITECTURAL: an endpoint no manifest row reserves, which the probe
 /// registers before it sends the `register-held` mode (shared with
@@ -265,13 +273,20 @@ const TP_REAP_PAGES: u32 = 4096;
 #[cfg(target_arch = "riscv64")]
 const TP_REAP_MIN_MAP_TICKS: u64 = 1;
 
+// No `endpoint:` here: the macro would register it before `run`, and the
+// first write below has to come from a process that has registered none.
 cambios_libsys_rt::service_main! {
     name: "REGRESS-VICTIM",
-    endpoint: VICTIM_ENDPOINT,
     main: run,
 }
 
 fn run() -> ! {
+    // The probe's from-field stage reads this message's `from`. Its
+    // result is not checked: the probe decides what a failure means.
+    let _ = sys::write(PROBE_ENDPOINT, UNREGISTERED);
+    // What the macro does for a row with an endpoint.
+    let _ = sys::register_endpoint(VICTIM_ENDPOINT);
+    cambios_libsys_rt::ready();
     if sys::write(PROBE_ENDPOINT, READY) < 0 {
         sys::print(b"[REGRESS-VICTIM] could not reach the probe\r\n");
         sys::exit(3);

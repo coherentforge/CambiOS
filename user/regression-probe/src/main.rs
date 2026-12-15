@@ -84,6 +84,18 @@
 //!   and the probe's message must still be in the queue. The control
 //!   before it checks that the first registration of an unreserved
 //!   endpoint still succeeds.
+//! - **from-unregistered**, **from-named**, **ep-zero** (the `from` of a
+//!   message, which its receiver answers, fell back to the sender's
+//!   process slot when the sender had registered no endpoint: a number in
+//!   the endpoint namespace that usually named another service; sandbox
+//!   review R10). `regress-victim` writes to the probe before it registers
+//!   anything and again after: the first message must carry 0, the second
+//!   its endpoint. The probe then sends itself messages on endpoint 40:
+//!   with no endpoint named the kernel must write its first (59); naming
+//!   40, which it holds, 40; naming `regress-victim`'s endpoint or one
+//!   nobody holds must be refused. Last, endpoint 0 itself: registering
+//!   it and sending to it must both fail, so "no endpoint" can never be
+//!   somebody's queue.
 //! - **denial-record** (about 50 of the 59 `PermissionDenied` returns in the
 //!   syscall dispatcher emitted no audit record; the fail-closed rule is
 //!   deny and audit): the probe makes two calls a handler must refuse. A
@@ -135,6 +147,24 @@ const VICTIM_ENDPOINT: u32 = 60;
 
 /// What regress-victim sends once it is listening.
 const VICTIM_READY: &[u8] = b"victim-ready";
+
+/// What regress-victim sends before it registers an endpoint (shared with
+/// `user/regress-victim`; keep the two in step).
+const VICTIM_UNREGISTERED: &[u8] = b"victim-unregistered";
+
+/// ARCHITECTURAL: an endpoint no manifest row reserves and no process
+/// registers. The from-field stage names it as the endpoint to be
+/// answered on and must be refused. Not [`UNHELD_ENDPOINT`]: the
+/// denial-record stage's required audit line names that one, and a
+/// refusal here must not be able to satisfy it.
+const UNNAMEABLE_ENDPOINT: u32 = 42;
+
+/// What the from-field stage sends itself.
+const FROM_MARKER: &[u8] = b"from-field";
+
+/// HARDWARE: `SyscallError::InvalidArg` as a program sees it (the syscall
+/// ABI's error code, `cambios-abi`).
+const INVALID_ARG: i64 = -1;
 
 /// TUNING: ticks (5 s at 100 Hz) the probe waits for regress-victim to
 /// report that it is listening before the stage fails. A spawn and the
@@ -629,9 +659,25 @@ impl VictimStart {
     }
 }
 
+/// A started regress-victim, and the `from` the kernel wrote on its two
+/// handshake messages.
+struct Victim {
+    handle: u64,
+    /// `from` of the message it sent before registering any endpoint;
+    /// `None` if that message never arrived.
+    unregistered_from: Option<u32>,
+    /// `from` of the message it sent after registering its endpoint.
+    ready_from: u32,
+}
+
 /// Spawn regress-victim, wait (bounded) for it to say it is listening and
 /// send it `mode`. Returns its task handle; the caller waits for it.
 fn start_victim(mode: u8, id: &[u8]) -> Result<u64, VictimStart> {
+    start_victim_observed(mode, id).map(|victim| victim.handle)
+}
+
+/// [`start_victim`], also reporting what the handshake messages carried.
+fn start_victim_observed(mode: u8, id: &[u8]) -> Result<Victim, VictimStart> {
     let handle = sys::spawn(b"regress-victim");
     if handle < 0 {
         Line::new().text(b"[REGRESS] ").text(id).text(b": spawn regress-victim failed rc=")
@@ -640,24 +686,27 @@ fn start_victim(mode: u8, id: &[u8]) -> Result<u64, VictimStart> {
     }
     let deadline = sys::get_time() + VICTIM_READY_TICKS;
     let mut buf = [0u8; 96];
-    let listening = loop {
+    let mut unregistered_from = None;
+    let ready_from = loop {
         if let Some(msg) = sys::try_recv_verified(PROBE_ENDPOINT, &mut buf) {
-            if msg.payload() == VICTIM_READY {
-                break true;
+            if msg.payload() == VICTIM_UNREGISTERED {
+                unregistered_from = Some(msg.from_endpoint());
+            } else if msg.payload() == VICTIM_READY {
+                break Some(msg.from_endpoint());
             }
         }
         if sys::get_time() > deadline {
-            break false;
+            break None;
         }
         sys::yield_now();
     };
-    if !listening {
+    let Some(ready_from) = ready_from else {
         return Err(VictimStart::NeverListened);
-    }
+    };
     if sys::write(VICTIM_ENDPOINT, &[mode]) < 0 {
         return Err(VictimStart::ModeNotSent);
     }
-    Ok(handle as u64)
+    Ok(Victim { handle: handle as u64, unregistered_from, ready_from })
 }
 
 /// One trap stage: start regress-victim with `mode`, wait for it to end,
@@ -720,6 +769,95 @@ fn stage_takeover(t: &mut Tally) {
         }
     };
     t.record(code == 0 && kept, id, what);
+}
+
+/// Send [`FROM_MARKER`] to [`HELD_ENDPOINT`], which this process holds,
+/// naming `named` as the endpoint to be answered on (`None`: name none),
+/// and return the `from` the kernel wrote; `None` if the send was refused
+/// or the message did not arrive.
+fn own_message_from(named: Option<u32>) -> Option<u32> {
+    let sent = match named {
+        Some(from) => sys::write_from(HELD_ENDPOINT, from, FROM_MARKER),
+        None => sys::write(HELD_ENDPOINT, FROM_MARKER),
+    };
+    if sent < 0 {
+        return None;
+    }
+    let mut buf = [0u8; 96];
+    let msg = sys::try_recv_verified(HELD_ENDPOINT, &mut buf)?;
+    (msg.payload() == FROM_MARKER).then(|| msg.from_endpoint())
+}
+
+/// The from-field stages: who decides the `from` of a message, which is
+/// the endpoint its receiver answers. Run after the ep-takeover stage,
+/// which leaves this process holding [`HELD_ENDPOINT`] as well as
+/// [`PROBE_ENDPOINT`], its first.
+fn stage_from(t: &mut Tally) {
+    // A process that has registered nothing.
+    let id: &[u8] = b"from-unregistered";
+    match start_victim_observed(MODE_REGISTER_HELD, id) {
+        Ok(victim) => {
+            let code = sys::wait_task(victim.handle);
+            let line = Line::new().text(b"[REGRESS] ").text(id)
+                .text(b": regress-victim's from before it registered an endpoint: ");
+            let line = match victim.unregistered_from {
+                Some(from) => line.dec(from as u64),
+                None => line.text(b"(message not seen)"),
+            };
+            line.text(b", after: ").dec(victim.ready_from as u64)
+                .text(b", wait rc=").hex(code as u64).emit();
+            let ok = victim.unregistered_from == Some(0) && victim.ready_from == VICTIM_ENDPOINT;
+            let what: &[u8] = if ok {
+                b"a process that has registered no endpoint sends from = 0; once it registers one, that endpoint"
+            } else if victim.unregistered_from != Some(0) {
+                b"a process that has registered no endpoint sent a non-zero from: a number in the endpoint namespace it does not hold"
+            } else {
+                b"a process's from was not the endpoint it registered"
+            };
+            t.record(ok, id, what);
+        }
+        Err(e) => t.record(false, id, e.reason()),
+    }
+
+    // This process's own sends.
+    let default_from = own_message_from(None);
+    let named_from = own_message_from(Some(HELD_ENDPOINT));
+    let others = sys::write_from(HELD_ENDPOINT, VICTIM_ENDPOINT, FROM_MARKER);
+    let nobodys = sys::write_from(HELD_ENDPOINT, UNNAMEABLE_ENDPOINT, FROM_MARKER);
+    // A kernel that accepted either left a message behind; take it out so
+    // a later stage reads an empty queue.
+    let mut buf = [0u8; 96];
+    for _ in 0..2 {
+        let _ = sys::try_recv_verified(HELD_ENDPOINT, &mut buf);
+    }
+    Line::new().text(b"[REGRESS] from-named: default ")
+        .dec(default_from.map(u64::from).unwrap_or(u64::MAX))
+        .text(b", naming a held endpoint ")
+        .dec(named_from.map(u64::from).unwrap_or(u64::MAX))
+        .text(b", naming another row's rc=").hex(others as u64)
+        .text(b", naming nobody's rc=").hex(nobodys as u64).emit();
+    let accepted = default_from == Some(PROBE_ENDPOINT) && named_from == Some(HELD_ENDPOINT);
+    let refused = others == PERMISSION_DENIED && nobodys == PERMISSION_DENIED;
+    let what: &[u8] = match (accepted, refused) {
+        (true, true) => {
+            b"a sender is answered on its first endpoint or on one it names and holds; naming an endpoint it does not hold is refused"
+        }
+        (false, true) => b"the kernel did not write the endpoint the sender named and holds",
+        (true, false) => b"a sender named an endpoint it does not hold as the one to answer, and the send went through",
+        (false, false) => b"the kernel ignores the endpoint a sender names: neither the accepted nor the refused case held",
+    };
+    t.record(accepted && refused, b"from-named", what);
+
+    // 0 is "no endpoint": nobody may hold it and nothing may be sent there.
+    let send_to_zero = sys::write(0, FROM_MARKER);
+    let register_zero = sys::register_endpoint(0);
+    Line::new().text(b"[REGRESS] ep-zero: send rc=").hex(send_to_zero as u64)
+        .text(b", register rc=").hex(register_zero as u64).emit();
+    t.record(
+        send_to_zero == INVALID_ARG && register_zero == PERMISSION_DENIED,
+        b"ep-zero",
+        b"endpoint 0, the from of a sender with no endpoint, can be neither registered nor sent to",
+    );
 }
 
 /// The denial-record stage: two calls their handlers must refuse, one by
@@ -923,6 +1061,7 @@ fn run() -> ! {
         stage_trap(&mut t, mode, id, what, expect);
     }
     stage_takeover(&mut t);
+    stage_from(&mut t);
     stage_denials(&mut t);
     #[cfg(target_arch = "aarch64")]
     stage_fp(&mut t);

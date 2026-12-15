@@ -449,11 +449,11 @@ impl ArpCache {
 // ============================================================================
 
 // Reply endpoint for virtio-net IPC: must match the endpoint the
-// kernel stamps as `from` on our outgoing writes. Per Phase 4b, that
-// is `REPLY_ENDPOINT[us]` — the first endpoint we registered, i.e.
-// `UDP_ENDPOINT`. _start MUST register UDP_ENDPOINT before calling
-// any of the helpers below; otherwise replies queue on pid-slot
-// (the kernel's pre-registration fallback) and these helpers hang.
+// kernel writes as `from` on our outgoing writes, which is the first
+// endpoint we registered, i.e. `UDP_ENDPOINT`. _start MUST register
+// UDP_ENDPOINT before calling any of the helpers below; a write made
+// before any registration carries `from = 0`, nobody can answer it,
+// and these helpers hang.
 fn net_reply_endpoint() -> u32 {
     UDP_ENDPOINT
 }
@@ -966,13 +966,12 @@ cambios_libsys_rt::service_main! {
 }
 
 fn run() -> ! {
-    // Step 1: register UDP_ENDPOINT FIRST. Per Phase 4b, this is the
-    // endpoint the kernel stamps as `from` on every outgoing write —
-    // virtio-net's responses then queue here, and `net_reply_endpoint`
-    // matches. Registering after the first IPC call would route
-    // virtio-net's responses to pid-slot (the pre-registration
-    // fallback), and the helpers (which now read from UDP_ENDPOINT)
-    // would hang forever.
+    // Step 1: register UDP_ENDPOINT FIRST. This is the endpoint the
+    // kernel writes as `from` on every outgoing write: virtio-net's
+    // responses then queue here, and `net_reply_endpoint` matches. A
+    // write made before it carries `from = 0`, which virtio-net cannot
+    // answer, and the helpers (which read from UDP_ENDPOINT) would hang
+    // forever.
     sys::register_endpoint(UDP_ENDPOINT);
 
     // Step 2: Get our MAC from virtio-net
