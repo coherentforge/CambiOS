@@ -1663,7 +1663,7 @@ pub const FRAMEBUFFER_DESCRIPTOR_SIZE: usize = 32;
 ///
 /// Capability-gated: caller must hold
 /// `CapabilityKind::MapFramebuffer`. Without it, returns
-/// `Err(-3)` (PermissionDenied).
+/// `Err(-2)` (PermissionDenied).
 ///
 /// Returns `Ok(())` on success; the user vaddr is in `out.vaddr`.
 pub fn map_framebuffer(index: u32, out: &mut FramebufferDescriptor) -> Result<(), i64> {
