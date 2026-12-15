@@ -888,17 +888,21 @@ unsafe extern "C" fn kmain_riscv64(hart_id: u64, dtb_phys: u64) -> ! {
             );
             // SAFETY: BootInfo was populated from the DTB; the PLIC
             // region is a real MMIO range and we're in single-hart
-            // early boot with interrupts masked.
+            // early boot with interrupts masked. `hart_id` is the id
+            // the firmware entered this hart with.
             // ADR-021: typed BootError on implausible PLIC range.
             unsafe {
-                cambios_core::arch::riscv64::plic::init(phys_base, size_bytes)
+                cambios_core::arch::riscv64::plic::init(phys_base, size_bytes, hart_id)
                     .unwrap_or_else(|_| {
                         cambios_core::boot::boot_failed(
                             cambios_core::boot::BootError::PlicInitFailed,
                         )
                     });
             }
-            println!("✓ PLIC initialized (hart 0 S-mode, threshold=0, SEIE set)");
+            println!(
+                "✓ PLIC initialized (hart {} S-mode, threshold=0, SEIE set)",
+                hart_id,
+            );
 
             if let Some(irq) = cambios_core::boot::info().console_irq {
                 // SAFETY: PLIC init has published MMIO base; enable is

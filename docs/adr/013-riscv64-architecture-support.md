@@ -28,7 +28,7 @@ RISC-V has no equivalent of Limine. The de-facto standard is a two-layer stack: 
 
 **Decision:** CambiOS targets OpenSBI as the M-mode firmware on RISC-V for the foreseeable future. We do *not* write our own M-mode firmware. We do write a minimal S-mode boot stub at [src/boot/riscv.rs](../../src/boot/riscv.rs) that:
 
-- Receives control from OpenSBI in S-mode with `a0 = hart_id` and `a1 = dtb_phys_addr`
+- Receives control from OpenSBI in S-mode with `a0 = hart_id` and `a1 = dtb_phys_addr`, on one hart of the firmware's choosing (the SBI HSM, Hart State Management, extension; the kernel starts the other harts itself). The boot hart is not always hart 0
 - Parses the DTB enough to discover memory regions and core peripheral addresses (UART, PLIC, CLINT)
 - Sets up a minimal Sv48 page table establishing identity map plus higher-half direct map (HHDM)
 - Writes `satp` to enable paging
@@ -109,7 +109,7 @@ RISC-V splits interrupt handling between two MMIO units:
 
 **Decision:** CambiOS uses PLIC for device IRQs (network, block, console input) and CLINT-via-SBI for timer and IPIs. PLIC driver lives at [src/arch/riscv64/plic.rs](../../src/arch/riscv64/plic.rs); CLINT operations are mediated through SBI per Decision 4 and so do not need a dedicated CLINT driver.
 
-The PLIC operations CambiOS needs are minimal: `init()` (mask all sources, set hart context threshold to 0), `enable_irq(source_id, hart_context)` (set the per-hart enable bit), `claim() -> u32` (read claim register inside the trap handler when `scause` indicates external interrupt), `complete(source_id)` (write completion). All other PLIC features — preemption, priority levels, per-source priority tuning — are unused; CambiOS's interrupt model treats all device IRQs as equal-priority and dispatches via [src/interrupts/routing.rs](../../src/interrupts/routing.rs).
+The PLIC operations CambiOS needs are minimal: `init()` (mask all sources, set the threshold of the boot hart's S-mode context to 0), `enable_irq(source_id, hart_context)` (set the per-hart enable bit), `claim() -> u32` (read claim register inside the trap handler when `scause` indicates external interrupt), `complete(source_id)` (write completion). All other PLIC features — preemption, priority levels, per-source priority tuning — are unused; CambiOS's interrupt model treats all device IRQs as equal-priority and dispatches via [src/interrupts/routing.rs](../../src/interrupts/routing.rs).
 
 This matches CambiOS's existing pattern: AArch64 uses GICv3 with a similarly minimal driver surface; x86_64 uses APIC + IOAPIC ditto. The interrupt-routing layer is portable; the controller drivers are arch-specific and small.
 
@@ -609,3 +609,17 @@ The `heap+vma+pt` suffix requires `destroy_process` to have run, which iterates 
 The 2026-04-19 loader entry above left `audit::emit` a stub on riscv64 ("audit per-CPU staging will wire through RISC-V backend in post-R-5 work"). No trigger was attached and nothing tracked it. From R-6 on, the audit ring was allocated on riscv64, hart 0's timer ISR drained the staging buffers into it and `audit-tail` attached to it, and no event was ever staged: no spawn, exit, fault, grant or denial was recorded on this architecture, while STATUS.md listed audit as done on all three. Found when a regress boot required two denial records on the console and riscv64 printed none.
 
 `emit`'s riscv64 arm now pushes to the hart's staging buffer. It cannot test the per-CPU register for zero to drop early-boot events, as the other two backends test TPIDR_EL1 and the GS base: `tp` holds the firmware's value until `percpu::init_bsp` writes it (Decision 6). It asks `live_cpu_index()` instead, which is `None` until the boot hart's per-CPU block exists; that is the gate the spinlocks' preemption count has used on every lock since 2026-10-27, with the same read of `tp` behind it.
+
+### 2026-12-15 — The kernel boots on whichever hart the firmware enters
+
+**What changed.** `_start` in [src/arch/riscv64/entry.rs](../../src/arch/riscv64/entry.rs) parked every hart whose id was not 0 (`bnez a0, .Lpark_hart`). OpenSBI picks the boot hart by a race between the harts and enters the payload on the winner alone, so when hart 1 won, nothing ran: the console stopped after the firmware banner, which read `Boot HART ID : 1`. At QEMU's `-smp 2` that was roughly one boot in sixty. The park is removed.
+
+The park was written for firmware that releases every hart into the payload at once. With the SBI HSM extension, which OpenSBI implements and AP bring-up has used since R-5.a (`sbi_hart_start`), the firmware enters the payload on one hart and leaves the rest stopped until the payload starts them. Firmware without HSM is not supported: two harts would run `_start` on one boot stack. No such firmware is a target, and § Strategic Posture points at the standard firmware interface.
+
+The rest of the boot path already took the hart id as a value (`percpu::init_bsp(hart_id)`; AP bring-up skips the hart it runs on), with one exception. `plic::init` enabled device sources on a constant context 1, hart 0's S-mode context, so on a hart-1 boot the console interrupt was enabled for a hart that never took it. `plic::init` now takes the boot hart's id, uses context `2 * hart + 1`, and returns an error when that context's registers lie outside the PLIC region the DTB reported. The 2026-04-18 R-3.d entry above asked for this generalization when R-5 brought up APs, with no trigger a tool could see; R-5 landed without it: device interrupts stayed on hart 0's context.
+
+`2 * hart + 1` is the QEMU `virt` and SiFive layout, not a rule of the PLIC specification. **Replace when:** a target orders PLIC contexts another way; the DTB's `interrupts-extended` property under the PLIC node gives the mapping.
+
+Prior wording, Decision 1's first bullet: "Receives control from OpenSBI in S-mode with `a0 = hart_id` and `a1 = dtb_phys_addr`". Decision 5: "`init()` (mask all sources, set hart context threshold to 0)".
+
+**Verification.** A hart-1 boot cannot be requested, so each check below was booted until the firmware's banner said hart 1 (90, 64 and 42 tries). The fixed kernel on hart 1: `PLIC initialized (hart 1 …)`, hart 0 started through `sbi_hart_start` and online as CPU 1, the boot wave settled, and the regress probe finished `13 pass, 0 fail`. A key sent to the console on a hart-1 boot produced the `[R-3 RX]` interrupt line. A kernel with the park removed and the constant context kept produced no such line on a hart-1 boot, which is why the PLIC change is part of this. A hart-0 boot of the fixed kernel still takes the interrupt. No CI job boots riscv64, so nothing guards this but the next person who sees a silent boot.

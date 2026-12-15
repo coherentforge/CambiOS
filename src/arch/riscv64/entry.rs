@@ -9,13 +9,21 @@
 //!   a0 = hart id (the booting hart's id, may be non-zero on QEMU)
 //!   a1 = physical address of the Flattened Device Tree (DTB)
 //!
+//! `_start` runs on one hart, whichever the firmware chose. That is the
+//! SBI HSM (Hart State Management) contract the kernel already relies on
+//! to start the others: the firmware releases one hart into the payload
+//! and holds the rest stopped until `sbi_hart_start` names them, at
+//! `_ap_start`. OpenSBI picks its boot hart by a race, so the id in a0 is
+//! not always 0, and nothing here or after may assume it is. Firmware
+//! without HSM, which releases every hart into the payload at once, is not
+//! supported: every hart would run this path on the one boot stack.
+//!
 //! Responsibilities of `_start`:
-//!   1. Park secondary harts on `wfi` (BSP-only path; APs wake via SBI HSM later).
-//!   2. Set up a small boot stack in .bss (`BOOT_STACK`).
-//!   3. Call Rust [`riscv64_fill_boot_page_tables`] to populate the
+//!   1. Set up a small boot stack in .bss (`BOOT_STACK`).
+//!   2. Call Rust [`riscv64_fill_boot_page_tables`] to populate the
 //!      Sv48 boot page tables (identity map + HHDM + higher-half
 //!      kernel map) and return the `satp` value.
-//!   4. Write `satp`, `sfence.vma`, and absolute-jump to the
+//!   3. Write `satp`, `sfence.vma`, and absolute-jump to the
 //!      higher-half virtual address of [`kmain_riscv64`].
 //!
 //! ## Sv48 boot map (documented in linker-riscv64.ld too)
@@ -286,10 +294,12 @@ pub unsafe extern "C" fn riscv64_fill_boot_page_tables() -> u64 {
 //       virtual address of kmain_riscv64)
 //     * kmain_riscv64 (Rust function, reached via the loaded
 //       virtual address)
-// - `wfi`, `csrci sstatus, _`, `csrw satp, _`, `sfence.vma` are all
+// - `csrci sstatus, _`, `csrw satp, _`, `sfence.vma` are all
 //   safe S-mode instructions.
-// - Hart-id parking ("only hart 0 boots") matches QEMU virt's default;
-//   kmain reads the actual BSP hart id from the DTB after paging is on.
+// - One hart executes this (SBI HSM, module doc above), so the boot stack
+//   and the boot page tables have one writer. Until 2026-12-15 a hart
+//   whose id was not 0 was parked here; OpenSBI's boot hart is not always
+//   hart 0, and on those boots nothing ran.
 core::arch::global_asm!(
     ".section .text.boot, \"ax\"",
     ".global _start",
@@ -297,8 +307,6 @@ core::arch::global_asm!(
     "_start:",
     // Disable S-mode interrupts (SIE = bit 1 of sstatus).
     "csrci sstatus, 0x2",
-    // Park any hart that isn't hart 0 (assembly entry hardcodes hart 0; kmain reads actual BSP from DTB).
-    "bnez a0, .Lpark_hart",
     // Preserve OpenSBI-provided args in callee-saved regs across
     // the Rust call below. Use s2/s3 — not s0/s1 — because on
     // RISC-V `s0 == fp == x8`, and the `mv fp, zero` below would
@@ -357,10 +365,6 @@ core::arch::global_asm!(
     // kmain_riscv64's higher-half virtual address.
     "jr t3",
     // Unreachable — kmain_riscv64 is `-> !`.
-
-    ".Lpark_hart:",
-    "wfi",
-    "j .Lpark_hart",
 
     boot_stack = sym BOOT_STACK,
     boot_stack_size = const BOOT_STACK_SIZE,

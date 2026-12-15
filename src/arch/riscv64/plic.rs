@@ -82,14 +82,33 @@ const REG_CONTEXT_STRIDE: u64 = 0x1000;
 /// See docs/ASSUMPTIONS.md.
 const MAX_SOURCES: u32 = 128;
 
-/// SCAFFOLDING: hart 0 S-mode context on QEMU virt (and standard
-/// SiFive PLIC context ordering: context 2N = hart N M-mode, 2N+1 =
-/// hart N S-mode).
-/// Why: single-hart boot targets hart 0; S-mode = context 1.
-/// Replace when: R-5 wakes APs — context must be computed per hart
-///   or read from the DTB `interrupts-extended` property on the PLIC
-///   node (which lists `<phandle> <irq>` pairs per context).
-const HART0_S_CONTEXT: u32 = 1;
+/// The S-mode context of `hart_id`, or `None` when its enable bitmap or its
+/// control block would lie outside a PLIC region of `size_bytes`.
+///
+/// SCAFFOLDING: the context order of QEMU virt and the SiFive PLIC, context
+/// 2N = hart N M-mode and 2N + 1 = hart N S-mode.
+/// Why: every device interrupt goes to one hart, the one that booted, and
+///   the firmware may boot on any hart; until 2026-12-15 this was the
+///   constant 1, hart 0's context, and a boot on another hart was parked
+///   in `_start` before it could matter.
+/// Replace when: a platform's PLIC orders its contexts another way. The DTB
+///   `interrupts-extended` property on the PLIC node lists the
+///   `<phandle> <irq>` pair of every context.
+fn s_mode_context(hart_id: u64, size_bytes: u64) -> Option<u32> {
+    let context = hart_id.checked_mul(2)?.checked_add(1)?;
+    let enable_end = context
+        .checked_mul(REG_ENABLE_STRIDE)?
+        .checked_add(REG_ENABLE_BASE)?
+        .checked_add(core::mem::size_of::<PlicEnableCtx>() as u64)?;
+    let control_end = context
+        .checked_mul(REG_CONTEXT_STRIDE)?
+        .checked_add(REG_CONTEXT_BASE)?
+        .checked_add(core::mem::size_of::<PlicContext>() as u64)?;
+    if enable_end > size_bytes || control_end > size_bytes {
+        return None;
+    }
+    u32::try_from(context).ok()
+}
 
 // ============================================================================
 // Module state (published once by `init`)
@@ -103,7 +122,8 @@ static PLIC_MMIO_VBASE: AtomicU64 = AtomicU64::new(0);
 /// Zero until [`init`] publishes.
 static PLIC_MMIO_SIZE: AtomicU64 = AtomicU64::new(0);
 
-/// Hart S-mode context used by this kernel. Zero if PLIC is not live.
+/// The boot hart's S-mode context: the one context this kernel enables
+/// sources on, claims from and completes to. Zero if PLIC is not live.
 static S_CONTEXT: AtomicU32 = AtomicU32::new(0);
 
 // ============================================================================
@@ -199,9 +219,10 @@ fn enable_bit(source_id: u32) -> u32 {
 
 /// Map the PLIC MMIO region into kernel space (via
 /// `early_map_mmio`), reset all per-source priorities, clear the
-/// S-mode context's enable bitmap, set threshold = 0 (accept any
-/// priority ≥ 1), and enable `sie.SEIE` so S-mode takes external
-/// interrupts.
+/// enable bitmap of the calling hart's S-mode context, set its
+/// threshold = 0 (accept any priority ≥ 1), and enable `sie.SEIE` so
+/// this hart takes external interrupts. `boot_hart_id` is the id of the
+/// hart making the call; it is the only hart that takes them.
 ///
 /// Individual sources are enabled per-driver via [`enable_irq`]. No
 /// IRQ fires from the PLIC until at least one source has priority ≥ 1
@@ -213,13 +234,24 @@ fn enable_bit(source_id: u32) -> u32 {
 ///   vector is installed and the kernel heap is up.
 /// - `phys_base` / `size_bytes` must match a real PLIC MMIO region
 ///   (from the DTB).
-pub unsafe fn init(phys_base: u64, size_bytes: u64) -> Result<(), &'static str> {
+/// - `boot_hart_id` must be the id of the calling hart: the enable below
+///   is of this hart's `sie`, and the context is the one named by the id.
+pub unsafe fn init(
+    phys_base: u64,
+    size_bytes: u64,
+    boot_hart_id: u64,
+) -> Result<(), &'static str> {
     // Bound-check the size so an obviously bad DTB value does not
     // trigger a huge mapping loop. A real PLIC on QEMU virt is about
     // 6 MiB; cap at 16 MiB here.
     if size_bytes == 0 || size_bytes > 16 * 1024 * 1024 {
         return Err("plic::init: implausible PLIC MMIO size");
     }
+    // Before anything is mapped or published: a context outside the region
+    // would make every later accessor reach past the mapping.
+    let Some(context) = s_mode_context(boot_hart_id, size_bytes) else {
+        return Err("plic::init: the boot hart's S-mode context is outside the PLIC region");
+    };
 
     // Map the entire region into the HHDM. `early_map_mmio` walks one
     // page at a time; the bootstrap frame pool tops up L1/L2/L3
@@ -245,7 +277,7 @@ pub unsafe fn init(phys_base: u64, size_bytes: u64) -> Result<(), &'static str> 
     let vbase = phys_base + crate::hhdm_offset();
     PLIC_MMIO_VBASE.store(vbase, Ordering::Release);
     PLIC_MMIO_SIZE.store(size_bytes, Ordering::Release);
-    S_CONTEXT.store(HART0_S_CONTEXT, Ordering::Release);
+    S_CONTEXT.store(context, Ordering::Release);
 
     // Zero every source priority so no IRQ fires from a stale-register start.
     // Source 0 is reserved (priority always 0). The loop bound is a compile-time
@@ -258,15 +290,17 @@ pub unsafe fn init(phys_base: u64, size_bytes: u64) -> Result<(), &'static str> 
 
     // Clear every enable bit in this hart's S-mode context (MAX_SOURCES / 32
     // u32 words).
-    // SAFETY: as above; HART0_S_CONTEXT's enable bitmap is within the mapping.
-    let en = unsafe { plic_enable(HART0_S_CONTEXT) };
+    // SAFETY: as above; `s_mode_context` checked that this context's enable
+    // bitmap is within the mapping.
+    let en = unsafe { plic_enable(context) };
     for word in 0..(MAX_SOURCES / 32) {
         en.words[word as usize].write(0);
     }
 
     // Threshold = 0: accept any IRQ with priority >= 1.
-    // SAFETY: as above; HART0_S_CONTEXT's control block is within the mapping.
-    let ctx = unsafe { plic_context(HART0_S_CONTEXT) };
+    // SAFETY: as above; `s_mode_context` checked that this context's control
+    // block is within the mapping.
+    let ctx = unsafe { plic_context(context) };
     ctx.threshold.write(0);
 
     // Enable supervisor external interrupts (sie.SEIE, bit 9). Now
