@@ -77,6 +77,64 @@ impl<T> Spinlock<T> {
             }
         }
     }
+
+    /// Try to acquire the lock without spinning and without the
+    /// preemption count: for a CPU that is halting with a report
+    /// (ADR-040 § 4, "no counted lock").
+    ///
+    /// `try_lock` raises `PREEMPT_DEPTH`, which is indexed by a CPU id
+    /// read from per-CPU data. A CPU reporting a fault cannot assume that
+    /// read works: the fault may be the per-CPU anchor itself, and then
+    /// the report faults at the same place, once per attempt, down the
+    /// stack.
+    ///
+    /// Contract: interrupts are masked on the calling CPU from this call
+    /// until the guard drops, and the caller does not yield. That is what
+    /// the count exists to guarantee (a holder is never descheduled), so
+    /// a caller that already has it needs no count. Breaking the contract
+    /// costs liveness, not memory safety: another CPU could spin on a
+    /// lock whose holder is not running.
+    pub fn try_lock_uncounted(&self) -> Option<UncountedSpinlockGuard<'_, T>> {
+        match self.locked.compare_exchange(
+            false,
+            true,
+            Ordering::Acquire,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => Some(UncountedSpinlockGuard { lock: self }),
+            Err(_) => None,
+        }
+    }
+}
+
+/// RAII guard for a spinlock taken with [`Spinlock::try_lock_uncounted`]:
+/// its drop releases the lock and touches no per-CPU data.
+pub struct UncountedSpinlockGuard<'a, T> {
+    lock: &'a Spinlock<T>,
+}
+
+impl<'a, T> Deref for UncountedSpinlockGuard<'a, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: The guard exists only while the lock is held (Acquire
+        // ordering), so we have exclusive access to the UnsafeCell contents.
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<'a, T> DerefMut for UncountedSpinlockGuard<'a, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: The guard exists only while the lock is held (Acquire
+        // ordering) and &mut self guarantees we are the sole accessor.
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<'a, T> Drop for UncountedSpinlockGuard<'a, T> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+    }
 }
 
 // SAFETY: Spinlock<T> can be sent between threads if T: Send, because

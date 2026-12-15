@@ -700,6 +700,21 @@ pub fn try_print(args: core::fmt::Arguments) -> bool {
     true
 }
 
+/// [`try_print`] for a CPU that is halting with a report: the console
+/// lock is taken without the preemption count, so nothing here reads
+/// per-CPU data. Same contract as `Spinlock::try_lock_uncounted`:
+/// interrupts masked on the caller, which does not yield.
+pub fn halt_print(args: core::fmt::Arguments) -> bool {
+    use core::fmt::Write;
+    let Some(mut con) = FBCON.try_lock_uncounted() else { return false };
+    if con.state != State::Active {
+        return false;
+    }
+    let Some(dev) = con.fb else { return false };
+    let _ = write!(Writer { con: &mut con, dev }, "{}", args);
+    true
+}
+
 /// Mirror a plain string onto the panel (same contract as [`print`]).
 pub fn write_str(s: &str) {
     print(format_args!("{}", s));

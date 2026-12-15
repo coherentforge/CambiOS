@@ -513,6 +513,31 @@ pub fn read_byte() -> Option<u8> {
     }
 }
 
+/// [`try_print`] for a CPU that is halting with a report (ADR-040 § 4):
+/// never spins, and takes each console lock without the preemption
+/// count, so it reads no per-CPU data. `try_print`'s counted `try_lock`
+/// reads the CPU id through the per-CPU anchor; when that anchor is what
+/// broke, a report printed through it faults again on every attempt and
+/// the first fault is never printed. Returns `true` if at least one sink
+/// accepted the text.
+///
+/// Contract: interrupts are masked on the calling CPU and it does not
+/// yield (`Spinlock::try_lock_uncounted`). Only a halting path calls it.
+pub fn halt_print(args: fmt::Arguments) -> bool {
+    use core::fmt::Write;
+    let serial = match SERIAL1.try_lock_uncounted() {
+        Some(mut guard) => match guard.as_mut() {
+            Some(serial) => {
+                let _ = write!(serial, "{}", args);
+                true
+            }
+            None => false,
+        },
+        None => false,
+    };
+    serial | fbcon::halt_print(args)
+}
+
 /// Interface trait for verification and integration testing
 pub trait OutputWriter {
     fn write_byte(&mut self, byte: u8);

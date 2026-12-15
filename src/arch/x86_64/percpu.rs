@@ -383,6 +383,46 @@ pub fn apic_id_of(cpu: usize) -> Option<u32> {
     Some(apic_id)
 }
 
+/// The index of the `stride`-sized slot of a `len`-slot table at `table`
+/// that begins exactly at `addr`. `None` for an address outside the
+/// table or inside a slot.
+const fn slot_starting_at(addr: u64, table: u64, stride: u64, len: u64) -> Option<u64> {
+    if stride == 0 || addr < table {
+        return None;
+    }
+    let offset = addr - table;
+    if !offset.is_multiple_of(stride) {
+        return None;
+    }
+    let index = offset / stride;
+    if index < len { Some(index) } else { None }
+}
+
+/// The value of `IA32_GS_BASE` on this CPU, read with `rdmsr`.
+///
+/// For a CPU that is reporting a fault and cannot assume a GS-relative
+/// load works: the MSR read touches no memory. [`cpu_of_gs_base`] says
+/// whether the value is one of this kernel's per-CPU blocks.
+pub fn read_gs_base() -> u64 {
+    // SAFETY: IA32_GS_BASE is an architectural MSR on every x86_64 CPU,
+    // and kernel code runs in ring 0; reading it has no side effect.
+    unsafe { super::msr::read(IA32_GS_BASE) }
+}
+
+/// The logical CPU whose `PerCpu` block begins at `gs_base`, by address
+/// arithmetic over the static table: no load through GS and no read of
+/// the table. `None` when `gs_base` is not the start of one of this
+/// kernel's per-CPU blocks, which in ring 0 means the ADR-040 § 2
+/// invariant does not hold on this CPU (or `init_bsp` has not run).
+pub fn cpu_of_gs_base(gs_base: u64) -> Option<u32> {
+    // A raw pointer to the static: no reference is formed and nothing
+    // is read.
+    let table = core::ptr::addr_of!(PER_CPU_DATA) as u64;
+    let stride = core::mem::size_of::<PerCpu>() as u64;
+    // `index < MAX_CPUS`, which fits in a u32.
+    slot_starting_at(gs_base, table, stride, MAX_CPUS as u64).map(|index| index as u32)
+}
+
 /// Convenience: get the current CPU's logical ID.
 ///
 /// # Safety
@@ -478,6 +518,35 @@ mod tests {
         // Ensure MAX_CPUS doesn't cause unreasonable memory usage
         // 256 CPUs * 40 bytes = 10240 bytes — well within BSS budget
         assert!(MAX_CPUS * mem::size_of::<PerCpu>() < 65536);
+    }
+
+    #[test]
+    fn a_slot_is_named_only_by_its_first_byte() {
+        const TABLE: u64 = 0xffff_ffff_8010_0000;
+        assert_eq!(slot_starting_at(TABLE, TABLE, 40, 256), Some(0));
+        assert_eq!(slot_starting_at(TABLE + 40, TABLE, 40, 256), Some(1));
+        assert_eq!(slot_starting_at(TABLE + 255 * 40, TABLE, 40, 256), Some(255));
+        // Inside a slot, one past the table, below it.
+        assert_eq!(slot_starting_at(TABLE + 8, TABLE, 40, 256), None);
+        assert_eq!(slot_starting_at(TABLE + 256 * 40, TABLE, 40, 256), None);
+        assert_eq!(slot_starting_at(TABLE - 40, TABLE, 40, 256), None);
+        // The values a broken anchor has held: 0 (the base ring 3 runs
+        // with) and a user address.
+        assert_eq!(slot_starting_at(0, TABLE, 40, 256), None);
+        assert_eq!(slot_starting_at(0x40_0000, TABLE, 40, 256), None);
+        assert_eq!(slot_starting_at(TABLE, TABLE, 0, 256), None);
+    }
+
+    #[test]
+    fn a_gs_base_names_its_cpu_only_if_it_is_a_per_cpu_block() {
+        let table = core::ptr::addr_of!(PER_CPU_DATA) as u64;
+        let stride = mem::size_of::<PerCpu>() as u64;
+        assert_eq!(cpu_of_gs_base(table), Some(0));
+        assert_eq!(cpu_of_gs_base(table + stride), Some(1));
+        assert_eq!(cpu_of_gs_base(table + (MAX_CPUS as u64 - 1) * stride), Some(MAX_CPUS as u32 - 1));
+        assert_eq!(cpu_of_gs_base(table + MAX_CPUS as u64 * stride), None);
+        assert_eq!(cpu_of_gs_base(table + 1), None);
+        assert_eq!(cpu_of_gs_base(0), None);
     }
 
     #[test]

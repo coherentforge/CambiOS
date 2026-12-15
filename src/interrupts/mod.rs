@@ -178,14 +178,75 @@ pub mod exceptions {
     /// of spinning on current hardware.
     const REPORT_ATTEMPTS: u32 = 1 << 20;
 
-    /// Print a halting report without spinning on a lock forever.
+    /// Print a halting report without spinning on a lock forever, and
+    /// without a counted lock (ADR-040 § 4): `io::halt_print` reads no
+    /// per-CPU data, so a report about a broken per-CPU anchor does not
+    /// fault on the way to the console.
     fn report(args: core::fmt::Arguments) {
         for _ in 0..REPORT_ATTEMPTS {
-            if crate::io::try_print(args) {
+            if crate::io::halt_print(args) {
                 return;
             }
             core::hint::spin_loop();
         }
+    }
+
+    /// How often each CPU has entered a halting report, indexed by its
+    /// initial APIC ID: CPUID leaf 1, EBX bits 31:24 (Intel SDM Vol. 2A,
+    /// CPUID), eight bits, so every value indexes the table. Not by the
+    /// logical CPU id, which lives in per-CPU data the report cannot
+    /// assume it can read.
+    static REPORT_ENTRIES: [core::sync::atomic::AtomicU8; crate::MAX_CPUS] =
+        [const { core::sync::atomic::AtomicU8::new(0) }; crate::MAX_CPUS];
+    const _: () = assert!(crate::MAX_CPUS > u8::MAX as usize);
+
+    /// What a CPU entering a halting report does, given how many reports
+    /// it had already entered.
+    ///
+    /// A halting CPU never leaves its report, so a second entry means the
+    /// report itself faulted. Without a bound each such fault starts
+    /// another report further down the same stack, until a push reaches
+    /// memory it cannot write and the CPU double-faults. Of thirteen KVM
+    /// boots, four ended in a double fault with RSP at or just under
+    /// 1 MiB and three with no fault line at all (2026-12-05); none of
+    /// the seven printed the fault it started with.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ReportEntry {
+        /// The first exception on this CPU: the full report.
+        First,
+        /// The report faulted: one short line, then halt.
+        Nested,
+        /// The short line faulted too: halt and print nothing.
+        Abandon,
+    }
+
+    const fn report_entry(earlier_entries: u8) -> ReportEntry {
+        match earlier_entries {
+            0 => ReportEntry::First,
+            1 => ReportEntry::Nested,
+            _ => ReportEntry::Abandon,
+        }
+    }
+
+    /// This CPU's initial APIC ID, from CPUID: unprivileged, no side
+    /// effect, no memory read.
+    fn initial_apic_id() -> u8 {
+        (core::arch::x86_64::__cpuid(1).ebx >> 24) as u8
+    }
+
+    /// Count this CPU's entry into a halting report and say which one it
+    /// is.
+    fn enter_report(apic_id: u8) -> ReportEntry {
+        use core::sync::atomic::Ordering::Relaxed;
+        let Some(entries) = REPORT_ENTRIES.get(apic_id as usize) else {
+            return ReportEntry::First;
+        };
+        // Only this CPU writes its slot, and with interrupts masked; the
+        // count saturates so no number of entries reads as a first one.
+        let earlier = match entries.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_add(1))) {
+            Ok(n) | Err(n) => n,
+        };
+        report_entry(earlier)
     }
 
     /// Reap the current user task for a fault and never return
@@ -220,20 +281,21 @@ pub mod exceptions {
     /// The decision for exception `vector` with error code `error` and the
     /// interrupted context `frame`. Returns only for an NMI.
     pub fn handle(frame: &SavedContext, vector: u8, error: u64) {
+        // CR2 before anything else: the code below could take a nested
+        // page fault, which would overwrite it. A double fault does not
+        // set CR2, but the page fault it grew out of did.
+        let cr2 = if vector == 14 || vector == 8 { x86_64::registers::control::Cr2::read_raw() } else { 0 };
         match vector {
             2 => {
                 nmi(frame);
                 return;
             }
             // A double fault or machine check may have been caused by the
-            // very state a report would read (the stack, per-CPU data), and
-            // neither is the interrupted task's fault.
-            8 | 18 => halt_with_report(frame, vector, error, 0, false),
+            // very state a report would read (the stack, the scheduler),
+            // and neither is the interrupted task's fault.
+            8 | 18 => halt_with_report(frame, vector, error, cr2, false),
             _ => {}
         }
-        // CR2 before anything else: the code below could take a nested
-        // page fault, which would overwrite it.
-        let cr2 = if vector == 14 { x86_64::registers::control::Cr2::read_raw() } else { 0 };
         if frame.cs & 0x3 == 3 {
             let (kind, fault_addr) = match vector {
                 0 => (FaultKind::DivideByZero, 0),
@@ -284,23 +346,57 @@ pub mod exceptions {
     }
 
     /// Report an exception the kernel cannot recover from and halt this CPU.
-    /// `with_per_cpu` adds the CPU and task (read through GS), which a
-    /// double fault or machine check skips.
-    fn halt_with_report(frame: &SavedContext, vector: u8, error: u64, cr2: u64, with_per_cpu: bool) -> ! {
+    ///
+    /// Nothing here loads through GS or takes a counted lock (ADR-040
+    /// § 4): the CPU is named by its APIC ID from CPUID and by the value
+    /// of `IA32_GS_BASE`, which is compared with the addresses of the
+    /// per-CPU blocks instead of being dereferenced. `with_task` adds the
+    /// task this CPU's scheduler was running, which a double fault or
+    /// machine check skips: the scheduler may be what broke.
+    fn halt_with_report(frame: &SavedContext, vector: u8, error: u64, cr2: u64, with_task: bool) -> ! {
+        use crate::arch::x86_64::percpu;
+
+        let apic_id = initial_apic_id();
+        match enter_report(apic_id) {
+            ReportEntry::First => {}
+            ReportEntry::Nested => {
+                report(format_args!(
+                    "\nEXCEPTION: {} (vector {}, error code {:#x}) while APIC id {} was reporting an exception\n  RIP={:#x} RSP={:#x} CR2={:#x}\n",
+                    name(vector), vector, error, apic_id, frame.rip, frame.rsp, cr2
+                ));
+                crate::halt()
+            }
+            ReportEntry::Abandon => crate::halt(),
+        }
+
         report(format_args!(
             "\nEXCEPTION: {} in ring {} (vector {}, error code {:#x})\n  RIP={:#x} CS={:#x} RFLAGS={:#x} RSP={:#x} SS={:#x}\n",
             name(vector), frame.cs & 0x3, vector, error,
             frame.rip, frame.cs, frame.rflags, frame.rsp, frame.ss
         ));
-        if vector == 14 {
-            report(format_args!("  page fault: {} at CR2={:#x}\n", page_fault_kind(error), cr2));
+        match vector {
+            14 => report(format_args!("  page fault: {} at CR2={:#x}\n", page_fault_kind(error), cr2)),
+            8 => report(format_args!("  CR2={:#x} (left by the last page fault; a double fault does not set it)\n", cr2)),
+            _ => {}
         }
-        if with_per_cpu && crate::per_cpu_live() {
-            // SAFETY: per_cpu_live() says this CPU's GS base was set (the
-            // boot CPU in init_bsp; every AP initializes its own first).
-            let cpu = unsafe { crate::arch::percpu::current_cpu_id() };
-            let task = crate::local_scheduler().try_lock().and_then(|guard| {
-                guard.as_ref().and_then(|s| s.current_task().map(|t| t.slot()))
+
+        // On a double fault or machine check this is the base after the
+        // paranoid entry's own `swapgs`, if it made one.
+        let gs_base = percpu::read_gs_base();
+        let Some(cpu) = percpu::cpu_of_gs_base(gs_base) else {
+            report(format_args!(
+                "  APIC id {}, GS base {:#x}: not one of this kernel's per-CPU blocks\n",
+                apic_id, gs_base
+            ));
+            crate::halt()
+        };
+        report(format_args!("  APIC id {}, GS base {:#x}: CPU {}\n", apic_id, gs_base, cpu));
+        if with_task {
+            // Indexed by the CPU the GS base names, so no load through GS.
+            let task = crate::PER_CPU_SCHEDULER.get(cpu as usize).and_then(|lock| {
+                lock.try_lock().and_then(|guard| {
+                    guard.as_ref().and_then(|s| s.current_task().map(|t| t.slot()))
+                })
             });
             report(format_args!("  CPU {} task {:?}\n", cpu, task));
         }
@@ -309,7 +405,12 @@ pub mod exceptions {
 
     /// A trap whose vector slot held something no stub pushes.
     pub fn halt_bad_vector(vector: u64) -> ! {
-        report(format_args!("\nEXCEPTION: trap entry read vector {:#x}, which no stub pushes\n", vector));
+        match enter_report(initial_apic_id()) {
+            ReportEntry::First | ReportEntry::Nested => {
+                report(format_args!("\nEXCEPTION: trap entry read vector {:#x}, which no stub pushes\n", vector));
+            }
+            ReportEntry::Abandon => {}
+        }
         crate::halt()
     }
 
@@ -325,6 +426,27 @@ pub mod exceptions {
             for v in [15u8, 22, 23, 24, 25, 26, 27, 31] {
                 assert_eq!(name(v), "RESERVED", "vector {}", v);
             }
+        }
+
+        #[test]
+        fn a_cpu_reports_fully_once_briefly_once_and_then_only_halts() {
+            assert_eq!(report_entry(0), ReportEntry::First);
+            assert_eq!(report_entry(1), ReportEntry::Nested);
+            for earlier in 2..=u8::MAX {
+                assert_eq!(report_entry(earlier), ReportEntry::Abandon, "after {} entries", earlier);
+            }
+        }
+
+        #[test]
+        fn entries_are_counted_per_apic_id_and_never_read_as_a_first_one_again() {
+            // APIC id 255: no other test enters a report.
+            assert_eq!(enter_report(255), ReportEntry::First);
+            assert_eq!(enter_report(255), ReportEntry::Nested);
+            for _ in 0..600 {
+                assert_eq!(enter_report(255), ReportEntry::Abandon);
+            }
+            // Another CPU's first exception is still a first one.
+            assert_eq!(enter_report(254), ReportEntry::First);
         }
 
         #[test]
