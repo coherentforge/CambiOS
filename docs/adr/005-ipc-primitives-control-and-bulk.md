@@ -44,6 +44,10 @@ The existing IPC layer. Messages are fixed-size (256 bytes payload + 24 bytes me
 
 This path is for **control plane** traffic: RPC calls, status updates, capability negotiation, syscall return values, error reporting, channel handshakes (see below), notification of bulk-path readiness, identity attestations, command/response patterns like the existing fs-service / key-store / virtio-net interfaces. Anywhere small structured messages with policy enforcement on every byte make sense.
 
+**Who a message is from.** A message has two kernel-written origin fields. `sender` is the sending process's bound Principal ([ADR-025](025-principal-as-aid.md)). `from` is the endpoint the receiver should answer: one of the sender's own registered endpoints, the one it named in `SYS_WRITE`'s fourth argument or else the first it registered, or zero when it has registered none. The kernel refuses a named endpoint the sender is not the registrant of. Zero is not an endpoint: it cannot be registered, reserved or sent to. A receiver that answers `from` therefore reaches the sender or nobody.
+
+**The reply right.** A process may send to an ordinary endpoint it holds no send grant for if that endpoint's registrant has written to it. When a user send is enqueued, the kernel sets, in the receiving endpoint's registrant, a bit for the message's `from` endpoint. `from` is written by the kernel: it is one of the sender's own registered endpoints, the one the sender named or else its first, or zero when the sender has none; zero sets nothing. A message the kernel originates sets nothing. The bit is cleared, in every process, when that endpoint's registrant exits or is replaced; it is zero in a new process and is not inherited. It is not consumed by use: a service may answer a client many times. The gates on the kernel's own endpoints run before it and are not affected by it.
+
 The 256-byte limit is intentional and is now part of the documented architecture. It exists because:
 
 1. **Bounded total memory.** 32 endpoints × 16 messages × 280 bytes = 140 KB. Pre-allocated at boot. No dynamic allocation in the IPC hot path. No fragmentation. No OOM under load — `QueueFull` is a normal error returned to a sender, not a kernel crisis.
@@ -248,7 +252,7 @@ The TCB does not grow. The channel manager is a few hundred lines added to the k
 
 ## Verification Stance
 
-The 256-byte fixed-size control IPC's verification properties are unchanged. ADR-002's three-layer enforcement still runs on every control message. The interceptor still inspects every send. The capability check still happens on every send. The verification target is the same.
+The 256-byte fixed-size control IPC's verification properties are unchanged. ADR-002's three-layer enforcement still runs on every control message. The interceptor still inspects every send. The capability check still happens on every send. The verification target is the same, with one addition: the send decision (the kernel-endpoint gate, then a table grant or the reply right) and the reply right's invariant are properties of the capability table and are proven there (`verification/CLAIMS.md` C-23).
 
 Channels add a new verification target with a *simpler* property to prove: **the kernel correctly maps and unmaps the channel pages, and the capability check at ATTACH time matches the named peer.** Once those two facts are verified, the data flow is outside the kernel's responsibility and outside its verification surface.
 
@@ -387,3 +391,10 @@ When implementing the changes specified by this ADR, the following CLAUDE.md sec
   - The capability + identity composition is unchanged: channel caps live in the same `ProcessCapabilities` table, `sender_principal` stamping carries unmodified per [ADR-026](026-identity-transcription-at-the-kernel-ring.md).
 
 - **Revisit when:** the next channel-substrate extension lands (the Stream cap-shape work per [ADR-030](030-stream-cap-variant.md), or a doorbell / `SYS_WAIT_CHANNEL` block primitive). At that point the drift catalog here should be re-audited against the new code shape; new drift gets a new appendix entry rather than amending this one.
+
+## Divergence: 2026-12-15 — who a message is from, and the reply right
+
+- **Trigger:** sandbox review R10 (issue #18) and the narrowed-send design ([ADR-018](018-init-process-and-boot-manifest.md) § 2). § 1 did not say who writes a message's `from` or how a receiver may answer it. The code kept the answer in a `REPLY_ENDPOINT` static outside any lock, and a sender that had registered no endpoint sent its process slot as `from`, a number that usually named another service's endpoint.
+- **What changed:** § 1 now states both origin fields and the reply right. `SYS_WRITE` takes a fourth argument naming the caller's own endpoint to be answered on ([ADR-024](024-syscall-abi-crate.md)). The capability manager computes `from` and holds the reply mask, one bit per endpoint per process. Commits `4d9c40c` (`from`) and `229250a` (the reply right).
+- **What did not:** the message format, the queue bounds, the 256-byte limit, and the pipeline's order. Until manifest rows stop granting send on every endpoint (ADR-018, wire format v3), the reply right decides no send; it is covered by proof harnesses and host tests.
+- **Prior wording (for the record):** none; § 1 was silent on `from`. § Verification Stance ended its first paragraph at "The verification target is the same."

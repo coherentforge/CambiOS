@@ -8,7 +8,7 @@ docs/CambiOS.md:363:deferred
 docs/CambiOS.md:444:deferred
 docs/adr/001-smp-scheduling-and-lock-hierarchy.md:123:deferred
 docs/adr/003-content-addressed-storage-and-identity.md:240:deferred
-docs/adr/005-ipc-primitives-control-and-bulk.md:116:eventually
+docs/adr/005-ipc-primitives-control-and-bulk.md:120:eventually
 docs/adr/006-policy-service.md:216:eventually
 docs/adr/007-capability-revocation-and-telemetry.md:206:eventually
 docs/adr/007-capability-revocation-and-telemetry.md:210:eventually

@@ -312,6 +312,7 @@ Steady state: init supervises exits, dispatches restarts per policy
 let reserved_for = ENDPOINT_RESERVATIONS.owner(n);   // None = Unreserved
 
 // CapabilityManager::register_endpoint(caller, n, reserved_for)
+if n == 0 { return Err(SentinelEndpoint); }   // 0 is "no endpoint"
 match reserved_for {
     Some(aid) if principal_of(caller).aid() == &aid => { /* proceed */ }
     Some(_) => return Err(NotReservationOwner),
@@ -321,15 +322,22 @@ match reserved_for {
         Held(holder) => return Err(HeldByAnother(holder)),
     },
 }
-grant(caller, n, FULL)?;
+// Send and receive, added to what the caller already holds on n.
+// Registration confers neither delegate nor revoke.
+grant(caller, n, held(caller, n) | SEND | RECEIVE)?;
+let before = registrants[n];
 registrants[n] = Held(caller);
+if before != Held(caller) {
+    // A change of registrant: every reply right to n is cleared, and
+    // a replaced registrant keeps none of its own (ADR-005 § 1).
+}
 ```
 
 Every refusal reaches the caller as `PermissionDenied` with a `cap.denied` audit record ([ADR-007](007-capability-revocation-and-telemetry.md)); the caller holds nothing new and the endpoint's queue is not touched. A granted registration clears the queue: what was queued was addressed to an earlier registrant.
 
-The table is a flat `[EndpointReservation; MAX_ENDPOINTS]` — ARCHITECTURAL lockstep with `MAX_ENDPOINTS` (an endpoint that exists is reservable; at 64 endpoints the table is ~2 KB). Endpoints the manifest does not list stay `Unreserved`. An unreserved endpoint has at most one registrant: the record is a `[EndpointRegistrant; MAX_ENDPOINTS]` in the capability manager (`Free` or `Held(pid)`), written by a granted registration and freed when the registrant's capability table is dropped at reap. Without it the first registrant's messages were readable by any process that registered the same number after it. Endpoint 0 is structurally unreservable (it is the `REPLY_ENDPOINT` "unset" sentinel); endpoint 1 is init's.
+The table is a flat `[EndpointReservation; MAX_ENDPOINTS]` — ARCHITECTURAL lockstep with `MAX_ENDPOINTS` (an endpoint that exists is reservable; at 64 endpoints the table is ~2 KB). Endpoints the manifest does not list stay `Unreserved`. Every endpoint has at most one registrant: the record is a `[EndpointRegistrant; MAX_ENDPOINTS]` in the capability manager (`Free` or `Held(pid)`), written by a granted registration and freed when the registrant's capability table is dropped at reap. The registrant is the one process that may receive on the endpoint (the receive right alone is not enough: a manifest row holds it on its reserved endpoints from spawn) and the one process that may name it as a message's `from` ([ADR-005](005-ipc-primitives-control-and-bulk.md) § 1). Without the record the first registrant's messages were readable by any process that registered the same number after it. Endpoint 0 is not an endpoint: it is the value `from` carries when the sender has registered none, and it cannot be reserved, registered or sent to. Endpoint 1 is init's.
 
-Restarts need no table change by design: reservations are keyed by AID, not by process, so a restarted service binds the same manifest AID and legitimately re-registers the same endpoint; the registrant record is not consulted for a reserved endpoint and is overwritten by the new instance. It follows that two live processes bound to one AID can both register that AID's endpoint, the second replacing the first: nothing in the kernel limits a manifest row to one live instance ([STATUS.md](../../STATUS.md) Known issues). [ADR-019](019-process-fault-reaping-and-peer-generation.md)'s endpoint *generation* counter — not this table — is what signals "new incarnation" to clients.
+Restarts need no table change by design: reservations are keyed by AID, not by process, so a restarted service binds the same manifest AID and legitimately re-registers the same endpoint. The registrant record does not decide a reserved endpoint's registration, and the new instance's registration replaces it. A replacement is a change of registrant: from then on the replaced process cannot receive on the endpoint or name it as `from`, and every reply right to the endpoint is cleared. Two live processes bound to one AID can still exist, because nothing in the kernel limits a manifest row to one live instance ([STATUS.md](../../STATUS.md) Known issues); only the one that registered last holds the endpoint. [ADR-019](019-process-fault-reaping-and-peer-generation.md)'s endpoint *generation* counter — not this table — is what signals "new incarnation" to clients.
 
 ### Restart and backoff
 
@@ -382,7 +390,8 @@ Kernel-side additions are small and fit the verification posture:
 - The endpoint-reservation and spawn-grant tables are dense arrays with O(1) indexed / name-keyed lookup, written once at boot (the `BOOTSTRAP_PRINCIPAL` lifecycle — outside the lock hierarchy entirely).
 - The transcription parse is a bounded loop over `entry_count` fixed-size records — a pure function over a byte slice, shared with userspace via `cambios-manifest`, host-tested against every structural error case, and a natural Kani target ("parsed tables ≡ well-formed blob content").
 - `handle_spawn`'s manifest branch is a name-keyed table lookup plus a bounded grant-application loop.
-- The registration step is one function over the capability table and a dense registrant array, with three Kani harnesses (`verification/CLAIMS.md` C-20): one registrant per unreserved endpoint, exit frees every registration, a reserved endpoint admits only its AID.
+- The registration step is one function over the capability table and a dense registrant array, with Kani harnesses (`verification/CLAIMS.md` C-20, C-22): one registrant per unreserved endpoint, exit frees every registration, a reserved endpoint admits only its AID, registration confers send and receive only, a queue has one reader, endpoint 0 is never registered, and a message's `from` is the sender's own endpoint or none.
+- The reply mask's invariant ([ADR-005](005-ipc-primitives-control-and-bulk.md) § 1) and the send decision in its full order (kernel-endpoint gate, then table grant or reply bit) are properties of the capability table and are proven there (C-23).
 - Deleting `BootGate`, `BOOT_MODULE_ORDER`, and `SYS_MODULE_READY` removes more verification surface than the additions introduce.
 
 Init itself is user-space and is **not** in the kernel verification target. Its correctness is enforced through:
@@ -522,3 +531,11 @@ match endpoint_reservation_table[n] {
 ```
 
 and "Endpoints the manifest does not list stay `Unreserved` and behave exactly as today." The Restarts paragraph ended its first sentence at "legitimately re-registers the same endpoint." The threat-model table had no row for an unreserved endpoint, and § Verification Stance did not name the registration step.
+
+### 2026-12-15 — registration grants send and receive; every endpoint has one registrant; endpoint 0 is nobody's (commits 4d9c40c, 8d65230, 229250a)
+
+**Why the body changed.** § Endpoint reservation check showed `grant(caller, n, FULL)`: a registration conferred `delegate` and `revoke`, which no caller asked for and no manifest row declared, so any process could revoke another's capability on an endpoint it had registered (sandbox review R11, issue #19). The same section said the registrant record "is not consulted for a reserved endpoint", which left two live processes of one row both able to read the reserved endpoint's queue. And it called endpoint 0 the `REPLY_ENDPOINT` "unset" sentinel while the kernel let a process register it and sent a process slot, not 0, as the `from` of a sender with no endpoint (sandbox review R10, issue #18).
+
+**What it does not cover.** The exit-to-reap window named in the 2026-12-14 entry is unchanged. A manifest row can still have two live instances; the second takes the endpoint from the first. Manifest rows still grant send on every endpoint, so the reply right decides no send yet (wire format v3 removes the wildcard).
+
+**Prior wording (for the record).** The code block ended `grant(caller, n, FULL)?; registrants[n] = Held(caller);`. "An unreserved endpoint has at most one registrant". "Endpoint 0 is structurally unreservable (it is the `REPLY_ENDPOINT` "unset" sentinel)". "the registrant record is not consulted for a reserved endpoint and is overwritten by the new instance. It follows that two live processes bound to one AID can both register that AID's endpoint, the second replacing the first". Verification Stance: "with three Kani harnesses (`verification/CLAIMS.md` C-20): one registrant per unreserved endpoint, exit frees every registration, a reserved endpoint admits only its AID."

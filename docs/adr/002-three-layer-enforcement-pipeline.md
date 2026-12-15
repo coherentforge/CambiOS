@@ -65,7 +65,7 @@ Each layer is independently useful. Each layer returns a pass/fail decision. A f
 
 **Why it's in the middle:** This is the core access control. It runs after the pre-dispatch filter (which catches obviously wrong syscalls) but before the message is processed (so no state is modified for unauthorized operations).
 
-**Implementation:** `CapabilityManager::verify_access(process_id, endpoint, required_rights)` is called inside `send_message_with_capability()` and `recv_message_with_capability()`. Returns `PermissionDenied` if the process lacks the required rights.
+**Implementation:** `send_message_with_capability()` calls `CapabilityManager::verify_send(process_id, endpoint)`: an endpoint with the kernel at one end is refused, then the send is admitted if the table grants send on the endpoint or the sender's reply right for it is set ([ADR-005](005-ipc-primitives-control-and-bulk.md) § 1). `recv_message_with_capability()` calls `verify_receive(process_id, endpoint)`: the receive right, and being the endpoint's registrant ([ADR-018](018-init-process-and-boot-manifest.md) § Endpoint reservation check). Anything else is `PermissionDenied`.
 
 ### Layer 3: Interceptor Post-Capability
 
@@ -108,8 +108,8 @@ The non-escalation property is critical: a process with `{send, delegate}` can d
 
 The pipeline is not optional. There is no `send_message_unchecked()` or `bypass_verification()` in the codebase. The enforcement functions are the only IPC code paths:
 
-- `send_message_with_capability()` is the only send path. It calls `verify_access()` and `on_send()`.
-- `recv_message_with_capability()` is the only recv path. It calls `verify_access()` and `on_recv()`.
+- `send_message_with_capability()` is the only send path. It calls `verify_send()` and `on_send()`.
+- `recv_message_with_capability()` is the only recv path. It calls `verify_receive()` and `on_recv()`.
 - `SyscallDispatcher::dispatch()` is the only syscall entry. It calls `on_syscall()`.
 - `loader::build_process()` is the only binary load path. It takes a `VerifiedImage`, which only `loader::verify_image()` constructs, and `verify_image()` calls `BinaryVerifier::verify()`.
 
@@ -308,3 +308,14 @@ The `BinaryVerifier` trait, the two verifiers, the deny reasons, and the rule th
 #### Prior wording (for the record)
 
 "`load_elf_process()` is the only binary load path. It calls `BinaryVerifier::verify()`."
+
+### 2026-12-15 — Layer 2 is `verify_send` and `verify_receive`
+
+- **Date:** 2026-12-15
+- **Implementation:** commits `8d65230` (`ipc: registration grants send and receive; a queue has one reader`) and `229250a` (`ipc: the reply right, and a send decision that starts at the kernel gate`)
+- **Trigger:** issues #18 and #19 and the reply right ([ADR-005](005-ipc-primitives-control-and-bulk.md) § Divergence 2026-12-15).
+- **What changed:** the send check is the kernel-endpoint gate, then a table grant or the reply right. The receive check adds "the caller is the endpoint's registrant" to the receive right. The four kernel endpoints' own gates in `handle_write` still run first; the table check now refuses those four as well, so the refusal no longer rests on the dispatcher alone.
+
+#### Prior wording (for the record)
+
+"`CapabilityManager::verify_access(process_id, endpoint, required_rights)` is called inside `send_message_with_capability()` and `recv_message_with_capability()`. Returns `PermissionDenied` if the process lacks the required rights." Both Mandatory Enforcement bullets said "It calls `verify_access()`".
