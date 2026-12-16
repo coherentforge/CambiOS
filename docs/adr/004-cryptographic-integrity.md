@@ -82,14 +82,11 @@ The `content_hash` field type (`[u8; 32]`) does not change. All ObjectStore trai
 
 **On `ObjDelete`:** Ownership check already enforced (only owner's Principal can delete). No additional signature work needed — the ownership check is via `sender_principal` (kernel-stamped, unforgeable).
 
-### Bootstrap Principal Upgrade
+### Bootstrap Principal
 
-Replace the deterministic seed with real entropy:
+The bootstrap Principal is the trust anchor for every signature the kernel checks at boot: boot modules, the boot manifest, and the volume header of [ADR-032](032-full-disk-encryption-below-substrate.md). The kernel holds only its public key, compiled in from `bootstrap_pubkey.bin` (the CKEY v1 format of [ADR-025](025-principal-as-aid.md)). No bootstrap private key enters kernel memory.
 
-- **x86_64:** `RDRAND` instruction (hardware random number generator)
-- **AArch64:** Read from Limine's entropy or ARM generic random (`RNDR` if available)
-
-The bootstrap Principal becomes a real Ed25519 keypair. The private key is stored in a kernel static (Phase 0/1) and later moves to the key store service.
+No commit carries the key or its secret. Each checkout that builds a kernel generates its own Ed25519 key pair from local entropy (`make gen-bootstrap-key`), compiles the public half in, and signs its modules with the secret half, so a kernel trusts exactly the key its own build signed with: whoever compiles CambiOS is the bootstrap Principal of what they compiled ([identity.md § The Bootstrap Principal](../identity.md)). A YubiKey's signing key can take the role (`SIGN_MODE=yubikey`). A hardware-held bootstrap key as the default is identity.md's v1+ target, gated on distribution.
 
 ### Signed ELF Modules
 
@@ -121,7 +118,7 @@ The existing property holds: a binary that fails verification causes zero side e
 
 ### Key Store Service (Phase 1C)
 
-The private key for the bootstrap identity moves from a kernel static to a user-space capability-gated service:
+Private signing keys are held by a user-space capability-gated service, never by the kernel:
 
 - The key store registers an IPC endpoint
 - Signing operations are IPC requests: "sign this data with key X"
@@ -162,11 +159,11 @@ The upgrade is designed to be incremental and non-breaking:
 
 1. **Add crate dependencies.** Build passes — no code changes yet.
 2. **Replace FNV-1a with Blake3 in `compute_hash()`.** All existing tests pass — the hash function is opaque to callers.
-3. **Generate real bootstrap keypair.** Replace deterministic seed with RDRAND/entropy-derived Ed25519 keypair.
+3. **Generate the bootstrap key pair off the target.** Each building checkout generates its own from local entropy; no seed or key in the source tree.
 4. **Add signature verification to `ObjPut`.** New objects must be properly signed. Existing Phase 0 test objects will need updated test helpers that produce valid signatures.
 5. **Build host-side signing tool.** Sign hello.elf and fs-service ELF at build time.
 6. **Extend BinaryVerifier.** Require valid signature on ELF load.
-7. **Implement key store service.** Move private key out of kernel static.
+7. **Implement key store service.** It holds user-owned signing keys; the kernel holds none.
 
 Steps 1–4 can be done in a single commit. Steps 5–6 are a second commit. Step 7 is a separate phase.
 
@@ -177,8 +174,8 @@ Steps 1–4 can be done in a single commit. Steps 5–6 are a second commit. Ste
 | Content integrity | FNV-1a — trivially collidable | Blake3 — collision-resistant |
 | Ownership proof | Claimed but not verified | Ed25519 signature verification |
 | Module provenance | Structural checks only | Signed by trusted Principal |
-| Identity binding | Deterministic seed | Real entropy, real keypair |
-| Key isolation | Private key in kernel static | Key store service (Phase 1C) |
+| Identity binding | Deterministic seed | Key pair generated per checkout from local entropy; no key in the source tree |
+| Key isolation | Private key in kernel static | No private key in the kernel; the bootstrap secret stays with the build (a file only its owner can read, or a YubiKey) |
 
 ## What This Does Not Cover
 
@@ -210,7 +207,7 @@ New tests to add:
 - ObjPut accepts objects with valid signatures
 - BinaryVerifier rejects unsigned ELF
 - BinaryVerifier accepts properly signed ELF
-- Bootstrap keypair is non-deterministic across boots (RDRAND-based)
+- No tracked file holds a bootstrap key (`make check-tracked-keys`); a module signed with another key is refused at boot
 
 ## References
 
@@ -304,3 +301,40 @@ The ADR's §Key Store Service describes a forward path where "the private key fo
 - **Ed25519 + Blake3 as the chosen primitives** stand. ADR-025 reframes what the 32 bytes *mean* (AID, not necessarily a public key) but keeps the algorithm choices made here.
 - **The trust anchor at boot** is still "the bootstrap Principal," just sourced from a compile-time file instead of runtime entropy. The verifier-side properties (collision-resistance, non-forgeability of the signing identity) are unchanged.
 - **The `SignatureAlgo` enum + variable-length signature field** anticipated in §What This Does Not Cover for the post-quantum upgrade survives as the right shape under ADR-025's crypto-agility plumbing.
+
+> **Correction, 2026-12-16.** This entry's account of the committed key was wrong when it was written. `bootstrap_pubkey.bin` was never exported from a YubiKey: it was the public key of the seed the Makefile signed with by default (`SIGN_MODE=seed`; the seed's bytes spell `ArcOS-Bootstrap-Identity-Phase0!`), committed on 2026-04-06 (`391aa4e`) and rewrapped into CKEY v1 by `d41a16e`. So "in production, the private key ... has always lived on the YubiKey" did not hold, and neither did the non-forgeability claimed above: every default kernel trusted a key anyone reading the repository could derive. The 2026-12-16 entry below records the fix.
+
+### 2026-12-16 — The bootstrap key is generated per checkout; the committed key and seed are gone
+
+- **Implementation:** the commit before this text, `build: every kernel trusts a key its own checkout generated`.
+- **Trigger:** a review of the Makefile found the default signing mode was `seed`, with the seed written in the Makefile, and the committed `bootstrap_pubkey.bin` proved to be that seed's public key (the correction under the 2026-05-01 entry). The body still described the runtime-entropy plan the 2026-05-01 entry had superseded, and § Security Properties Gained claimed "real entropy, real keypair".
+
+#### What changed
+
+The key: `tools/gen-bootstrap-key` derives the key pair from a seed it generates once per checkout and keeps there; `bootstrap_pubkey.bin` and the signing seed are gitignored, and `make check-tracked-keys` (CI and the pre-commit hook) fails when git tracks a key file. Every kernel build depends on the key, so the kernel and the modules signed with it always come from one key. The kernel's `dev-piv` feature, which chose between the committed key and a generated one, is gone. A YubiKey stays available as the signing source (`SIGN_MODE=yubikey`), with the kernel trusting its exported key.
+
+The body: § Bootstrap Principal (was § Bootstrap Principal Upgrade), the lead sentence of § Key Store Service, Migration Path steps 3 and 7, two rows of § Security Properties Gained, one test bullet in § Verification.
+
+#### Prior wording
+
+§ Bootstrap Principal Upgrade:
+
+> Replace the deterministic seed with real entropy:
+>
+> - **x86_64:** `RDRAND` instruction (hardware random number generator)
+> - **AArch64:** Read from Limine's entropy or ARM generic random (`RNDR` if available)
+>
+> The bootstrap Principal becomes a real Ed25519 keypair. The private key is stored in a kernel static (Phase 0/1) and later moves to the key store service.
+
+§ Key Store Service, lead: "The private key for the bootstrap identity moves from a kernel static to a user-space capability-gated service:"
+
+Migration Path: "3. **Generate real bootstrap keypair.** Replace deterministic seed with RDRAND/entropy-derived Ed25519 keypair." and "7. **Implement key store service.** Move private key out of kernel static."
+
+§ Security Properties Gained: "Identity binding | Deterministic seed | Real entropy, real keypair" and "Key isolation | Private key in kernel static | Key store service (Phase 1C)".
+
+§ Verification: "Bootstrap keypair is non-deterministic across boots (RDRAND-based)".
+
+#### What did *not* change
+
+- The verification path: Ed25519 over the ARCSIG trailer, checked against the bootstrap Principal before any frame is allocated.
+- The CKEY v1 file format ([ADR-025](025-principal-as-aid.md)).

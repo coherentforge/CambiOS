@@ -15,9 +15,9 @@ CambiOS brands itself "Security First" with hardware-rooted (YubiKey) cryptograp
 
 The kernel's identity gate ([ADR-026](026-identity-transcription-at-the-kernel-ring.md)), capability machinery ([ADR-000](000-zta-and-cap.md)), and ACL checks ([ADR-029](029-posix-file-storage-model.md) § Decision 3) all run *inside* a booted, trusted CambiOS. An attacker with offline disk access bypasses every one of them. The only mitigation at that layer is cryptographic — encrypt the bytes such that "having the disk" isn't enough; the attacker also needs the unwrap credential.
 
-### 2. Hardware root of trust already exists; the runtime path is the gap
+### 2. The verification anchor exists; the runtime YubiKey path is the gap
 
-The bootstrap pubkey is YubiKey-derived and baked into the kernel binary ([ADR-004](004-cryptographic-integrity.md) Phase 1B). Signed-ELF verification works. What does *not* exist yet is the **runtime YubiKey path in `user/key-store-service/`** — it currently runs in degraded mode (no runtime PIV channel) per [STATUS.md](../../STATUS.md). FDE forces that gap to be closed: an FDE-with-YubiKey-primary unlock cannot work until key-store-service can talk to the YubiKey at runtime. The forcing function is structural, not optional.
+The bootstrap public key is baked into the kernel binary ([ADR-004](004-cryptographic-integrity.md) § Bootstrap Principal), and signed-ELF verification works against it. What does *not* exist yet is the **runtime YubiKey path in `user/key-store-service/`** — it currently runs in degraded mode (no runtime PIV channel) per [STATUS.md](../../STATUS.md). FDE forces that gap to be closed: an FDE-with-YubiKey-primary unlock cannot work until key-store-service can talk to the YubiKey at runtime. The forcing function is structural, not optional.
 
 ### 3. Block-device-level encryption is the right architectural layer
 
@@ -50,7 +50,7 @@ The volume header carries `cipher_id: u32` for future additivity — Adiantum or
 
 ### 3. Volume UUID = bootstrap AID at format time
 
-The volume header carries a `volume_uuid: [u8; 32]` field set at format time to the bootstrap Principal's AID (the 32-byte YubiKey-derived public key per ADR-025). Stable forever; recovery operations do not change it.
+The volume header carries a `volume_uuid: [u8; 32]` field set at format time to the bootstrap Principal's AID (the 32-byte bootstrap public key per ADR-025). Stable forever; recovery operations do not change it.
 
 Properties:
 
@@ -285,7 +285,7 @@ Use a TPM (or fTPM, or Intel ME equivalent) to wrap the master key; YubiKey is t
 
 **Why considered.** TPM is widely available on commodity hardware.
 
-**Why rejected.** YubiKey is the project's chosen hardware root of trust (per project memory + ADR-004 + bootstrap_pubkey.bin pattern). TPM introduces a second cryptographic vendor surface, a TPM-attestation story we don't have, and conflicts with the "no telemetry, no phone-home" stance ([CambiOS.md](../CambiOS.md) project vision — TPMs vary in remote-attestation behavior). Single hardware root of trust = YubiKey.
+**Why rejected.** YubiKey is the project's chosen hardware root of trust ([identity.md § Identity, Concretely: The Hardware Key](../identity.md)). TPM introduces a second cryptographic vendor surface, a TPM-attestation story we don't have, and conflicts with the "no telemetry, no phone-home" stance ([CambiOS.md](../CambiOS.md) project vision — TPMs vary in remote-attestation behavior). Single hardware root of trust = YubiKey.
 
 ## Migration Path
 
@@ -349,3 +349,9 @@ When this ADR's implementation lands:
 **Constants moved in lockstep** (`cambios-fde-proto`): `FDE_MASTER_KEY_LEN: 32 → 64`, `WRAP_ENV_CIPHERTEXT_LEN: 48 → 80`, `WRAP_ENV_LEN: 80 → 112`. `WRAP_KDF_CONTEXT` date `2026-05-18 → 2026-05-20` (the derivation procedure itself is unchanged — same Blake3-derive of ECDH-shared into a 32-byte ChaCha20-Poly1305 key; the date marker tracks envelope-spec lock).
 
 **cipher_id = 0x01** is reused for the corrected shape. No formatted volumes exist in production at the time of this Divergence (pre-user); the interim spec has zero on-disk presence. Future cipher additions land at 0x02+.
+
+### 2026-12-16: the bootstrap key is not YubiKey-derived
+
+**Prior wording:** § Problem item 2 was headed "Hardware root of trust already exists; the runtime path is the gap" and began "The bootstrap pubkey is YubiKey-derived and baked into the kernel binary ([ADR-004] Phase 1B). Signed-ELF verification works." § 3 described the volume UUID as "the 32-byte YubiKey-derived public key per ADR-025". Option E cited "project memory + ADR-004 + bootstrap_pubkey.bin pattern" for YubiKey as the root of trust.
+
+**Current wording:** this body. The bootstrap key was the public key of a seed written in the Makefile; since 2026-12-16 each checkout generates its own ([ADR-004](004-cryptographic-integrity.md) § Divergence 2026-12-16). Nothing in this ADR's design changes: the volume header is still signed by the bootstrap key and verified against the kernel's copy, and `run-quiet-dev-piv` signs it with the generated key through the dev-PIV bundle.
