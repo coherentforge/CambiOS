@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2024-2026 Jason Ricca and CambiOS contributors
+#
+# ADR links that end in a line anchor and predate the check in
+# tools/check-adrs.py (2026-12-16). Format: `<adr file name> <link target>`,
+# one per occurrence.
+#
+# This list only shrinks. A new line-anchored link fails `make check-adrs`:
+# name the symbol and link the file. When an entry's link is rewritten or
+# removed, delete its line here in the same change; a line left behind
+# fails the check too. Most of these sit in Divergence entries, which are
+# kept as written; the ones in ADR bodies are for whoever next edits that
+# ADR (body edits go to the maintainer first).
+001-smp-scheduling-and-lock-hierarchy.md ../../src/lib.rs#L208
+001-smp-scheduling-and-lock-hierarchy.md ../../src/ipc/mod.rs#L978
+001-smp-scheduling-and-lock-hierarchy.md ../../src/scheduler/mod.rs#L983
+001-smp-scheduling-and-lock-hierarchy.md ../../src/scheduler/mod.rs#L187
+001-smp-scheduling-and-lock-hierarchy.md ../../src/lib.rs#L67-L79
+003-content-addressed-storage-and-identity.md ../../src/lib.rs#L533
+003-content-addressed-storage-and-identity.md ../../src/lib.rs#L74-L79
+003-content-addressed-storage-and-identity.md ../../src/fs/mod.rs#L380-L397
+003-content-addressed-storage-and-identity.md ../../src/fs/mod.rs#L242-L261
+003-content-addressed-storage-and-identity.md ../../src/fs/mod.rs#L244
+004-cryptographic-integrity.md ../../src/loader/mod.rs#L287-L360
+004-cryptographic-integrity.md ../../src/syscalls/dispatcher.rs#L1404
+004-cryptographic-integrity.md ../../src/syscalls/dispatcher.rs#L1666
+004-cryptographic-integrity.md ../../src/microkernel/main.rs#L1963-L2010
+004-cryptographic-integrity.md ../../src/microkernel/main.rs#L1929-L1943
+004-cryptographic-integrity.md ../../src/syscalls/dispatcher.rs#L1617-L1656
+007-capability-revocation-and-telemetry.md ../../src/ipc/capability.rs#L720
+011-graphics-architecture-and-scaling.md ../../src/microkernel/main.rs#L273
+022-wall-clock-time.md ../../user/udp-stack/src/main.rs#L628-L648
+022-wall-clock-time.md ../../user/udp-stack/src/main.rs#L650-L694
+026-identity-transcription-at-the-kernel-ring.md ../../src/ipc/capability.rs#L231
+026-identity-transcription-at-the-kernel-ring.md ../../src/ipc/capability.rs#L231
+027-service-clusters.md ../../user/compositor/src/main.rs#L565
+027-service-clusters.md ../../src/ipc/channel.rs#L88
+027-service-clusters.md ../../src/ipc/capability.rs#L103
+027-service-clusters.md ../../src/ipc/capability.rs#L26
+034-deferred-task-resource-reclamation.md ../../src/syscalls/dispatcher.rs#L529
+034-deferred-task-resource-reclamation.md ../../src/syscalls/dispatcher.rs#L557
+034-deferred-task-resource-reclamation.md ../../src/syscalls/dispatcher.rs#L2503

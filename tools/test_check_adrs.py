@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2024-2026 Jason Ricca and CambiOS contributors
-"""Host tests for tools/check-adrs.py's reading-map check: every ADR that
-is not Superseded or Stale is named in CLAUDE.md's "Required Reading by
-Subsystem" section, and a missing section is an error, not a pass. Run
-with `make test-tools`. Stdlib only."""
+"""Host tests for two of tools/check-adrs.py's checks. The reading map:
+every ADR that is not Superseded or Stale is named in CLAUDE.md's
+"Required Reading by Subsystem" section, and a missing section is an
+error, not a pass. Line anchors: a link ending in `#Lnnn` is refused
+unless the baseline lists it, and the baseline only shrinks. Run with
+`make test-tools`. Stdlib only."""
 import importlib.util
 import unittest
 from pathlib import Path
@@ -52,6 +54,70 @@ class ReadingMap(unittest.TestCase):
     def test_the_real_tree(self):
         text = gate.CLAUDE_MD.read_text(encoding="utf-8")
         self.assertEqual(gate.check_reading_map(gate.scan(), text), [])
+
+
+def adr_text(name, text):
+    return {"num": name[:3], "path": Path(name), "text": text}
+
+
+class LineAnchors(unittest.TestCase):
+    """A link that ends in a line anchor is refused unless the baseline
+    lists it, and a baseline entry whose link is gone is refused too."""
+
+    BASE = "007-x.md ../../src/ipc/capability.rs#L720\n"
+
+    def baseline(self, text=None):
+        return gate.parse_line_anchor_baseline(self.BASE if text is None else text)
+
+    def test_a_plain_file_link_passes(self):
+        a = adr_text("001-x.md", "See `Message` in [src/ipc/mod.rs](../../src/ipc/mod.rs).")
+        self.assertEqual(gate.check_line_anchors([a], self.baseline("")), [])
+
+    def test_a_new_line_anchor_is_flagged(self):
+        a = adr_text("001-x.md", "See [mod.rs:172](../../src/ipc/mod.rs#L172).")
+        errors = gate.check_line_anchors([a], self.baseline(""))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("../../src/ipc/mod.rs#L172", errors[0])
+
+    def test_a_line_range_is_flagged(self):
+        a = adr_text("001-x.md", "See [x](../../src/lib.rs#L67-L79) and [y](../../src/lib.rs#L5-9).")
+        self.assertEqual(len(gate.check_line_anchors([a], self.baseline(""))), 2)
+
+    def test_a_baselined_anchor_passes(self):
+        a = adr_text("007-x.md", "At [capability.rs:720](../../src/ipc/capability.rs#L720).")
+        self.assertEqual(gate.check_line_anchors([a], self.baseline()), [])
+
+    def test_the_baseline_is_per_adr(self):
+        a = adr_text("008-x.md", "At [capability.rs:720](../../src/ipc/capability.rs#L720).")
+        b = adr_text("007-x.md", "At [capability.rs:720](../../src/ipc/capability.rs#L720).")
+        errors = gate.check_line_anchors([a, b], self.baseline())
+        self.assertEqual(len(errors), 1)
+        self.assertIn("008-x.md", errors[0])
+
+    def test_a_second_copy_of_a_baselined_anchor_is_flagged(self):
+        link = "[c](../../src/ipc/capability.rs#L720)"
+        a = adr_text("007-x.md", f"{link} and again {link}")
+        self.assertEqual(len(gate.check_line_anchors([a], self.baseline())), 1)
+        self.assertEqual(gate.check_line_anchors([a], self.baseline(self.BASE * 2)), [])
+
+    def test_a_baseline_entry_whose_anchor_is_gone_is_flagged(self):
+        a = adr_text("007-x.md", "Now names `revoke` in [capability.rs](../../src/ipc/capability.rs).")
+        errors = gate.check_line_anchors([a], self.baseline())
+        self.assertEqual(len(errors), 1)
+        self.assertIn("delete the line", errors[0])
+
+    def test_a_heading_anchor_is_not_a_line_anchor(self):
+        a = adr_text("001-x.md", "See [§ Divergence](002-x.md#divergence) and [L](x.md#Later).")
+        self.assertEqual(gate.check_line_anchors([a], self.baseline("")), [])
+
+    def test_baseline_comments_and_blanks_are_skipped(self):
+        parsed = gate.parse_line_anchor_baseline("# note\n\n" + self.BASE)
+        self.assertEqual(sum(parsed.values()), 1)
+
+    def test_the_real_tree(self):
+        baseline = gate.parse_line_anchor_baseline(
+            gate.LINE_ANCHOR_BASELINE.read_text(encoding="utf-8"))
+        self.assertEqual(gate.check_line_anchors(gate.scan(), baseline), [])
 
 
 if __name__ == "__main__":

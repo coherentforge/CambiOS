@@ -15,12 +15,22 @@ ADR the map never names is a subsystem with nothing to check: ten ADRs
 and the whole network stack were missing from it before this check
 (2026-12-01). A missing section is an error, not a pass.
 
+Also refuses a link that ends in a line anchor (`file.rs#L123`). The
+line moves when the file is edited and the link then points at
+something else: four such links in three ADRs had drifted by 2026-12-16,
+one to a field that had been renamed. Name the symbol and link the
+file. The anchors that predate the check are listed in
+tools/check-adrs-line-anchors-baseline.txt, most of them in Divergence
+entries that are kept as written; the list may only shrink, so an
+entry whose anchor is gone is an error too.
+
 Regenerates docs/adr/INDEX.md from scanned metadata on every run.
 
 Exit status:
   0 — all references resolve cleanly and the reading map is complete
-  1 — one or more stale or invalid references found, or an ADR the
-      reading map does not name
+  1 — one or more stale or invalid references found, an ADR the
+      reading map does not name, a new line anchor, or a baseline
+      entry whose anchor is gone
   2 — ADR directory missing or unreadable
 
 Scope: ADR-to-ADR references, and the reading map's coverage of the
@@ -31,6 +41,7 @@ tool rather than adding a second.
 
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,6 +49,10 @@ ADR_DIR = ROOT / "docs" / "adr"
 INDEX_PATH = ADR_DIR / "INDEX.md"
 CLAUDE_MD = ROOT / "CLAUDE.md"
 READING_MAP_HEADING = "## Required Reading by Subsystem"
+LINE_ANCHOR_BASELINE = ROOT / "tools" / "check-adrs-line-anchors-baseline.txt"
+# A markdown link target that ends in a line anchor: `(path#L12)`,
+# `(path#L12-L40)`.
+LINE_ANCHOR_RE = re.compile(r"\]\(([^)\s]*#L\d+(?:-L?\d+)?)\)")
 
 ADR_FILE_RE = re.compile(r"^(\d{3})-.*\.md$")
 REF_RE = re.compile(r"ADR-(\d{3})")
@@ -138,6 +153,43 @@ def check_reading_map(adrs, claude_md_text):
     return errors
 
 
+def parse_line_anchor_baseline(text):
+    """Baseline lines are `<adr file name> <link target>`; `#` comments
+    and blank lines are skipped. A link an ADR carries twice is listed
+    twice."""
+    entries = Counter()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, _, target = line.partition(" ")
+        entries[(name, target.strip())] += 1
+    return entries
+
+
+def check_line_anchors(adrs, baseline):
+    """Flag a line-anchored link the baseline does not list, and a
+    baseline entry no ADR carries any more. Returns error strings."""
+    found = Counter()
+    for a in adrs:
+        for target in LINE_ANCHOR_RE.findall(a["text"]):
+            found[(a["path"].name, target)] += 1
+    errors = []
+    for (name, target), n in sorted(found.items()):
+        if n > baseline.get((name, target), 0):
+            errors.append(
+                f"{name} links to a line number ({target}): the line moves when "
+                f"the file is edited. Name the symbol and link the file"
+            )
+    for (name, target), n in sorted(baseline.items()):
+        if n > found.get((name, target), 0):
+            errors.append(
+                f"{LINE_ANCHOR_BASELINE.name} lists `{name} {target}`, which "
+                f"{name} no longer carries: delete the line"
+            )
+    return errors
+
+
 def regenerate_index(adrs):
     """Rewrite docs/adr/INDEX.md from scanned metadata."""
     lines = [
@@ -177,6 +229,14 @@ def main():
         errors.append(f"CLAUDE.md unreadable ({e}); the reading-map check cannot run")
     else:
         errors.extend(check_reading_map(adrs, claude_md_text))
+    try:
+        baseline_text = LINE_ANCHOR_BASELINE.read_text(encoding="utf-8")
+    except OSError as e:
+        errors.append(
+            f"{LINE_ANCHOR_BASELINE.name} unreadable ({e}); the line-anchor check cannot run"
+        )
+    else:
+        errors.extend(check_line_anchors(adrs, parse_line_anchor_baseline(baseline_text)))
     regenerate_index(adrs)
     if errors:
         print(f"ADR check found {len(errors)} issue(s):", file=sys.stderr)
