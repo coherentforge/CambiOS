@@ -602,8 +602,6 @@ const ICR_LEVEL_ASSERT: u32 = 1 << 14;
 /// HARDWARE: Intel SDM Vol 3 §10.6.1 — ICR destination shorthand
 /// encoding 0b00, "no shorthand" (use destination field).
 const ICR_DEST_NO_SHORTHAND: u32 = 0b00 << 18;
-/// HARDWARE: Intel SDM Vol 3 §10.6.1 — ICR shorthand 0b01, self.
-const ICR_DEST_SELF: u32 = 0b01 << 18;
 /// HARDWARE: Intel SDM Vol 3 §10.6.1 — ICR shorthand 0b10,
 /// all processors including self.
 const ICR_DEST_ALL_INCLUDING_SELF: u32 = 0b10 << 18;
@@ -666,19 +664,4 @@ pub unsafe fn send_ipi_all_excluding_self(vector: u8) {
     // Write ICR Low: vector + Fixed + level assert + all-excluding-self shorthand.
     regs.icr_low
         .write(vector as u32 | ICR_DELIVERY_FIXED | ICR_LEVEL_ASSERT | ICR_DEST_ALL_EXCLUDING_SELF);
-}
-
-/// Send a fixed IPI to self.
-///
-/// # Safety
-/// APIC must be initialized. Vector must be registered in this CPU's IDT.
-pub unsafe fn send_ipi_self(vector: u8) {
-    // SAFETY: the APIC was initialized (ADR-036 § 3). One construction.
-    let regs = unsafe { lapic() };
-    wait_for_ipi_delivery(regs);
-
-    regs.icr_high.write(0);
-
-    regs.icr_low
-        .write(vector as u32 | ICR_DELIVERY_FIXED | ICR_LEVEL_ASSERT | ICR_DEST_SELF);
 }

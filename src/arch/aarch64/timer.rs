@@ -23,7 +23,7 @@
 //! | Interrupt         | LVT vector (32)     | PPI INTID 30          |
 //! | Config registers  | MMIO (APIC page)    | System registers      |
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// PPI INTID for the physical non-secure EL1 timer.
 pub const TIMER_PPI_INTID: u32 = 30;
@@ -33,9 +33,6 @@ static COUNTER_FREQ: AtomicU32 = AtomicU32::new(0);
 
 /// Timer reload value (ticks per period). Set once during init.
 static TIMER_RELOAD: AtomicU32 = AtomicU32::new(0);
-
-/// Boot timestamp (counter value at init time).
-static BOOT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Read the system counter frequency from CNTFRQ_EL0.
 ///
@@ -76,17 +73,6 @@ pub fn frequency() -> u32 {
     COUNTER_FREQ.load(Ordering::Relaxed)
 }
 
-/// Get elapsed time in milliseconds since boot.
-pub fn elapsed_ms() -> u64 {
-    let freq = COUNTER_FREQ.load(Ordering::Relaxed) as u64;
-    if freq == 0 {
-        return 0;
-    }
-    let boot = BOOT_COUNTER.load(Ordering::Relaxed);
-    let now = read_counter();
-    ((now - boot) * 1000) / freq
-}
-
 /// Initialize the ARM Generic Timer for periodic interrupts.
 ///
 /// Reads the counter frequency, computes the reload value for the
@@ -112,9 +98,6 @@ pub unsafe fn init(frequency_hz: u32) -> Result<(), crate::boot::BootError> {
     // For 100 Hz at 62.5 MHz: 625_000 ticks
     let reload = cnt_freq / frequency_hz;
     TIMER_RELOAD.store(reload, Ordering::Release);
-
-    // Record boot timestamp
-    BOOT_COUNTER.store(read_counter(), Ordering::Release);
 
     // Standard ARM Generic Timer init sequence; interrupts masked during boot.
 
@@ -253,30 +236,9 @@ mod tests {
     }
 
     #[test]
-    fn test_elapsed_ms_calculation() {
-        // Simulate: freq=62.5MHz, boot at counter 1000, now at counter 63_501_000
-        // Elapsed ticks: 63_500_000, elapsed ms: 63_500_000 * 1000 / 62_500_000 = 1016ms
-        let freq: u64 = 62_500_000;
-        let boot: u64 = 1000;
-        let now: u64 = 63_501_000;
-        let elapsed = ((now - boot) * 1000) / freq;
-        assert_eq!(elapsed, 1016);
-    }
-
-    #[test]
-    fn test_elapsed_ms_zero_freq() {
-        // If freq is 0 (not initialized), elapsed_ms should return 0
-        let freq: u64 = 0;
-        if freq == 0 {
-            assert_eq!(0u64, 0); // elapsed_ms() returns 0 early
-        }
-    }
-
-    #[test]
     fn test_atomics_initial_values() {
         // Verify initial atomic state
         assert_eq!(COUNTER_FREQ.load(Ordering::Relaxed), 0);
         assert_eq!(TIMER_RELOAD.load(Ordering::Relaxed), 0);
-        assert_eq!(BOOT_COUNTER.load(Ordering::Relaxed), 0);
     }
 }

@@ -23,7 +23,6 @@
 //! | ICC_PMR_EL1     | Priority mask (write)            |
 //! | ICC_SRE_EL1     | System register enable           |
 //! | ICC_IGRPEN1_EL1 | Group 1 interrupt enable         |
-//! | ICC_SGI1R_EL1   | Software Generated Interrupt     |
 
 use crate::arch::mmio::{ReadOnly, ReadWrite, RegVal};
 use crate::boot::BootError;
@@ -113,23 +112,6 @@ pub unsafe fn write_eoi() {
     }
 }
 
-/// Read the current CPU's ID from MPIDR_EL1.
-///
-/// Returns the Aff0 field (lowest 8 bits of affinity), which is the
-/// per-cluster CPU number on most platforms.
-pub fn read_cpu_id() -> u32 {
-    let mpidr: u64;
-    // SAFETY: Reading MPIDR_EL1 is always safe at EL1.
-    unsafe {
-        core::arch::asm!(
-            "mrs {0}, mpidr_el1",
-            out(reg) mpidr,
-            options(nostack, nomem, preserves_flags),
-        );
-    }
-    (mpidr & 0xFF) as u32  // Aff0
-}
-
 /// Initialize the GICv3 CPU interface via system registers.
 ///
 /// Enables Group 1 interrupts, sets priority mask to accept all,
@@ -176,32 +158,6 @@ pub unsafe fn init() {
             "msr S3_0_C12_C12_7, {tmp}",  // ICC_IGRPEN1_EL1
             "isb",
             tmp = out(reg) _,
-        );
-    }
-}
-
-/// Send an SGI (Software Generated Interrupt) to another CPU.
-///
-/// On GICv3, writes ICC_SGI1R_EL1 with the target affinity and INTID.
-///
-/// # Safety
-/// Must be called from EL1. `intid` must be in range 0..16.
-pub unsafe fn send_sgi(target_aff: u64, intid: u8) {
-    debug_assert!(intid < 16, "SGI INTID must be 0-15");
-    // ICC_SGI1R_EL1 format:
-    // [55:48] = Aff3, [39:32] = Aff2, [23:16] = Aff1
-    // [15:0]  = TargetList (bitmask of Aff0 targets)
-    // [27:24] = INTID
-    // For simplicity: target a single CPU by Aff0 value
-    let aff0 = target_aff & 0xFF;
-    let target_list = 1u64 << aff0;
-    let val = ((intid as u64) << 24) | target_list;
-    // SAFETY: Writing ICC_SGI1R_EL1 from EL1 sends an SGI to the target CPU.
-    unsafe {
-        core::arch::asm!(
-            "msr S3_0_C12_C11_5, {0}",  // ICC_SGI1R_EL1
-            in(reg) val,
-            options(nostack, nomem),
         );
     }
 }
@@ -624,19 +580,6 @@ pub unsafe fn enable_spi(intid: u32) {
     // SAFETY: the GICD was initialized (ADR-036 § 3). One construction.
     let regs = unsafe { gicd() };
     regs.isenabler[reg_idx].write(bit);
-}
-
-/// Disable a Shared Peripheral Interrupt (SPI) in the distributor.
-///
-/// # Safety
-/// GICD must be initialized. `intid` must be in range 32..1020.
-pub unsafe fn disable_spi(intid: u32) {
-    debug_assert!((32..1020).contains(&intid));
-    let reg_idx = (intid / 32) as usize; // <= 31 for intid < 1020
-    let bit = 1u32 << (intid % 32);
-    // SAFETY: the GICD was initialized (ADR-036 § 3). One construction.
-    let regs = unsafe { gicd() };
-    regs.icenabler[reg_idx].write(bit);
 }
 
 /// Disable `intid` for this CPU wherever it is enabled: an SGI or PPI
