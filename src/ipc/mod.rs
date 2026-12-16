@@ -825,14 +825,6 @@ impl IpcManager {
         !self.queues[endpoint.0 as usize].is_empty()
     }
 
-    /// Get the queue for an endpoint (for testing/inspection)
-    pub fn get_queue(&self, endpoint: EndpointId) -> Option<&EndpointQueue> {
-        if endpoint.0 >= MAX_ENDPOINTS as u32 {
-            return None;
-        }
-        Some(&self.queues[endpoint.0 as usize])
-    }
-
     /// Send a message with capability enforcement and interceptor check.
     ///
     /// Pipeline: capability check → build the message stamped with the

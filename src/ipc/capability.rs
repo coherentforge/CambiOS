@@ -1159,11 +1159,6 @@ impl CapabilityManager {
         self.lookup(process_id)
     }
 
-    /// Get mutable reference to process capabilities
-    pub fn get_capabilities_mut(&mut self, process_id: ProcessId) -> Result<&mut ProcessCapabilities, CapabilityError> {
-        self.lookup_mut(process_id)
-    }
-
     /// Count of registered processes
     pub fn process_count(&self) -> u16 {
         self.process_count
