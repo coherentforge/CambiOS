@@ -98,9 +98,9 @@ use memory::frame_allocator::FrameAllocator;
 //   path holds a shard while taking a scheduler lock
 // - BOOTSTRAP_PRINCIPAL — written once at boot, read-only thereafter
 //
-// Large structs (IpcManager ~1.3MB, CapabilityManager ~100KB, ProcessTable ~132KB,
-// RamObjectStore ~TBD) are heap-allocated via Box after the kernel heap is
-// initialized from the Limine memory map.
+// IpcManager (about 314 KiB, every endpoint's queue inline) and RamObjectStore
+// (about 172 KiB) are built in place on the kernel heap (Convention 4). The
+// capability and process tables are slices of the object-table region (ADR-008).
 
 /// SCAFFOLDING: maximum number of CPUs supported.
 /// Why: matches xAPIC 8-bit APIC ID space; statically-sized per-CPU arrays for

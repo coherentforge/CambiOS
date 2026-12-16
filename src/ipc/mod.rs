@@ -323,28 +323,20 @@ impl Message {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpcError {
     EndpointNotFound,
-    ProcessNotFound,
     QueueFull,
-    MessageDropped,
     PayloadTooLarge,
     InvalidPayloadLength,
     PermissionDenied,
-    Timeout,
-    InvalidOperation,
 }
 
 impl fmt::Display for IpcError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             IpcError::EndpointNotFound => write!(f, "Endpoint not found"),
-            IpcError::ProcessNotFound => write!(f, "Process not found"),
             IpcError::QueueFull => write!(f, "Message queue full"),
-            IpcError::MessageDropped => write!(f, "Message dropped"),
             IpcError::PayloadTooLarge => write!(f, "Payload exceeds maximum size"),
             IpcError::InvalidPayloadLength => write!(f, "Invalid payload length"),
             IpcError::PermissionDenied => write!(f, "Permission denied"),
-            IpcError::Timeout => write!(f, "Operation timeout"),
-            IpcError::InvalidOperation => write!(f, "Invalid IPC operation"),
         }
     }
 }
@@ -411,7 +403,7 @@ impl CapabilityRights {
 ///
 /// SCAFFOLDING: 16 messages per endpoint queue.
 /// Why: verification wants a predictable memory layout and bounded queue size.
-///      Pre-allocated 64 endpoints × 16 messages × ~280 B ≈ 280 KiB at boot.
+///      Pre-allocated 64 endpoints × 16 messages × 312 B ≈ 312 KiB at boot.
 /// Replace when: the audit telemetry channel (ADR-007) starts seeing bursts
 ///      that overflow this — first dropped event is the trigger. Note: bumping
 ///      this also bumps the boot memory cost linearly. See docs/ASSUMPTIONS.md.
@@ -495,214 +487,20 @@ impl MessageQueue for EndpointQueue {
 /// IPC endpoint manager with scheduler integration
 ///
 /// Coordinates message delivery and task blocking/waking for efficient
-/// message-driven scheduling. Each endpoint has a queue for buffering messages.
-///
-/// ## Dual IPC Model
-///
-/// **Asynchronous (buffered):** Sender enqueues and continues.
-/// Use for fire-and-forget notifications, interrupt delivery, logging.
-/// - `send_message()` / `recv_message()`
-///
-/// **Synchronous (rendezvous):** Sender blocks until receiver picks up.
-/// Use for request/reply patterns: driver→kernel calls, service RPCs.
-/// - `sync_send()` / `sync_recv()` / `sync_reply()`
-///
-/// Most production microkernels (seL4, L4) use sync IPC as the primary
-/// primitive because it's simpler to verify: no unbounded buffering,
-/// deterministic transfer, natural backpressure. Async can be layered
-/// on top via helper tasks if needed.
+/// message-driven scheduling. Each endpoint has a bounded queue: a sender
+/// enqueues and continues, and a receiver blocks until a message arrives
+/// ([ADR-005](../../docs/adr/005-ipc-primitives-control-and-bulk.md) § 1).
+/// A request/reply exchange is two such messages, the reply addressed to
+/// the request's `from`.
 pub struct IpcManager {
-    /// Async message queues (fire-and-forget)
+    /// Per-endpoint message queues
     queues: [EndpointQueue; MAX_ENDPOINTS],
-    /// Sync rendezvous channels (request/reply)
-    sync_channels: [SyncChannel; MAX_ENDPOINTS],
     /// Zero-trust interceptor (set after boot init).
     ///
     /// Held as `IpcInterceptorBackend` (enum-dispatch shim) so dispatch is
     /// monomorphized per ADR-002 § Divergence. The trait `IpcInterceptor`
     /// remains the specification each backend implements.
     interceptor: Option<interceptor::IpcInterceptorBackend>,
-}
-
-/// Synchronous IPC channel for a single endpoint
-///
-/// Implements rendezvous semantics:
-/// - At most one pending message (no buffering)
-/// - Sender blocks until receiver takes the message
-/// - Receiver blocks until sender deposits a message
-/// - Optional reply path for call/reply patterns
-///
-/// State machine:
-/// ```text
-///   Empty ──send()──► SenderWaiting ──recv()──► Empty (sender woken)
-///   Empty ──recv()──► ReceiverWaiting ──send()──► Empty (receiver woken)
-/// ```
-///
-/// For call/reply (RPC-style):
-/// ```text
-///   Empty ──call()──► CallerWaiting ──recv()──► ReplyPending ──reply()──► Empty
-/// ```
-pub struct SyncChannel {
-    /// The rendezvous message slot
-    message: Option<Message>,
-    /// Reply message slot (for call/reply pattern)
-    reply: Option<Message>,
-    /// State of this channel
-    state: SyncChannelState,
-    /// Task ID of blocked sender (if any)
-    sender_task: Option<u32>,
-    /// Task ID of blocked receiver (if any)
-    receiver_task: Option<u32>,
-}
-
-/// State of a synchronous IPC channel
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyncChannelState {
-    /// No pending operation
-    Empty,
-    /// Sender deposited message, waiting for receiver to pick up
-    SenderWaiting,
-    /// Receiver waiting for a message to arrive
-    ReceiverWaiting,
-    /// Caller (send+wait_reply) deposited message, waiting for reply
-    CallerWaiting,
-    /// Receiver picked up call message, sender awaiting reply
-    ReplyPending,
-}
-
-impl Default for SyncChannel {
-    fn default() -> Self { Self::new() }
-}
-
-impl SyncChannel {
-    /// Create an empty sync channel
-    pub const fn new() -> Self {
-        SyncChannel {
-            message: None,
-            reply: None,
-            state: SyncChannelState::Empty,
-            sender_task: None,
-            receiver_task: None,
-        }
-    }
-
-    /// Deposit a message for sync send
-    ///
-    /// Returns:
-    /// - `Ok(Some(receiver_task))` if a receiver was already waiting (wake it)
-    /// - `Ok(None)` if no receiver waiting (sender should block)
-    /// - `Err` if channel busy
-    pub fn deposit_send(
-        &mut self,
-        msg: Message,
-        sender_task_id: u32,
-    ) -> Result<Option<u32>, IpcError> {
-        match self.state {
-            SyncChannelState::Empty => {
-                // No receiver waiting — park the message, sender will block
-                self.message = Some(msg);
-                self.sender_task = Some(sender_task_id);
-                self.state = SyncChannelState::SenderWaiting;
-                Ok(None)
-            }
-            SyncChannelState::ReceiverWaiting => {
-                // Receiver already waiting — direct transfer, wake receiver
-                self.message = Some(msg);
-                self.sender_task = Some(sender_task_id);
-                let receiver = self.receiver_task.take();
-                self.state = SyncChannelState::Empty;
-                // Caller must wake both sender (immediate) and receiver
-                Ok(receiver)
-            }
-            _ => Err(IpcError::QueueFull), // Channel busy with another operation
-        }
-    }
-
-    /// Deposit a message for sync call (send + expect reply)
-    ///
-    /// Like deposit_send but caller will block waiting for reply.
-    pub fn deposit_call(
-        &mut self,
-        msg: Message,
-        caller_task_id: u32,
-    ) -> Result<Option<u32>, IpcError> {
-        match self.state {
-            SyncChannelState::Empty => {
-                self.message = Some(msg);
-                self.sender_task = Some(caller_task_id);
-                self.state = SyncChannelState::CallerWaiting;
-                Ok(None)
-            }
-            SyncChannelState::ReceiverWaiting => {
-                self.message = Some(msg);
-                self.sender_task = Some(caller_task_id);
-                let receiver = self.receiver_task.take();
-                self.state = SyncChannelState::ReplyPending;
-                Ok(receiver)
-            }
-            _ => Err(IpcError::QueueFull),
-        }
-    }
-
-    /// Pick up a message (receiver side)
-    ///
-    /// Returns:
-    /// - `Ok(Some((msg, sender_task)))` if sender was waiting (wake it unless call)
-    /// - `Ok(None)` if no message available (receiver should block)
-    /// - `Err` on invalid state
-    pub fn pickup_recv(
-        &mut self,
-        receiver_task_id: u32,
-    ) -> Result<Option<(Message, Option<u32>)>, IpcError> {
-        match self.state {
-            SyncChannelState::SenderWaiting => {
-                // Sender waiting — take message, wake sender
-                let msg = self.message.take().ok_or(IpcError::EndpointNotFound)?;
-                let sender = self.sender_task.take();
-                self.state = SyncChannelState::Empty;
-                Ok(Some((msg, sender))) // Caller must wake sender
-            }
-            SyncChannelState::CallerWaiting => {
-                // Caller waiting for reply — take message, transition to ReplyPending
-                let msg = self.message.take().ok_or(IpcError::EndpointNotFound)?;
-                // Don't wake sender yet — they're waiting for reply
-                self.state = SyncChannelState::ReplyPending;
-                Ok(Some((msg, None))) // Don't wake caller, they await reply
-            }
-            SyncChannelState::Empty => {
-                // No message available — receiver should block
-                self.receiver_task = Some(receiver_task_id);
-                self.state = SyncChannelState::ReceiverWaiting;
-                Ok(None)
-            }
-            _ => Err(IpcError::InvalidPayloadLength), // Reuse error; channel in unexpected state
-        }
-    }
-
-    /// Send a reply (completing a call/reply cycle)
-    ///
-    /// Returns the caller's task ID so it can be woken.
-    pub fn deposit_reply(&mut self, reply: Message) -> Result<u32, IpcError> {
-        match self.state {
-            SyncChannelState::ReplyPending => {
-                let caller = self.sender_task.take().ok_or(IpcError::ProcessNotFound)?;
-                self.reply = Some(reply);
-                self.state = SyncChannelState::Empty;
-                Ok(caller) // Caller must wake the caller task
-            }
-            _ => Err(IpcError::InvalidOperation),
-        }
-    }
-
-    /// Take the reply message (caller side, after being woken)
-    pub fn take_reply(&mut self) -> Option<Message> {
-        self.reply.take()
-    }
-
-    /// Get channel state
-    pub fn state(&self) -> SyncChannelState {
-        self.state
-    }
 }
 
 impl Default for IpcManager {
@@ -713,16 +511,15 @@ impl IpcManager {
     /// Create a new IPC manager
     pub const fn new() -> Self {
         const EMPTY_QUEUE: EndpointQueue = EndpointQueue::new();
-        const EMPTY_CHANNEL: SyncChannel = SyncChannel::new();
         IpcManager {
             queues: [EMPTY_QUEUE; MAX_ENDPOINTS],
-            sync_channels: [EMPTY_CHANNEL; MAX_ENDPOINTS],
             interceptor: None,
         }
     }
 
     /// Create a new IPC manager directly on the heap, field by field.
-    /// Avoids stack overflow from the ~163KB struct (Convention 4).
+    /// Avoids stack overflow from the struct, which holds every endpoint's
+    /// queue inline: about 314 KiB at 64 endpoints (Convention 4).
     ///
     /// Every field is written explicitly; zeroed memory is not assumed to
     /// be `None` (Convention 7). This matters for `Option<Message>`: the
@@ -735,7 +532,6 @@ impl IpcManager {
     pub fn new_boxed() -> Option<Box<Self>> {
         use alloc::alloc::{alloc, Layout};
         const EMPTY_QUEUE: EndpointQueue = EndpointQueue::new();
-        const EMPTY_CHANNEL: SyncChannel = SyncChannel::new();
         let layout = Layout::new::<Self>();
         // SAFETY: layout is non-zero-sized (IpcManager contains arrays).
         let ptr = unsafe { alloc(layout) as *mut Self };
@@ -751,14 +547,6 @@ impl IpcManager {
             let q = unsafe { queues.add(i) };
             // SAFETY: q is a valid, aligned, exclusively owned element.
             unsafe { q.write(EMPTY_QUEUE) };
-        }
-        // SAFETY: same projection argument as `queues` above.
-        let channels = unsafe { core::ptr::addr_of_mut!((*ptr).sync_channels) } as *mut SyncChannel;
-        for i in 0..MAX_ENDPOINTS {
-            // SAFETY: i < MAX_ENDPOINTS, so the projected element is in bounds.
-            let c = unsafe { channels.add(i) };
-            // SAFETY: c is a valid, aligned, exclusively owned element.
-            unsafe { c.write(EMPTY_CHANNEL) };
         }
         // SAFETY: same projection argument as `queues` above.
         let interceptor_ptr = unsafe { core::ptr::addr_of_mut!((*ptr).interceptor) };
@@ -802,8 +590,8 @@ impl IpcManager {
         self.queues[endpoint.0 as usize].dequeue()
     }
 
-    /// Discard everything queued on `endpoint` and reset its sync
-    /// channel. An endpoint queue belongs to the process that registered
+    /// Discard everything queued on `endpoint`. An endpoint queue
+    /// belongs to the process that registered
     /// the endpoint; when that process exits, messages still queued
     /// (input events, window-closed notices, late replies) must not be
     /// delivered to the next process that registers the same endpoint —
@@ -814,7 +602,6 @@ impl IpcManager {
             return;
         }
         self.queues[endpoint.0 as usize] = EndpointQueue::new();
-        self.sync_channels[endpoint.0 as usize] = SyncChannel::new();
     }
 
     /// Check if endpoint has pending messages
@@ -929,151 +716,6 @@ impl IpcManager {
 
         Ok(self.recv_message(endpoint))
     }
-
-    // ========================================================================
-    // Synchronous (rendezvous) IPC
-    // ========================================================================
-
-    /// Synchronous send: deposit message, sender blocks until receiver picks up
-    ///
-    /// Returns:
-    /// - `Ok(SyncSendResult::ReceiverWoken(task_id))`: Receiver was already waiting;
-    ///   wake it. Sender does NOT block.
-    /// - `Ok(SyncSendResult::SenderMustBlock)`: No receiver waiting;
-    ///   caller must block sender as `SyncSendWait(endpoint)`.
-    /// - `Err`: Channel busy or invalid endpoint.
-    pub fn sync_send(
-        &mut self,
-        endpoint: EndpointId,
-        msg: Message,
-        sender_task_id: u32,
-    ) -> Result<SyncSendResult, IpcError> {
-        if endpoint.0 >= MAX_ENDPOINTS as u32 {
-            return Err(IpcError::EndpointNotFound);
-        }
-
-        let channel = &mut self.sync_channels[endpoint.0 as usize];
-        match channel.deposit_send(msg, sender_task_id)? {
-            Some(receiver_task) => Ok(SyncSendResult::ReceiverWoken(receiver_task)),
-            None => Ok(SyncSendResult::SenderMustBlock),
-        }
-    }
-
-    /// Synchronous receive: pick up message or block until one arrives
-    ///
-    /// Returns:
-    /// - `Ok(SyncRecvResult::Message(msg, wake_sender))`: Got message;
-    ///   if `wake_sender` is Some, wake that task (it was blocked on send).
-    /// - `Ok(SyncRecvResult::ReceiverMustBlock)`: No message available;
-    ///   caller must block receiver as `SyncRecvWait(endpoint)`.
-    /// - `Err`: Invalid state or endpoint.
-    pub fn sync_recv(
-        &mut self,
-        endpoint: EndpointId,
-        receiver_task_id: u32,
-    ) -> Result<SyncRecvResult, IpcError> {
-        if endpoint.0 >= MAX_ENDPOINTS as u32 {
-            return Err(IpcError::EndpointNotFound);
-        }
-
-        let channel = &mut self.sync_channels[endpoint.0 as usize];
-        match channel.pickup_recv(receiver_task_id)? {
-            Some((msg, wake_sender)) => Ok(SyncRecvResult::Message(msg, wake_sender)),
-            None => Ok(SyncRecvResult::ReceiverMustBlock),
-        }
-    }
-
-    /// Synchronous call: send message + block until reply arrives
-    ///
-    /// Used for RPC-style request/reply: driver sends request, blocks until
-    /// the service processes it and sends a reply back.
-    ///
-    /// Returns:
-    /// - `Ok(SyncCallResult::ReceiverWoken(task_id))`: Receiver was waiting;
-    ///   wake it. Caller blocks as `SyncReplyWait(endpoint)`.
-    /// - `Ok(SyncCallResult::CallerMustBlock)`: No receiver yet;
-    ///   caller blocks as `SyncReplyWait(endpoint)`.
-    pub fn sync_call(
-        &mut self,
-        endpoint: EndpointId,
-        msg: Message,
-        caller_task_id: u32,
-    ) -> Result<SyncCallResult, IpcError> {
-        if endpoint.0 >= MAX_ENDPOINTS as u32 {
-            return Err(IpcError::EndpointNotFound);
-        }
-
-        let channel = &mut self.sync_channels[endpoint.0 as usize];
-        match channel.deposit_call(msg, caller_task_id)? {
-            Some(receiver_task) => Ok(SyncCallResult::ReceiverWoken(receiver_task)),
-            None => Ok(SyncCallResult::CallerMustBlock),
-        }
-    }
-
-    /// Synchronous reply: complete a call/reply cycle
-    ///
-    /// Returns the caller's task ID so it can be woken to pick up the reply.
-    pub fn sync_reply(
-        &mut self,
-        endpoint: EndpointId,
-        reply: Message,
-    ) -> Result<u32, IpcError> {
-        if endpoint.0 >= MAX_ENDPOINTS as u32 {
-            return Err(IpcError::EndpointNotFound);
-        }
-
-        self.sync_channels[endpoint.0 as usize].deposit_reply(reply)
-    }
-
-    /// Take the reply message after being woken from a sync_call
-    pub fn take_reply(&mut self, endpoint: EndpointId) -> Option<Message> {
-        if endpoint.0 >= MAX_ENDPOINTS as u32 {
-            return None;
-        }
-        self.sync_channels[endpoint.0 as usize].take_reply()
-    }
-
-    /// Get sync channel state (for debugging/verification)
-    pub fn sync_channel_state(&self, endpoint: EndpointId) -> Option<SyncChannelState> {
-        if endpoint.0 >= MAX_ENDPOINTS as u32 {
-            return None;
-        }
-        Some(self.sync_channels[endpoint.0 as usize].state())
-    }
-
-}
-
-/// Result of a synchronous send operation
-#[derive(Debug)]
-pub enum SyncSendResult {
-    /// Receiver was already waiting — wake this task ID. Sender continues.
-    ReceiverWoken(u32),
-    /// No receiver — caller must block sender.
-    SenderMustBlock,
-}
-
-/// Result of a synchronous receive operation.
-///
-/// The `Message` variant is large (320 bytes) due to the 256-byte inline
-/// payload. Boxing would add heap allocation on the IPC hot path.
-/// The size asymmetry is intentional — `ReceiverMustBlock` is the fast
-/// path (no data to return), `Message` is the data path.
-#[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
-pub enum SyncRecvResult {
-    /// Got a message. Option<u32> = sender task to wake (None if call/reply).
-    Message(Message, Option<u32>),
-    /// No message available — caller must block receiver.
-    ReceiverMustBlock,
-}
-
-/// Result of a synchronous call operation
-#[derive(Debug)]
-pub enum SyncCallResult {
-    /// Receiver was already waiting — wake it. Caller blocks for reply.
-    ReceiverWoken(u32),
-    /// No receiver — caller blocks until receiver + reply.
-    CallerMustBlock,
 }
 
 // ============================================================================
@@ -1082,14 +724,12 @@ pub enum SyncCallResult {
 
 use crate::Spinlock;
 
-/// Per-endpoint IPC shard: one queue + one sync channel, independently locked.
+/// Per-endpoint IPC shard: one queue, independently locked.
 ///
-/// Each endpoint's async queue and sync channel are protected by a single
-/// Spinlock per shard. Two CPUs communicating on different endpoints never
-/// contend on the same lock.
+/// Each endpoint's queue is protected by its own Spinlock. Two CPUs
+/// communicating on different endpoints never contend on the same lock.
 pub struct EndpointShard {
     pub queue: EndpointQueue,
-    pub sync_channel: SyncChannel,
 }
 
 impl Default for EndpointShard {
@@ -1102,7 +742,6 @@ impl EndpointShard {
     pub const fn new() -> Self {
         EndpointShard {
             queue: EndpointQueue::new(),
-            sync_channel: SyncChannel::new(),
         }
     }
 }
@@ -1186,89 +825,21 @@ impl ShardedIpcManager {
         !self.shards[endpoint.0 as usize].lock().queue.is_empty()
     }
 
-    /// Discard everything queued on `endpoint` and reset its sync
-    /// channel. Called when the registering process exits, so the next
-    /// registrant starts from an empty queue (see `IpcManager::clear_endpoint`).
+    /// Discard everything queued on `endpoint`. Called when the
+    /// registering process exits, so the next registrant starts from an
+    /// empty queue (see `IpcManager::clear_endpoint`).
     pub fn clear_endpoint(&self, endpoint: EndpointId) {
         if endpoint.0 as usize >= MAX_ENDPOINTS {
             return;
         }
         *self.shards[endpoint.0 as usize].lock() = EndpointShard::new();
     }
-
-    /// Synchronous send on a specific endpoint.
-    pub fn sync_send(
-        &self,
-        endpoint: EndpointId,
-        msg: Message,
-        sender_task_id: u32,
-    ) -> Result<SyncSendResult, IpcError> {
-        if endpoint.0 as usize >= MAX_ENDPOINTS {
-            return Err(IpcError::EndpointNotFound);
-        }
-        let mut shard = self.shards[endpoint.0 as usize].lock();
-        match shard.sync_channel.deposit_send(msg, sender_task_id)? {
-            Some(receiver_task) => Ok(SyncSendResult::ReceiverWoken(receiver_task)),
-            None => Ok(SyncSendResult::SenderMustBlock),
-        }
-    }
-
-    /// Synchronous receive on a specific endpoint.
-    pub fn sync_recv(
-        &self,
-        endpoint: EndpointId,
-        receiver_task_id: u32,
-    ) -> Result<SyncRecvResult, IpcError> {
-        if endpoint.0 as usize >= MAX_ENDPOINTS {
-            return Err(IpcError::EndpointNotFound);
-        }
-        let mut shard = self.shards[endpoint.0 as usize].lock();
-        match shard.sync_channel.pickup_recv(receiver_task_id)? {
-            Some((msg, wake_sender)) => Ok(SyncRecvResult::Message(msg, wake_sender)),
-            None => Ok(SyncRecvResult::ReceiverMustBlock),
-        }
-    }
-
-    /// Synchronous call on a specific endpoint.
-    pub fn sync_call(
-        &self,
-        endpoint: EndpointId,
-        msg: Message,
-        caller_task_id: u32,
-    ) -> Result<SyncCallResult, IpcError> {
-        if endpoint.0 as usize >= MAX_ENDPOINTS {
-            return Err(IpcError::EndpointNotFound);
-        }
-        let mut shard = self.shards[endpoint.0 as usize].lock();
-        match shard.sync_channel.deposit_call(msg, caller_task_id)? {
-            Some(receiver_task) => Ok(SyncCallResult::ReceiverWoken(receiver_task)),
-            None => Ok(SyncCallResult::CallerMustBlock),
-        }
-    }
-
-    /// Synchronous reply on a specific endpoint.
-    pub fn sync_reply(
-        &self,
-        endpoint: EndpointId,
-        reply: Message,
-    ) -> Result<u32, IpcError> {
-        if endpoint.0 as usize >= MAX_ENDPOINTS {
-            return Err(IpcError::EndpointNotFound);
-        }
-        self.shards[endpoint.0 as usize].lock().sync_channel.deposit_reply(reply)
-    }
-
-    /// Take reply message after being woken from sync_call.
-    pub fn take_reply(&self, endpoint: EndpointId) -> Option<Message> {
-        if endpoint.0 as usize >= MAX_ENDPOINTS {
-            return None;
-        }
-        self.shards[endpoint.0 as usize].lock().sync_channel.take_reply()
-    }
 }
 
-/// SAFETY: ShardedIpcManager contains Spinlocks (which are Send+Sync) and
-/// a trait object behind a Spinlock. All fields are safe to share across threads.
+/// SAFETY: ShardedIpcManager's fields are Spinlocks: one per endpoint
+/// shard, and one over the interceptor, an `IpcInterceptorBackend` enum
+/// (ADR-002 § Divergence 2026-04-17) with no trait object. All fields are
+/// safe to share across threads.
 unsafe impl Send for ShardedIpcManager {}
 /// SAFETY: Per-shard spinlocks serialize all access; no unsynchronized interior mutability.
 unsafe impl Sync for ShardedIpcManager {}
@@ -1352,155 +923,6 @@ mod tests {
         let received = mgr.recv_message(endpoint).unwrap();
         assert_eq!(received.to, endpoint);
         assert!(!mgr.has_message(endpoint));
-    }
-
-    // ========================================================================
-    // Sync IPC tests
-    // ========================================================================
-
-    #[test]
-    fn test_sync_channel_send_then_recv() {
-        // Scenario: sender deposits first, then receiver picks up
-        let mut channel = SyncChannel::new();
-        assert_eq!(channel.state(), SyncChannelState::Empty);
-
-        let msg = test_msg(EndpointId(0), EndpointId(1));
-        let result = channel.deposit_send(msg, 10).unwrap();
-        assert!(result.is_none()); // No receiver waiting
-        assert_eq!(channel.state(), SyncChannelState::SenderWaiting);
-
-        // Receiver picks up
-        let result = channel.pickup_recv(20).unwrap().unwrap();
-        let (received_msg, wake_sender) = result;
-        assert_eq!(received_msg.from, EndpointId(0));
-        assert_eq!(wake_sender, Some(10)); // Sender should be woken
-        assert_eq!(channel.state(), SyncChannelState::Empty);
-    }
-
-    #[test]
-    fn test_sync_channel_recv_then_send() {
-        // Scenario: receiver waits first, then sender deposits
-        let mut channel = SyncChannel::new();
-
-        // Receiver requests (no message yet)
-        let result = channel.pickup_recv(20).unwrap();
-        assert!(result.is_none()); // Must block
-        assert_eq!(channel.state(), SyncChannelState::ReceiverWaiting);
-
-        // Sender deposits while receiver is waiting
-        let msg = test_msg(EndpointId(0), EndpointId(1));
-        let result = channel.deposit_send(msg, 10).unwrap();
-        assert_eq!(result, Some(20)); // Receiver task 20 should be woken
-        assert_eq!(channel.state(), SyncChannelState::Empty);
-    }
-
-    #[test]
-    fn test_sync_call_reply_cycle() {
-        // Full RPC cycle: call → recv → reply → take_reply
-        let mut channel = SyncChannel::new();
-
-        // Step 1: Caller sends request
-        let request = test_msg(EndpointId(0), EndpointId(1));
-        let result = channel.deposit_call(request, 10).unwrap();
-        assert!(result.is_none()); // No receiver, caller must block
-        assert_eq!(channel.state(), SyncChannelState::CallerWaiting);
-
-        // Step 2: Receiver picks up request
-        let result = channel.pickup_recv(20).unwrap().unwrap();
-        let (request_msg, wake_sender) = result;
-        assert_eq!(request_msg.from, EndpointId(0));
-        assert!(wake_sender.is_none()); // Don't wake caller yet (waiting for reply)
-        assert_eq!(channel.state(), SyncChannelState::ReplyPending);
-
-        // Step 3: Receiver sends reply
-        let reply = test_msg(EndpointId(1), EndpointId(0));
-        let caller_task = channel.deposit_reply(reply).unwrap();
-        assert_eq!(caller_task, 10); // Caller should be woken
-        assert_eq!(channel.state(), SyncChannelState::Empty);
-
-        // Step 4: Caller picks up reply
-        let reply_msg = channel.take_reply().unwrap();
-        assert_eq!(reply_msg.from, EndpointId(1));
-    }
-
-    #[test]
-    fn test_sync_call_with_waiting_receiver() {
-        // Receiver waits first, then caller does call()
-        let mut channel = SyncChannel::new();
-
-        // Receiver waits
-        let result = channel.pickup_recv(20).unwrap();
-        assert!(result.is_none());
-        assert_eq!(channel.state(), SyncChannelState::ReceiverWaiting);
-
-        // Caller does call() — receiver gets woken
-        let request = test_msg(EndpointId(0), EndpointId(1));
-        let result = channel.deposit_call(request, 10).unwrap();
-        assert_eq!(result, Some(20)); // Wake receiver
-        assert_eq!(channel.state(), SyncChannelState::ReplyPending);
-
-        // Receiver sends reply
-        let reply = test_msg(EndpointId(1), EndpointId(0));
-        let caller_task = channel.deposit_reply(reply).unwrap();
-        assert_eq!(caller_task, 10);
-    }
-
-    #[test]
-    fn test_sync_manager_send_recv() {
-        let mut mgr = IpcManager::new();
-        let endpoint = EndpointId(5);
-
-        // Send (no receiver waiting)
-        let msg = test_msg(EndpointId(0), endpoint);
-        let result = mgr.sync_send(endpoint, msg, 10).unwrap();
-        assert!(matches!(result, SyncSendResult::SenderMustBlock));
-
-        // Receive (sender was waiting)
-        let result = mgr.sync_recv(endpoint, 20).unwrap();
-        match result {
-            SyncRecvResult::Message(msg, wake_sender) => {
-                assert_eq!(msg.from, EndpointId(0));
-                assert_eq!(wake_sender, Some(10));
-            }
-            _ => panic!("Expected Message"),
-        }
-    }
-
-    #[test]
-    fn test_sync_manager_call_reply() {
-        let mut mgr = IpcManager::new();
-        let endpoint = EndpointId(5);
-
-        // Call (no receiver)
-        let request = test_msg(EndpointId(0), endpoint);
-        let result = mgr.sync_call(endpoint, request, 10).unwrap();
-        assert!(matches!(result, SyncCallResult::CallerMustBlock));
-
-        // Service receives
-        let result = mgr.sync_recv(endpoint, 20).unwrap();
-        assert!(matches!(result, SyncRecvResult::Message(_, None))); // Don't wake caller
-
-        // Service replies — wake caller
-        let reply = test_msg(endpoint, EndpointId(0));
-        let caller_task = mgr.sync_reply(endpoint, reply).unwrap();
-        assert_eq!(caller_task, 10);
-
-        // Caller picks up reply
-        let reply_msg = mgr.take_reply(endpoint).unwrap();
-        assert_eq!(reply_msg.from, endpoint);
-    }
-
-    #[test]
-    fn test_sync_channel_busy_rejected() {
-        let mut channel = SyncChannel::new();
-
-        // First send
-        let msg = test_msg(EndpointId(0), EndpointId(1));
-        channel.deposit_send(msg, 10).unwrap();
-
-        // Second send on busy channel — rejected
-        let msg2 = test_msg(EndpointId(0), EndpointId(1));
-        assert!(channel.deposit_send(msg2, 11).is_err());
     }
 
     // ========================================================================

@@ -343,14 +343,8 @@ pub enum Interrupted {
 /// Reason why a task is blocked
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockReason {
-    /// Waiting for async IPC message on endpoint
+    /// Waiting for an IPC message on endpoint
     MessageWait(u32),
-    /// Sync IPC: sender blocked until receiver picks up message
-    SyncSendWait(u32),
-    /// Sync IPC: receiver blocked waiting for sender to deposit message
-    SyncRecvWait(u32),
-    /// Sync IPC: caller blocked waiting for reply after call()
-    SyncReplyWait(u32),
     /// Waiting for I/O event
     IoWait(u32),
     /// Waiting for timer expiration
@@ -377,9 +371,6 @@ impl fmt::Display for BlockReason {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             BlockReason::MessageWait(ep) => write!(f, "MessageWait({})", ep),
-            BlockReason::SyncSendWait(ep) => write!(f, "SyncSendWait({})", ep),
-            BlockReason::SyncRecvWait(ep) => write!(f, "SyncRecvWait({})", ep),
-            BlockReason::SyncReplyWait(ep) => write!(f, "SyncReplyWait({})", ep),
             BlockReason::IoWait(fd) => write!(f, "IoWait({})", fd),
             BlockReason::TimerWait(ms) => write!(f, "TimerWait({}ms)", ms),
             BlockReason::ChildWait(slot) => write!(f, "ChildWait(slot {})", slot),
