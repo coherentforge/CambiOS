@@ -280,6 +280,7 @@ make iso                         # x86_64 ISO only
 make img-aarch64                 # AArch64 FAT image only
 make disk-img                    # 64 MiB raw backing for the block driver (idempotent; `make run` depends on it)
 make run-quiet DISK_BUS=nvme     # same disk image behind a QEMU NVMe controller instead of virtio-blk-pci
+make distclean                   # clean, plus every other build output and the disk image; keeps this checkout's bootstrap key
 
 # Symbol index for AI-assisted navigation. .symbols is gitignored: a fresh clone has none until this
 # runs, and an old one is stale (`make check-env` reports its date). Run it, then read .symbols.

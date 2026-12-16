@@ -242,6 +242,8 @@ GEN_BOOTSTRAP_KEY = $(GEN_BOOTSTRAP_KEY_DIR)/target/$(HOST_TARGET)/release/gen-b
 BOOTSTRAP_PUBKEY := bootstrap_pubkey.bin
 BOOTSTRAP_SIGNING_SEED := bootstrap_signing_seed.bin
 DEV_PIV_SECRET := user/key-store-service/dev_piv_secret.bin
+# The seed the generator derives all three from.
+BOOTSTRAP_MASTER_SEED := $(GEN_BOOTSTRAP_KEY_DIR)/.dev-seed.bin
 
 # Format-volume host tool (stream A A-v.e). Writes a fresh signed
 # ADR-032 § 4 volume header to a raw disk image file using the
@@ -270,7 +272,7 @@ else
   $(error SIGN_MODE=$(SIGN_MODE): the signing modes are software (the default) and yubikey)
 endif
 
-.PHONY: manifest-profile all kernel iso run run-gui run-uefi test clean symbols img-x86 run-img-x86 img-usb run-img-usb usb verify-usb disk-img kernel-aarch64 img-aarch64 run-aarch64 run-aarch64-gui kernel-riscv64 img-riscv64 run-riscv64 check-all check-stable check-x86 check-clippy check-clippy-x86 check-adrs new-adr check-doc-refs update-doc-refs-baseline check-lists check-env check-elf-link check-dco install-hooks audit-taxonomy check-audit-taxonomy check-index-isolation check-deferrals update-deferrals-baseline check-fail-open update-fail-open-baseline check-sched-entries claude-preflight claude-rm sync-site sync-site-check user-elf user-elf-aarch64 sign-tool manifest manifest-headless manifest-aarch64 manifest-riscv64 mkinitrd gen-bootstrap-key format-volume bake-font bootstrap-key check-tracked-keys key-store-service-dev-piv iso-dev-piv run-quiet-dev-piv run-regress
+.PHONY: manifest-profile all kernel iso run run-gui run-uefi test clean distclean symbols img-x86 run-img-x86 img-usb run-img-usb usb verify-usb disk-img kernel-aarch64 img-aarch64 run-aarch64 run-aarch64-gui kernel-riscv64 img-riscv64 run-riscv64 check-all check-stable check-x86 check-clippy check-clippy-x86 check-adrs new-adr check-doc-refs update-doc-refs-baseline check-lists check-env check-elf-link check-dco install-hooks audit-taxonomy check-audit-taxonomy check-index-isolation check-deferrals update-deferrals-baseline check-fail-open update-fail-open-baseline check-sched-entries claude-preflight claude-rm sync-site sync-site-check user-elf user-elf-aarch64 sign-tool manifest manifest-headless manifest-aarch64 manifest-riscv64 mkinitrd gen-bootstrap-key format-volume bake-font bootstrap-key check-tracked-keys key-store-service-dev-piv iso-dev-piv run-quiet-dev-piv run-regress
 
 all: iso
 
@@ -506,6 +508,9 @@ endif
 # BOOTAA64.EFI survives), and `git clone` refuses a non-empty target.
 $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTAA64.EFI:
 	@echo "=== Fetching Limine $(LIMINE_BRANCH) at $(LIMINE_COMMIT) ==="
+	@# An unset HOME puts the cache at /.cache/...; refuse it rather than
+	@# create, or rm -rf, a directory at the filesystem root.
+	@case "$(LIMINE_DIR)" in /.cache/*) echo "ERROR: HOME is unset, so the Limine cache would be $(LIMINE_DIR). Set HOME, or pass LIMINE_DIR=<dir>."; exit 1;; esac
 	rm -rf $(LIMINE_DIR)
 	mkdir -p $(LIMINE_DIR)
 	git -C $(LIMINE_DIR) init -q
@@ -1597,6 +1602,23 @@ clean:
 	cargo clean
 	rm -f $(ISO) $(IMG_X86) $(IMG_AARCH64) $(INITRD_RISCV64)
 	rm -rf iso_root initrd_root_riscv64
+
+# `clean`, plus everything else a build writes in the checkout: the disk
+# and USB images, the signed manifests, the hand-built hello ELFs, and the
+# build output of every crate outside the root workspace (user programs,
+# host tools, protocol crates, proofs, fuzz targets). Fuzz corpora and
+# crash artifacts stay. So does this checkout's bootstrap key: a kernel
+# built from it, such as one installed on a machine, loads only modules
+# signed with it. Deleting the four key files starts a new identity; the
+# next build generates a new pair. dev_bootstrap_pubkey.bin and
+# dev_slot_9c_seed.bin are removed: the dev-PIV build wrote them before
+# each checkout generated its own key, and nothing reads them now.
+distclean: clean
+	rm -f $(DISK_IMG) $(IMG_USB) manifest*.bin $(BOOTSTRAP_PUBKEY).new
+	rm -f $(USER_ELF) $(USER_ELF_AARCH64) user/hello.o user/hello-aarch64.o
+	rm -f dev_bootstrap_pubkey.bin dev_slot_9c_seed.bin
+	rm -rf user/*/target tools/*/target cambios-*/target verification/*/target fuzz/target
+	@echo "Kept this checkout's bootstrap key: $(BOOTSTRAP_PUBKEY) $(BOOTSTRAP_SIGNING_SEED) $(DEV_PIV_SECRET) $(BOOTSTRAP_MASTER_SEED)"
 
 # Sandbox VM egress control (stage G rung 2). The Mythos tool runs inside a
 # Tart Linux VM under softnet default-deny; the only flow it may open is TCP
