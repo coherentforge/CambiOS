@@ -138,7 +138,7 @@ PROOF_CRATES := $(sort $(patsubst verification/%/Cargo.toml,%,$(wildcard verific
 # that nothing runs) or in both. `make test-user` runs the first list.
 HOST_TEST_CRATES := cambios-abi cambios-blk-proto cambios-ccid-proto \
 	cambios-fde-proto cambios-manifest tools/build-manifest \
-	user/cambios-style user/init user/key-store-service user/libflag \
+	user/cambios-style user/init user/key-store-service \
 	user/libfs user/libgui user/libgui-proto user/libinput-proto \
 	user/libipc user/libscanout user/libsys user/libterm user/ping \
 	user/sprouty user/terminal-window user/usb-host user/virtio-input \

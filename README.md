@@ -159,7 +159,7 @@ src/
 
 user/                        # User-space services — each one is an isolated boot module
 ├── libsys/                  # Syscall wrapper library (the only unsafe user-space crate)
-├── libfs-proto/ libgui-proto/ libscanout/ libterm/ libflag/   # Service-protocol libraries
+├── libfs-proto/ libgui-proto/ libscanout/ libterm/   # Service-protocol libraries
 ├── fs-service/              # Content-addressed object store front-end
 ├── key-store-service/       # Ed25519 signing service (bootstrap-key holder)
 ├── policy-service/          # Out-of-kernel policy decisions via interceptor hook

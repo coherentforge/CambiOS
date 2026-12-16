@@ -66,3 +66,12 @@ src/platform/mod.rs
 # and masks it at boot. The file held 11 entries of the assumptions
 # baseline. Found by the 2026-12-15 pre-review cleanup survey.
 src/interrupts/pic.rs
+
+# user/libflag: a POSIX argument-flag parser for native tools (d2c65c5,
+# 2026-04-19; 501 lines, 21 host tests). No crate ever depended on it,
+# and nothing can hand a native program an argument vector: spawn takes
+# a module name, and ADR-038 gives argv to sandboxed guests only, which
+# parse flags with their own libc. Removed 2026-12-16 (pre-review
+# cleanup); git history keeps it for when native argv is designed.
+user/libflag/Cargo.toml
+user/libflag/src/lib.rs
