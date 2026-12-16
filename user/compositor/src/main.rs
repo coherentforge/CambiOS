@@ -43,12 +43,6 @@
 #![no_std]
 #![no_main]
 #![deny(unsafe_code)]
-// Phase Scanout-2: most of `scanout.rs` (full trait surface, wire-format
-// re-exports) exists today as the protocol contract. Real consumers
-// — `VirtioGpuBackend`, `IntelGpuBackend`, full client surface plumbing
-// — land in Scanout-3+ and will exercise it. Until then unused
-// re-exports trip dead-code warnings; muted here.
-#![allow(dead_code)]
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -143,9 +137,6 @@ fn run() -> ! {
     // chain is exercised by production traffic — the cyan flash was
     // only ever visible briefly before terminal-window's first paint
     // and confused first-time HN viewers about what they were seeing.
-    // [`run_first_pixels_test`] is preserved at the bottom of this file
-    // for use as a manual diagnostic when adding a new scanout-driver
-    // backend; not invoked from the boot path.
     let mut window_table = WindowTable::new();
 
     // Signal readiness to init now. hello-window and any other clients
@@ -199,7 +190,7 @@ fn run() -> ! {
         let _ = window_table.reap_dead_channels();
 
         let outcome = pump_dispatch_once(&mut backend, &mut window_table, driver.as_ref());
-        let mut needs_composite = matches!(outcome, DispatchOutcome::ClientFrame(_));
+        let mut needs_composite = matches!(outcome, DispatchOutcome::ClientFrame);
         // A display arriving — the boot-time one or a later one — is
         // the same event (ADR-014: "one event-handling code path for
         // all of them").
@@ -232,7 +223,7 @@ fn run() -> ! {
 
         // T-7 Phase A: detect focus transitions and report them to the
         // audit ring. Focus tracks the front-most live window
-        // (highest `z_order`) — same rule pump_input_once uses for
+        // (highest `front_seq`) — same rule pump_input_once uses for
         // event routing. On transition, emit an InputFocusChange event
         // with the old and new (window_id, owner_principal) pair.
         // Initial focus is encoded as old_id=0; focus loss as
@@ -476,10 +467,9 @@ fn clamp_resize_dim(raw: i32) -> u32 {
 /// dispatched, `false` if the endpoint was empty.
 ///
 /// Focus model: events go to the **front-most** live window — the
-/// one with the highest `z_order` (ties broken by table order). Back
-/// layers (e.g. terminal-window's watermark canvas) never receive
-/// input. Single-window apps land at z=0 and are still "the front"
-/// trivially. Cross-client focus arbitration (last-clicked,
+/// one with the highest `front_seq` (`WindowTable::front`), which a
+/// click raises. A window behind it (e.g. terminal-window's watermark
+/// canvas) receives no input. Cross-client focus arbitration (last-clicked,
 /// explicit focus API) lands with the first multi-window WM service.
 ///
 /// **Resize-drag interception (C12c).** Before forwarding, the
@@ -713,9 +703,9 @@ fn pump_input_once(
 enum DispatchOutcome {
     Idle,
     ScanoutEvent(ScanoutEvent),
-    /// Client submitted a FrameReady — this is the window whose
-    /// surface should now be blitted into the scanout buffer.
-    ClientFrame(WindowView),
+    /// A client submitted a FrameReady the compositor accepted: a window
+    /// has a new frame, so composite.
+    ClientFrame,
 }
 
 /// Core dispatch tick: try to pull one message from `COMPOSITOR_ENDPOINT`
@@ -776,10 +766,13 @@ fn pump_dispatch_once<B: ScanoutBackend>(
                 None => DispatchOutcome::Idle,
             }
         }
-        0x3 => match handle_client_payload(payload, &sender_principal, from_endpoint, window_table) {
-            Some(view) => DispatchOutcome::ClientFrame(view),
-            None => DispatchOutcome::Idle,
-        },
+        0x3 => {
+            if handle_client_payload(payload, &sender_principal, from_endpoint, window_table) {
+                DispatchOutcome::ClientFrame
+            } else {
+                DispatchOutcome::Idle
+            }
+        }
         _ => DispatchOutcome::Idle,
     }
 }
@@ -1416,78 +1409,5 @@ fn is_tagged(payload: &[u8], expected: MsgTag) -> bool {
     }
     let Ok(bytes) = payload[0..4].try_into() else { return false };
     u32::from_le_bytes(bytes) == expected.as_u32()
-}
-
-// ============================================================================
-// First-pixels test (Step 7 / Scanout-2 acceptance)
-// ============================================================================
-
-/// Fill the scanout buffer with a known color, submit FrameReady, wait
-/// for FrameDisplayed. Single-shot validation of the entire compositor
-/// → channel → scanout-driver memcpy → FB → ack chain.
-///
-/// Color is bright cyan (R=0x00, G=0xB0, B=0xFF) packed into XRGB8888
-/// using shifts the Limine FB advertises (R<<16, G<<8, B<<0). Visual
-/// verification requires a QEMU display backend (`-display gtk` or
-/// VNC); the default `-display none` configuration validates the
-/// memcpy + ack but doesn't show pixels.
-#[allow(dead_code)] // diagnostic helper; no boot-path caller after the cyan-test retirement.
-fn run_first_pixels_test(backend: &mut LimineFbBackend, driver: &[u8; 32]) {
-    sys::print(b"[COMPOSITOR] painting test frame (cyan)\r\n");
-
-    let scanout = backend.scanout;
-    let pitch_pixels = (scanout.geometry.pitch / 4) as usize;
-    let width = scanout.geometry.width as usize;
-    let height = scanout.geometry.height as usize;
-
-    // XRGB8888 with Limine's standard mask layout (R<<16, G<<8, B<<0).
-    // cyan-ish pure — 0x00B0FF — chosen to be visibly non-default.
-    let cyan: u32 = (0x00 << 16) | (0xB0 << 8) | 0xFF;
-
-    // SAFETY:
-    // - scanout.vaddr is the compositor's mapping of the scanout
-    //   channel, returned by sys::channel_attach. Valid for
-    //   `pitch * height` bytes of write access until channel_close
-    //   (which we never call).
-    // - We bound y < height and x < width, and pitch_pixels >= width
-    //   (pitch is in bytes ≥ width * 4), so all writes stay within the
-    //   mapped region.
-    // - write_volatile prevents the compiler from eliding the writes
-    //   (the channel is a different process's read-side; from this
-    //   process's POV the compiler sees no observers and would
-    //   otherwise dead-code the loop).
-    #[allow(unsafe_code)]
-    unsafe {
-        let base = scanout.vaddr as *mut u32;
-        for y in 0..height {
-            let row = base.add(y * pitch_pixels);
-            for x in 0..width {
-                row.add(x).write_volatile(cyan);
-            }
-        }
-    }
-
-    sys::print(b"[COMPOSITOR] submitting FrameReady (full surface)\r\n");
-    if backend.submit_frame(scanout.display_id, &[]).is_err() {
-        sys::print(b"[COMPOSITOR] submit_frame failed\r\n");
-        return;
-    }
-
-    // Wait for FrameDisplayed. ~1000 yields with no ack ≈ stall —
-    // useful diagnostic, not a real timeout (real backpressure logic
-    // lands with sustained rendering). We use a disposable
-    // WindowTable here; the test runs before any clients exist, so
-    // no client payloads are possible.
-    let mut scratch_table = WindowTable::new();
-    for _ in 0..1000 {
-        if let DispatchOutcome::ScanoutEvent(ScanoutEvent::FrameDisplayed { .. }) =
-            pump_dispatch_once(backend, &mut scratch_table, Some(driver))
-        {
-            sys::print(b"[COMPOSITOR] FrameDisplayed received -- first-pixels test PASSED\r\n");
-            return;
-        }
-        sys::yield_now();
-    }
-    sys::print(b"[COMPOSITOR] FrameDisplayed timeout -- test INCONCLUSIVE\r\n");
 }
 

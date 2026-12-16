@@ -106,7 +106,7 @@ src/reaper.rs:67:deferred
 src/syscalls/dispatcher.rs:4652:for-now
 tools/check-lockfile-additions.py:19:for-now
 tools/check-unsafe-coverage.py:92:for-now
-user/compositor/src/main.rs:519:for-now
+user/compositor/src/main.rs:509:for-now
 user/key-store-service/src/vault/mod.rs:396:for-now
 user/libgui-proto/src/lib.rs:27:deferred
 user/libgui/src/font.rs:13:placeholder

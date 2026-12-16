@@ -48,9 +48,20 @@ pub use cambios_libscanout::{
 #[derive(Clone, Copy, Debug)]
 pub enum ScanoutEvent {
     DisplayConnected { info: DisplayInfo, scanout_channel_id: u64 },
+    // ADR-014 § Hotplug + mode change events; no driver sends these yet.
+    // Revisit when: Scanout-4.c hotplug or mode change lands.
+    #[allow(dead_code)]
     DisplayDisconnected { display_id: u32 },
+    #[allow(dead_code)]
     DisplayModeChanged { info: DisplayInfo, new_scanout_channel_id: u64 },
+    // The compositor reads none of these fields: the back-pressure and
+    // presentation timing of ADR-014 § Frame lifecycle are not built.
+    // Revisit when: frame back-pressure is built.
+    #[allow(dead_code)]
     FrameDisplayed { display_id: u32, seq: u32, present_time_ticks: u64 },
+    // ADR-014 § Frame lifecycle: a driver may drop a frame; none does yet.
+    // Revisit when: frame back-pressure is built.
+    #[allow(dead_code)]
     FrameDropped { display_id: u32, seq: u32 },
 }
 
@@ -61,10 +72,15 @@ pub enum ScanoutEvent {
 pub struct ScanoutBuffer {
     pub display_id: u32,
     pub geometry: Geometry,
+    // The blit writes XRGB8888, the only format a driver announces today.
+    // Revisit when: a driver announces another pixel format.
+    #[allow(dead_code)]
     pub format: PixelFormat,
     /// User vaddr of the mapped scanout region (compositor writes here).
     pub vaddr: u64,
     /// Channel ID for teardown / re-attach.
+    // Revisit when: Scanout-4.c hotplug or mode change lands.
+    #[allow(dead_code)]
     pub channel_id: u64,
 }
 
@@ -81,10 +97,15 @@ pub struct ScanoutBuffer {
 /// compositor (userspace dyn dispatch)".
 pub trait ScanoutBackend {
     /// All currently-connected displays this backend knows about.
+    // ADR-014 § Trait abstraction; the single-display compositor calls
+    // neither this nor `attach_scanout`. Revisit when: Scanout-4.c
+    // multi-display lands.
+    #[allow(dead_code)]
     fn enumerate_displays(&self) -> &[DisplayInfo];
 
     /// Attach to a display's scanout buffer and return a handle to the
     /// mapped region. Driver allocates; compositor writes.
+    #[allow(dead_code)]
     fn attach_scanout(&mut self, display_id: u32) -> Result<ScanoutBuffer, ScanoutError>;
 
     /// Tell the driver this frame is ready, optionally with damage
@@ -108,6 +129,8 @@ pub trait ScanoutBackend {
     /// Request a mode change for a display (e.g. user resized
     /// resolution). Driver responds asynchronously with
     /// `ScanoutEvent::DisplayModeChanged` (success) or `ModeRejected`.
+    // Revisit when: Scanout-4.c RequestModeChange lands.
+    #[allow(dead_code)]
     fn request_mode(&mut self, display_id: u32, mode: Mode) -> Result<(), ScanoutError>;
 }
 
@@ -190,6 +213,9 @@ pub struct LimineFbBackend {
     /// single-display by construction; multi-display lands with
     /// virtio-gpu / Intel where it actually matters.
     pub scanout: ScanoutBuffer,
+    // Read only by `enumerate_displays`. Revisit when: Scanout-4.c
+    // multi-display lands.
+    #[allow(dead_code)]
     displays: [DisplayInfo; 1],
     next_seq: u32,
     /// Latest received FrameDisplayed seq, for back-pressure / diagnostics.

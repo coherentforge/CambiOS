@@ -98,6 +98,10 @@ pub struct Window {
     /// 0 = back, larger = front. v0 supports same-client layering
     /// only (e.g., terminal-window's watermark + terminal pair); a
     /// future window-manager service handles cross-client stacking.
+    // Stored from CreateWindow, read by nothing: same-client layering is
+    // the v1 limitation `front_seq`'s doc describes.
+    // Revisit when: same-client raise preservation is built.
+    #[allow(dead_code)]
     pub z_order: u8,
     /// Cross-client front ordering. Assigned monotonically at
     /// `CreateWindow` time and bumped to the next value on
@@ -390,43 +394,48 @@ impl WindowTable {
 /// Never blocks, never allocates (beyond the fixed table). On any
 /// client error, sends an `ErrorResponse` back to `from_endpoint`
 /// and returns.
+///
+/// Returns `true` when the payload was a `FrameReady` the compositor
+/// accepted, so a window has a new frame to composite.
 pub fn handle_client_payload(
     payload: &[u8],
     sender_principal: &[u8; 32],
     from_endpoint: u32,
     window_table: &mut WindowTable,
-) -> Option<WindowView> {
-    if payload.len() < 4 {
-        send_error(from_endpoint, GuiError::InvalidMessage);
-        return None;
-    }
-    let tag_bytes: [u8; 4] = payload[0..4].try_into().ok()?;
+) -> bool {
+    let tag_bytes: [u8; 4] = match payload.get(0..4).and_then(|b| b.try_into().ok()) {
+        Some(b) => b,
+        None => {
+            send_error(from_endpoint, GuiError::InvalidMessage);
+            return false;
+        }
+    };
     let tag = match MsgTag::from_u32(u32::from_le_bytes(tag_bytes)) {
         Some(t) => t,
         None => {
             send_error(from_endpoint, GuiError::InvalidMessage);
-            return None;
+            return false;
         }
     };
     match tag {
         MsgTag::CreateWindow => {
             handle_create_window(payload, sender_principal, from_endpoint, window_table);
-            None
+            false
         }
         MsgTag::FrameReady => {
             handle_frame_ready(payload, sender_principal, from_endpoint, window_table)
         }
         MsgTag::DestroyWindow => {
             handle_destroy_window(payload, sender_principal, from_endpoint, window_table);
-            None
+            false
         }
         MsgTag::DragWindowBy => {
             handle_drag_window_by(payload, sender_principal, from_endpoint, window_table);
-            None
+            false
         }
         MsgTag::RequestResize => {
             handle_request_resize(payload, sender_principal, from_endpoint, window_table);
-            None
+            false
         }
         // 0x40xx tags (compositor → client) must never arrive here.
         MsgTag::WelcomeClient
@@ -435,7 +444,7 @@ pub fn handle_client_payload(
         | MsgTag::InputEvent
         | MsgTag::WindowResized => {
             send_error(from_endpoint, GuiError::InvalidMessage);
-            None
+            false
         }
     }
 }
@@ -774,17 +783,19 @@ fn handle_create_window(
     let _ = sys::write(reply_to, &reply[..n]);
 }
 
+/// Returns `true` when the frame is accepted: the window exists and the
+/// sender owns it.
 fn handle_frame_ready(
     payload: &[u8],
     sender_principal: &[u8; 32],
     from_endpoint: u32,
     window_table: &mut WindowTable,
-) -> Option<WindowView> {
+) -> bool {
     let (window_id, seq, _damage_count) = match decode_frame_ready_header(payload) {
         Some(t) => t,
         None => {
             send_error(from_endpoint, GuiError::InvalidMessage);
-            return None;
+            return false;
         }
     };
 
@@ -792,7 +803,7 @@ fn handle_frame_ready(
         Some(s) => s,
         None => {
             send_error(from_endpoint, GuiError::NoSuchWindow);
-            return None;
+            return false;
         }
     };
 
@@ -801,11 +812,11 @@ fn handle_frame_ready(
     // spoofing defense.
     let w = match window_table.get_mut(slot) {
         Some(w) => w,
-        None => return None,
+        None => return false,
     };
     if &w.owner_principal != sender_principal {
         send_error(from_endpoint, GuiError::NoSuchWindow);
-        return None;
+        return false;
     }
     w.last_client_seq = seq;
 
@@ -813,7 +824,7 @@ fn handle_frame_ready(
     // surface every frame. Per-rect composition lands in Scanout-4
     // with damage tracking. Keeping the decode path exercised so the
     // wire protocol ages in the real message flow.
-    Some(WindowView::from(&*w))
+    true
 }
 
 fn handle_destroy_window(
@@ -870,12 +881,10 @@ fn send_error(from_endpoint: u32, error: GuiError) {
 
 /// Snapshot of a window as the render path wants to consume it. Kept
 /// separate from `Window` (internal table state) so the render path
-/// doesn't reach into the table. Returned from `handle_client_payload`
-/// on a successful FrameReady — main.rs takes this and does the
-/// surface → scanout blit + downstream FrameReady submit.
+/// doesn't reach into the table. main.rs's `composite_and_present`
+/// takes one per live window and blits its surface into the scanout.
 #[derive(Clone, Copy, Debug)]
 pub struct WindowView {
-    pub window_id: u32,
     /// Top-left position in scanout coordinates (mirrored from
     /// `Window::{x, y}` so the blit functions don't need a
     /// `&WindowTable` borrow).
@@ -890,7 +899,6 @@ pub struct WindowView {
 impl From<&Window> for WindowView {
     fn from(w: &Window) -> Self {
         Self {
-            window_id: w.window_id,
             x: w.x,
             y: w.y,
             width: w.width,
