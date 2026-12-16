@@ -622,8 +622,7 @@ run: iso disk-img
 		-m 4G \
 		-netdev user,id=net0 \
 		-device virtio-net-pci,netdev=net0 \
-		-drive file=$(DISK_IMG),if=none,format=raw,id=cambios-disk0 \
-		-device virtio-blk-pci,drive=cambios-disk0 \
+		$(DISK_DEVICE_ARGS) \
 		-device qemu-xhci,id=xhci0 \
 		-device usb-ccid,bus=xhci0.0 \
 		-vga virtio \
@@ -734,8 +733,7 @@ run-quiet-dev-piv: iso-dev-piv disk-img
 			-m 4G \
 			-netdev user,id=net0 \
 			-device virtio-net-pci,netdev=net0 \
-			-drive file=$(DISK_IMG),if=none,format=raw,id=cambios-disk0 \
-			-device virtio-blk-pci,drive=cambios-disk0 \
+			$(DISK_DEVICE_ARGS) \
 			-device qemu-xhci,id=xhci0 \
 			-device usb-ccid,bus=xhci0.0 \
 			-vga virtio \
@@ -755,8 +753,7 @@ run-gui: iso disk-img
 		-m 4G \
 		-netdev user,id=net0 \
 		-device virtio-net-pci,netdev=net0 \
-		-drive file=$(DISK_IMG),if=none,format=raw,id=cambios-disk0 \
-		-device virtio-blk-pci,drive=cambios-disk0 \
+		$(DISK_DEVICE_ARGS) \
 		-device virtio-keyboard-pci \
 		-device virtio-mouse-pci \
 		-device qemu-xhci,id=xhci0 \
