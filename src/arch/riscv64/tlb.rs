@@ -299,8 +299,8 @@ pub fn shootdown_range(virt_start: u64, num_pages: usize) {
     broadcast_shootdown(virt_start, num_pages);
 }
 
-/// Invalidate the entire TLB on all online harts.
-#[allow(dead_code)] // wired when a consumer needs it
+/// Invalidate the entire TLB on all online harts. Nothing on riscv64
+/// calls it yet; it is wired when a consumer needs it.
 pub fn shootdown_all() {
     broadcast_shootdown(0, PAGES_SENTINEL_ALL as usize);
 }

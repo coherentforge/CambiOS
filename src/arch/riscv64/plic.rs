@@ -357,9 +357,11 @@ pub unsafe fn enable_irq(source_id: u32) {
 /// Disarm a source. Priority = 0 and enable bit cleared. Idempotent.
 /// An out-of-range `source_id` is a no-op (see [`enable_irq`]).
 ///
+/// Nothing calls it yet: it is wired when the first driver registers
+/// a revocation flow.
+///
 /// # Safety
 /// Same as [`enable_irq`].
-#[allow(dead_code)] // wired when the first driver registers a revocation flow
 pub unsafe fn disable_irq(source_id: u32) {
     if !(1..MAX_SOURCES).contains(&source_id) {
         return;

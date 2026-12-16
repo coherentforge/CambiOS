@@ -298,7 +298,6 @@ impl PolicyRouter {
     /// The caller MUST drop the PolicyRouter lock before waking tasks.
     /// Kept for the unit tests; the ISR path uses `expired_queries` +
     /// `remove_query` so a task it cannot wake this tick stays pending.
-    #[allow(dead_code)]
     pub fn expire_stale(
         &mut self,
         current_tick: u64,

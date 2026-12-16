@@ -32,7 +32,6 @@
 //! restart on EINTR, etc.) has a dedicated landing spot without
 //! growing the generic trap dispatcher.
 
-use super::SavedContext;
 use crate::syscalls::dispatcher::{SyscallContext, SyscallDispatcher};
 use crate::syscalls::{SyscallArgs, SyscallError};
 
@@ -131,16 +130,16 @@ pub unsafe extern "C" fn ecall_handler_inner(saved_sp: u64) -> u64 {
     saved_sp
 }
 
-/// Unused — the trap vector (`super::trap::install`) is already what
-/// installs `stvec`. Kept as a compile-time placeholder so code that
-/// was wired against the R-1 stub compiles without churn. Safe to
-/// delete in R-5 once the multi-hart AP path replaces trap-install
-/// with a per-hart variant.
+/// No-op. Each hart's `super::trap::install` writes `stvec`
+/// (`kmain_riscv64` on the boot hart, `kmain_riscv64_ap` on the
+/// others). This exists for one caller: the Limine entry `kmain` in
+/// `src/microkernel/main.rs` calls `arch::syscall::init()`, and riscv64
+/// compiles `kmain` although OpenSBI boots `kmain_riscv64` and nothing
+/// enters `kmain` there.
+///
+/// Revisit when: `kmain` is compiled only for the Limine architectures;
+/// then this function and the call go.
 ///
 /// # Safety
-/// No-op; kept for API parity with `arch::aarch64::syscall::init`.
-#[allow(dead_code)]
-pub unsafe fn init() {
-    // trap::install already does the stvec write. No-op here.
-    let _ = core::mem::size_of::<SavedContext>();
-}
+/// No contract: the function does nothing.
+pub unsafe fn init() {}

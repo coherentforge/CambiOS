@@ -78,10 +78,8 @@ const FDT_HEADER_MIN: usize = 40;
 pub(crate) struct FdtHeader {
     pub(crate) totalsize: u32,
     pub(crate) off_dt_struct: u32,
-    #[allow(dead_code)]
     pub(crate) off_dt_strings: u32,
     pub(crate) size_dt_struct: u32,
-    #[allow(dead_code)]
     pub(crate) size_dt_strings: u32,
 }
 

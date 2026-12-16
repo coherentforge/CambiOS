@@ -3,7 +3,6 @@
 
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(not(test), no_main)]
-#![allow(dead_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 // Per-op unsafe discipline (Dev Convention 1) is denied in Cargo.toml
 // `[lints.clippy]`, which binds this library and the kernel binary alike.

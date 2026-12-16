@@ -381,9 +381,7 @@ core::arch::global_asm!(
 // requires `extern "C" fn(u64, u64) -> !` to be a first-class type;
 // instead we declare the extern and take its address through a static.
 extern "C" {
-    #[allow(dead_code)]
     fn kmain_riscv64(hart_id: u64, dtb_phys: u64) -> !;
-    #[allow(dead_code)]
     fn kmain_riscv64_ap(cpu_index: u64, hart_id: u64) -> !;
 }
 
