@@ -55,11 +55,6 @@ pub struct FlagSpec {
 }
 
 impl FlagSpec {
-    /// Convenience: boolean short flag only.
-    pub const fn short_bool(short: u8, help: &'static str) -> Self {
-        Self { short, long: "", takes_val: false, help }
-    }
-
     /// Convenience: boolean short+long flag.
     pub const fn bool_flag(short: u8, long: &'static str, help: &'static str) -> Self {
         Self { short, long, takes_val: false, help }

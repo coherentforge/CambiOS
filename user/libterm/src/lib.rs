@@ -14,7 +14,7 @@
 //! - A [`Terminal`] that composes a backend with the parser and exposes
 //!   `next_event(deadline_ticks)` — the lone-ESC ambiguity is resolved via
 //!   a caller-provided deadline measured in 10ms ticks.
-//! - ANSI output helpers (cursor positioning, clear, color, style).
+//! - The ANSI output sequences the line editor emits.
 //! - A [`LineEditor`] with emacs-style bindings and bounded history.
 //!
 //! The parser is pure and has `#[cfg(test)]` coverage runnable on host

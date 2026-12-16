@@ -165,15 +165,3 @@ pub fn get_u32_le(buf: &[u8], off: usize) -> u32 {
     b.copy_from_slice(&buf[off..off + 4]);
     u32::from_le_bytes(b)
 }
-
-#[inline]
-pub fn put_u16_le(buf: &mut [u8], off: usize, v: u16) {
-    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
-}
-
-#[inline]
-pub fn get_u16_le(buf: &[u8], off: usize) -> u16 {
-    let mut b = [0u8; 2];
-    b.copy_from_slice(&buf[off..off + 2]);
-    u16::from_le_bytes(b)
-}

@@ -71,10 +71,6 @@ impl LineEditor {
         }
     }
 
-    pub fn history_len(&self) -> usize {
-        self.history.len()
-    }
-
     /// Read one line. Emits the prompt, processes events, returns on Enter,
     /// Ctrl-C, or Ctrl-D-on-empty.
     pub fn read_line<B: Backend>(
