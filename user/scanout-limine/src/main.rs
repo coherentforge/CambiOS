@@ -37,10 +37,6 @@
 #![no_std]
 #![no_main]
 #![deny(unsafe_code)]
-// `dead_code` is allowed because libscanout re-exports a wider surface
-// than this driver consumes today (encoders for messages we don't yet
-// emit). They're API for future scanout backends.
-#![allow(dead_code)]
 
 use cambios_libsys as sys;
 use cambios_libsys::{FramebufferDescriptor, VerifiedMessage};
@@ -71,6 +67,10 @@ struct DriverState {
 
 #[derive(Clone, Copy)]
 struct ScanoutChannel {
+    // Read by the teardown that closes the channel once the compositor
+    // detaches (ADR-014 § Hotplug + mode change events), not built.
+    // Revisit when: Scanout-4.c hotplug lands.
+    #[allow(dead_code)]
     channel_id: u64,
     vaddr: u64,
     size_bytes: usize,
