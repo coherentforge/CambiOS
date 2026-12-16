@@ -78,10 +78,20 @@ pub struct EndpointId(pub u32);
 /// - Two ProcessIds are equal iff both slot and generation match.
 /// - A ProcessId whose generation does not match the current slot
 ///   generation is *stale* and must be rejected by every lookup.
+/// - No process has slot 0: the process table reserves it
+///   ([`ProcessId::KERNEL_CONTEXT`]), so a process's raw id is never 0.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProcessId(u64);
 
 impl ProcessId {
+    /// The id no process has: the subject of an audit record the kernel
+    /// writes about its own work (`cambios_abi::audit::AUDIT_SUBJECT_KERNEL`,
+    /// raw 0). `ProcessTable` marks its slot `SlotState::Reserved` at
+    /// construction and never hands it out, so "raw id 0" cannot name a
+    /// process. The kernel itself is not a process and holds no Principal
+    /// (identity.md § Kernel transcribes).
+    pub const KERNEL_CONTEXT: ProcessId = ProcessId(cambios_abi::audit::AUDIT_SUBJECT_KERNEL);
+
     /// Create a ProcessId from slot index and generation counter.
     #[inline]
     pub const fn new(slot: u32, generation: u32) -> Self {

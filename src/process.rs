@@ -580,6 +580,12 @@ pub enum SlotState {
     Empty,
     /// A process. The struct invariants below hold.
     Live,
+    /// Never a process. `ProcessTable::from_object_slice` puts the slot
+    /// of [`ProcessId::KERNEL_CONTEXT`] (slot 0) in this state and
+    /// nothing takes it out: `find_free_slot` picks only `Empty` slots
+    /// and every lookup requires `Live`. The fields hold the canonical
+    /// empty value, as for `Empty`.
+    Reserved,
 }
 
 /// Process descriptor with VMA tracking. The per-process buddy
@@ -1111,10 +1117,19 @@ impl ProcessTable {
     ///
     /// Also allocates a heap-backed generation counter array, one
     /// `u32` per slot, all starting at 0.
+    ///
+    /// Slot 0 is marked [`SlotState::Reserved`]: it is the slot of
+    /// [`ProcessId::KERNEL_CONTEXT`], the id audit records use for the
+    /// kernel's own work, and no process may have it. A table of
+    /// `num_slots` slots therefore holds at most `num_slots - 1`
+    /// processes.
     pub fn from_object_slice(
         processes: &'static mut [ProcessDescriptor],
         hhdm_offset: u64,
     ) -> Option<Box<Self>> {
+        if let Some(kernel_slot) = processes.get_mut(ProcessId::KERNEL_CONTEXT.slot() as usize) {
+            kernel_slot.state = SlotState::Reserved;
+        }
         let num_slots = processes.len();
         let generations = alloc::vec![0u32; num_slots].into_boxed_slice();
         let table = ProcessTable {
@@ -1140,7 +1155,8 @@ impl ProcessTable {
     }
 
     /// Find a free slot by linear scan. Returns the slot index, or
-    /// `None` if all slots are occupied.
+    /// `None` if all slots are occupied. The `Reserved` slot is not
+    /// `Empty`, so it is never returned.
     ///
     /// Replaces the external `NEXT_PROCESS_ID` atomic. Linear scan is
     /// O(n) in `num_slots` but bounded and verification-friendly (no
@@ -1665,32 +1681,36 @@ mod tests {
         assert_eq!(table.occupant(u32::MAX), None);
 
         let occupant_gen = 7u32;
-        table.generations[0] = occupant_gen;
-        table.processes[0] = test_descriptor();
-        let pid = table.occupant(0).unwrap();
-        assert_eq!((pid.slot(), pid.generation()), (0, occupant_gen));
+        table.generations[1] = occupant_gen;
+        table.processes[1] = test_descriptor();
+        let pid = table.occupant(1).unwrap();
+        assert_eq!((pid.slot(), pid.generation()), (1, occupant_gen));
         // The id this returns resolves; a hand-built stale one does not.
         assert!(table.slot_occupied(pid));
-        assert!(!table.slot_occupied(ProcessId::new(0, occupant_gen - 1)));
+        assert!(!table.slot_occupied(ProcessId::new(1, occupant_gen - 1)));
+        // The reserved slot has no occupant.
+        assert_eq!(table.occupant(0), None);
     }
 
     #[test]
     fn test_owns_dma_range_is_false_for_a_stale_or_absent_process() {
-        let mut table = empty_table(2);
+        let mut table = empty_table(3);
         let mut desc = test_descriptor();
         assert!(desc
             .vma
             .allocate_region_with(3, VmaBacking::DmaGrant { phys_base: 0x9000_0000, phys_pages: 1 })
             .is_some());
-        table.generations[0] = 3;
-        table.processes[0] = desc;
-        let live = ProcessId::new(0, 3);
+        table.generations[1] = 3;
+        table.processes[1] = desc;
+        let live = ProcessId::new(1, 3);
         assert!(table.owns_dma_range(live, 0x9000_0000, 4096));
         assert!(!table.owns_dma_range(live, 0x9000_1000, 4096));
         // Same slot, previous incarnation: owns nothing.
-        assert!(!table.owns_dma_range(ProcessId::new(0, 2), 0x9000_0000, 4096));
+        assert!(!table.owns_dma_range(ProcessId::new(1, 2), 0x9000_0000, 4096));
         // Empty slot: owns nothing.
-        assert!(!table.owns_dma_range(ProcessId::new(1, 0), 0x9000_0000, 4096));
+        assert!(!table.owns_dma_range(ProcessId::new(2, 0), 0x9000_0000, 4096));
+        // The reserved slot: owns nothing.
+        assert!(!table.owns_dma_range(ProcessId::KERNEL_CONTEXT, 0x9000_0000, 4096));
     }
 
     // ========================================================================
@@ -1966,12 +1986,12 @@ mod tests {
     fn process_table_rejects_stale_generation_on_reads() {
         let mut table = empty_table(2);
 
-        // Slot 0 occupied at generation 0 with recognizable resources.
+        // Slot 1 occupied at generation 0 with recognizable resources.
         let mut occupant = test_descriptor();
         occupant.page_table_root = 0xAAAA_0000;
         occupant.phys_base = 0xBBBB_0000;
-        table.processes[0] = occupant;
-        let current = ProcessId::new(0, 0);
+        table.processes[1] = occupant;
+        let current = ProcessId::new(1, 0);
 
         // The current id resolves to its own resources.
         assert!(table.slot_occupied(current));
@@ -1979,18 +1999,18 @@ mod tests {
         assert_eq!(table.get_heap_base(current), 0xBBBB_0000);
         assert!(table.vma(current).is_some());
 
-        // Model destroy + slot reuse: a later generation now owns slot 0
+        // Model destroy + slot reuse: a later generation now owns slot 1
         // with *different* resources. (`destroy_process` reclaim touches
         // fabricated frame state, so we install the post-reuse state
         // directly: generation bumped, new occupant.)
         let mut new_occupant = test_descriptor();
         new_occupant.page_table_root = 0xCCCC_0000;
         new_occupant.phys_base = 0xDDDD_0000;
-        table.processes[0] = new_occupant;
-        table.generations[0] = 1;
+        table.processes[1] = new_occupant;
+        table.generations[1] = 1;
 
-        let stale = ProcessId::new(0, 0); // old generation
-        let reused = ProcessId::new(0, 1); // current occupant
+        let stale = ProcessId::new(1, 0); // old generation
+        let reused = ProcessId::new(1, 1); // current occupant
 
         // The stale id must NOT leak the new occupant's resources.
         assert!(!table.slot_occupied(stale));
@@ -2008,36 +2028,99 @@ mod tests {
 
     #[test]
     fn process_table_stale_id_cannot_destroy_current_occupant() {
-        let mut table = empty_table(1);
-        table.processes[0] = test_descriptor();
-        table.generations[0] = 5;
+        let mut table = empty_table(2);
+        table.processes[1] = test_descriptor();
+        table.generations[1] = 5;
         let mut fa = FrameAllocator::new();
 
         // A stale id (generation 4) must not reap the live occupant (gen 5),
         // and must defer no page-table root.
-        let stale = ProcessId::new(0, 4);
+        let stale = ProcessId::new(1, 4);
         assert_eq!(
             table.destroy_process(stale, &mut fa),
             None,
             "stale id must defer nothing"
         );
         assert_eq!(
-            table.processes[0].state,
+            table.processes[1].state,
             SlotState::Live,
             "stale id reaped the live occupant"
         );
-        assert_eq!(table.generations[0], 5, "stale destroy must not bump gen");
+        assert_eq!(table.generations[1], 5, "stale destroy must not bump gen");
 
         // The current id destroys it, bumps the generation, and returns the
         // page-table root for the reaper to free (ADR-034 Phase A).
-        let current = ProcessId::new(0, 5);
+        let current = ProcessId::new(1, 5);
         assert_eq!(
             table.destroy_process(current, &mut fa),
             Some(0x2000_0000),
             "destroy must defer the descriptor's page-table root"
         );
-        assert_eq!(table.processes[0].state, SlotState::Empty);
-        assert_eq!(table.generations[0], 6);
+        assert_eq!(table.processes[1].state, SlotState::Empty);
+        assert_eq!(table.generations[1], 6);
+    }
+
+    // ========================================================================
+    // The reserved slot. Raw process id 0 is the subject audit records use
+    // for the kernel's own work (`ProcessId::KERNEL_CONTEXT`); no process
+    // may ever have it, so slot 0 is `Reserved` from construction on.
+    // ========================================================================
+
+    #[test]
+    fn kernel_context_is_raw_zero_and_the_audit_wire_value() {
+        assert_eq!(ProcessId::KERNEL_CONTEXT.as_raw(), 0);
+        assert_eq!(ProcessId::KERNEL_CONTEXT.slot(), 0);
+        assert_eq!(
+            ProcessId::KERNEL_CONTEXT.as_raw(),
+            cambios_abi::audit::AUDIT_SUBJECT_KERNEL
+        );
+    }
+
+    #[test]
+    fn a_new_table_reserves_slot_zero_and_only_slot_zero() {
+        let table = empty_table(4);
+        assert_eq!(table.processes[0].state, SlotState::Reserved);
+        for slot in &table.processes[1..] {
+            assert_eq!(slot.state, SlotState::Empty);
+        }
+        // The first free slot is slot 1.
+        assert_eq!(table.find_free_slot(), Some(1));
+        // An empty slice builds an empty table instead of indexing out of it.
+        assert_eq!(empty_table(0).capacity(), 0);
+    }
+
+    #[test]
+    fn the_reserved_slot_is_no_process_to_any_lookup() {
+        let mut table = empty_table(2);
+        let kernel = ProcessId::KERNEL_CONTEXT;
+        assert!(!table.slot_occupied(kernel));
+        assert_eq!(table.occupant(0), None);
+        assert_eq!(table.get_page_table_root(kernel), 0);
+        assert_eq!(table.get_heap_base(kernel), 0);
+        assert_eq!(table.get_heap_size(kernel), 0);
+        assert!(table.vma(kernel).is_none());
+        assert!(table.vma_mut(kernel).is_none());
+        // Whatever generation is named, slot 0 resolves to nothing.
+        assert!(!table.slot_occupied(ProcessId::new(0, 1)));
+    }
+
+    #[test]
+    fn the_reserved_slot_cannot_be_destroyed_into_a_free_slot() {
+        let mut table = empty_table(2);
+        let mut fa = FrameAllocator::new();
+        assert_eq!(table.destroy_process(ProcessId::KERNEL_CONTEXT, &mut fa), None);
+        assert_eq!(table.processes[0].state, SlotState::Reserved);
+        assert_eq!(table.generations[0], 0, "a refused destroy must not bump the generation");
+        assert_eq!(table.find_free_slot(), Some(1));
+    }
+
+    #[test]
+    fn a_table_with_only_the_reserved_slot_has_no_room() {
+        let mut table = empty_table(1);
+        let mut fa = FrameAllocator::new();
+        assert_eq!(table.find_free_slot(), None);
+        assert_eq!(table.create_process(&mut fa, false), Err("No free process slots"));
+        assert_eq!(table.processes[0].state, SlotState::Reserved);
     }
 
     // ========================================================================
@@ -2132,12 +2215,15 @@ mod tests {
         let aligned_virt = (raw + page - 1) & !(page - 1);
         let hhdm_offset = aligned_virt as u64 - fake_phys_base;
 
-        let mut table = empty_table_with_hhdm(2, hhdm_offset);
+        // Three slots: the reserved slot 0 and two a process can have.
+        let mut table = empty_table_with_hhdm(3, hhdm_offset);
 
-        // Spawn A into slot 0.
+        // Spawn A: the first process gets slot 1, never the reserved slot.
         let a = table.create_process(&mut fa, false).expect("create A");
-        assert_eq!((a.slot(), a.generation()), (0, 0));
-        assert_eq!(table.processes[0].state, SlotState::Live);
+        assert_eq!((a.slot(), a.generation()), (1, 0));
+        assert_ne!(a.as_raw(), ProcessId::KERNEL_CONTEXT.as_raw());
+        assert_eq!(table.processes[0].state, SlotState::Reserved);
+        assert_eq!(table.processes[1].state, SlotState::Live);
         assert_eq!(table.get_heap_base(a), fake_phys_base);
         assert_eq!(table.get_heap_size(a), HEAP_SIZE);
         assert_eq!(table.get_page_table_root(a), 0);
@@ -2150,29 +2236,31 @@ mod tests {
 
         // Spawn B skips the Live slot.
         let b = table.create_process(&mut fa, false).expect("create B");
-        assert_eq!(b.slot(), 1);
+        assert_eq!(b.slot(), 2);
         assert_eq!(fa.free_count(), free_at_start - 2 * HEAP_PAGES);
 
         // Destroy A: slot returns to the canonical Empty value in place,
         // the heap frames come back, the generation moves on.
         assert_eq!(table.destroy_process(a, &mut fa), None, "page_table_root == 0 defers no root");
-        assert_is_empty_literal(&table.processes[0]);
-        assert_eq!(table.generations[0], 1);
+        assert_is_empty_literal(&table.processes[1]);
+        assert_eq!(table.generations[1], 1);
         assert_eq!(fa.free_count(), free_at_start - HEAP_PAGES);
         assert!(!table.slot_occupied(a), "the old id is stale");
 
         // The free slot is reused with the next generation.
         let c = table.create_process(&mut fa, false).expect("create C");
-        assert_eq!((c.slot(), c.generation()), (0, 1));
+        assert_eq!((c.slot(), c.generation()), (1, 1));
         assert!(table.slot_occupied(c));
         assert!(!table.slot_occupied(a));
 
-        // Full table: the typed failure, nothing allocated.
+        // Full table: the typed failure, nothing allocated. The reserved
+        // slot is not a free slot, however full the table is.
         assert_eq!(
             table.create_process(&mut fa, false),
             Err("No free process slots")
         );
         assert_eq!(fa.free_count(), free_at_start - 2 * HEAP_PAGES);
+        assert_eq!(table.processes[0].state, SlotState::Reserved);
 
         drop(table);
         drop(buf);

@@ -69,7 +69,7 @@ pub const RAW_AUDIT_EVENT_SIZE: usize = 64;
 /// [2..4]   reserved: [u8; 2]
 /// [4..8]   sequence: u32           (per-CPU monotonic, wraps)
 /// [8..16]  timestamp: u64          (Timer::get_ticks())
-/// [16..24] subject_pid: u64        (ProcessId raw, or 0 for kernel)
+/// [16..24] subject_pid: u64        (ProcessId raw; `ProcessId::KERNEL_CONTEXT`, 0, for the kernel)
 /// [24..32] object_id: u64          (EndpointId, ChannelId, or secondary PID)
 /// [32..40] arg0: u64               (event-specific)
 /// [40..48] arg1: u64               (event-specific)
@@ -498,7 +498,7 @@ impl RawAuditEvent {
             0,
             sequence,
             timestamp,
-            0, // kernel context
+            ProcessId::KERNEL_CONTEXT.as_raw(),
             0,
             binary_size as u64,
             arg1,
@@ -520,7 +520,7 @@ impl RawAuditEvent {
             0,
             sequence,
             timestamp,
-            0, // kernel context
+            ProcessId::KERNEL_CONTEXT.as_raw(),
             0,
             reason,
             0,
@@ -625,7 +625,7 @@ impl RawAuditEvent {
             0,
             sequence,
             timestamp,
-            0,
+            ProcessId::KERNEL_CONTEXT.as_raw(),
             0,
             active_root_phys,
             0,
@@ -719,7 +719,7 @@ impl RawAuditEvent {
             0,
             sequence,
             timestamp,
-            0, // kernel context
+            ProcessId::KERNEL_CONTEXT.as_raw(),
             0,
             dropped_count,
             cpu_id as u64,
@@ -1032,7 +1032,9 @@ mod tests {
         let e = RawAuditEvent::binary_loaded(4096, hash, 800, 8);
 
         assert_eq!(e.kind(), AuditEventKind::BinaryLoaded as u8);
-        assert_eq!(e.subject_pid(), 0); // kernel context
+        assert_eq!(e.subject_pid(), ProcessId::KERNEL_CONTEXT.as_raw());
+        assert_eq!(e.subject_pid(), cambios_abi::audit::AUDIT_SUBJECT_KERNEL);
+        assert_eq!(e.subject_pid(), 0, "the wire value is 0 and may not change");
         assert_eq!(e.arg0(), 4096); // binary size
     }
 

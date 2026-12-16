@@ -37,10 +37,10 @@ use x86_64::instructions::hlt;
 use cambios_core::println;
 use cambios_core::BOOT_MODULE_REGISTRY;
 use cambios_core::scheduler::{Scheduler, Timer, TimerConfig, Priority, TaskId};
-use cambios_core::ipc::{EndpointId, IpcManager, ProcessId, CapabilityRights};
+use cambios_core::ipc::IpcManager;
 
 // Use the global statics from the library crate
-use cambios_core::{PER_CPU_SCHEDULER, PER_CPU_TIMER, IPC_MANAGER, CAPABILITY_MANAGER, PROCESS_TABLE, BOOTSTRAP_PRINCIPAL, OBJECT_STORE};
+use cambios_core::{PER_CPU_SCHEDULER, PER_CPU_TIMER, IPC_MANAGER, PROCESS_TABLE, BOOTSTRAP_PRINCIPAL, OBJECT_STORE};
 
 
 
@@ -407,11 +407,11 @@ unsafe extern "C" fn kmain() -> ! {
     #[cfg(target_arch = "aarch64")]
     println!("✓ Exception vector table loaded (VBAR_EL1)");
 
-    // Initialize microkernel subsystems
-    process_table_init();  // Must be before scheduler (user tasks need process table)
+    // Initialize microkernel subsystems. The process and capability
+    // tables were built empty by `init_kernel_object_tables`; the first
+    // process in either is init.
     ipc_init();
-    capability_manager_init();
-    bootstrap_identity_init();  // Must be after capability_manager_init (binds to processes)
+    bootstrap_identity_init();
     object_store_init();        // Must be after heap init (heap-allocated)
     scheduler_init();           // Must be after bootstrap_identity_init (boot modules need signing key)
 
@@ -820,7 +820,6 @@ unsafe extern "C" fn kmain_riscv64(hart_id: u64, dtb_phys: u64) -> ! {
     // 2026-09-14 — audit-tail's attach failed typed (rc=-1) on every
     // riscv64 boot; parity with the x86_64 / aarch64 sequence.
     audit_init();
-    process_table_init();
 
     // ADR-007 Divergence entry 7: tombstone for channel teardown.
     // Same posture as kmain — allocate before any user process can
@@ -967,12 +966,10 @@ unsafe extern "C" fn kmain_riscv64(hart_id: u64, dtb_phys: u64) -> ! {
 
     // Kernel subsystems that the portable load_boot_modules path
     // depends on. Same order as the x86_64/aarch64 call sequence in
-    // the Limine boot path — ipc → caps → identity → object store.
+    // the Limine boot path — ipc → identity → object store.
     // Without these, SignedBinaryVerifier rejects every module
-    // because BOOTSTRAP_PRINCIPAL is still zero, and capability
-    // binding for kernel processes never happens.
+    // because BOOTSTRAP_PRINCIPAL is still zero.
     ipc_init();
-    capability_manager_init();
     bootstrap_identity_init();
     object_store_init();
 
@@ -1399,8 +1396,9 @@ fn init_frame_allocator() {
 /// `ProcessTable` and `CapabilityManager` into their globals.
 ///
 /// After this runs, `PROCESS_TABLE` and `CAPABILITY_MANAGER` are set
-/// but empty — the first three kernel tasks are populated later in
-/// `process_table_init` and `capability_manager_init`, respectively.
+/// and hold no process. Slot 0 of the process table is reserved
+/// (`ProcessId::KERNEL_CONTEXT`); the first process in either table is
+/// init, in slot 1.
 fn init_kernel_object_tables() {
     use cambios_core::config;
     use cambios_core::ipc::capability::CapabilityManager;
@@ -2054,85 +2052,16 @@ fn ipc_init() {
     println!("✓ IPC manager ready [interceptor active, per-endpoint sharding enabled]");
 }
 
-/// Initialize capability manager — register the first 3 kernel processes.
-///
-/// The `CapabilityManager` itself was constructed in
-/// `init_kernel_object_tables` with slice-backed storage. This step
-/// only registers processes 0-2 (kernel tasks created in
-/// process_table_init) and grants their initial capabilities.
-/// Every user process is registered at its spawn (init by
-/// `create_init_process`, everything else by `handle_spawn`'s
-/// manifest path) after its process table entry exists.
-fn capability_manager_init() {
-    use cambios_core::ipc::capability::CapabilityKind;
-
-    let mut guard = CAPABILITY_MANAGER.lock();
-    let cap_mgr = match guard.as_mut() {
-        Some(m) => m,
-        None => {
-            println!("✗ CAPABILITY_MANAGER not initialized before capability_manager_init — halting");
-            cambios_core::halt();
-        }
-    };
-
-    // Only register processes that already exist in the process table (0-2).
-    // Processes 3+ are registered on-demand when user tasks are created.
-    for task_id in 0..3u32 {
-        let process_id = ProcessId::new(task_id, 0);
-        if let Err(e) = cap_mgr.register_process(process_id) {
-            println!("  ✗ Failed to register process {}: {}", task_id, e);
-            continue;
-        }
-
-        // Grant each process access to endpoints for communication
-        // For this demo: allow all processes to communicate with each other
-        // Real system: would restrict based on process privileges
-        for endpoint_id in 0..16 {
-            let endpoint = EndpointId(endpoint_id);
-
-            // Task 0 (idle) gets full capabilities everywhere
-            if task_id == 0 {
-                let _ = cap_mgr.grant_capability(
-                    process_id,
-                    endpoint,
-                    CapabilityRights::FULL,
-                );
-            }
-            // Other tasks get send+receive but not delegate
-            else {
-                let _ = cap_mgr.grant_capability(
-                    process_id,
-                    endpoint,
-                    CapabilityRights {
-                        send: true,
-                        receive: true,
-                        delegate: false,
-                        revoke: false,
-                    },
-                );
-            }
-        }
-
-        // ADR-008: grant CreateProcess to all kernel processes.
-        // These run with the bootstrap Principal and orchestrate
-        // boot module loading + runtime Spawn.
-        let _ = cap_mgr.grant_system_capability(process_id, CapabilityKind::CreateProcess);
-        // ADR-005: grant CreateChannel to kernel processes.
-        let _ = cap_mgr.grant_system_capability(process_id, CapabilityKind::CreateChannel);
-        // ADR-027: grant CreateCluster to kernel processes. Same
-        // trust posture as CreateChannel.
-        let _ = cap_mgr.grant_system_capability(process_id, CapabilityKind::CreateCluster);
-    }
-
-    println!("  ✓ Capability manager initialized with {} processes", cap_mgr.process_count());
-}
-
 /// Initialize bootstrap identity.
 ///
 /// Loads the bootstrap Principal from a public key compiled in at build
-/// time and binds it to kernel processes 0-2. It is the anchor for every
-/// signature the kernel checks: boot modules, the boot manifest, the
-/// volume header ([identity.md § The Bootstrap Principal](../../docs/identity.md)).
+/// time. It is the anchor for every signature the kernel checks: boot
+/// modules, the boot manifest, the volume header
+/// ([identity.md § The Bootstrap Principal](../../docs/identity.md)).
+/// It is a verification key only: no process is bound to it, and the
+/// kernel itself is not a process and holds no Principal. Every process
+/// gets the AID its manifest row names (init in `create_init_process`,
+/// the rest in `handle_spawn`).
 ///
 /// No bootstrap secret key enters kernel memory or the repository: the
 /// build signs with the matching secret, a key generated on the building
@@ -2167,18 +2096,7 @@ fn bootstrap_identity_init() {
     // volume header). No secret key is stored.
     BOOTSTRAP_PRINCIPAL.store(bootstrap);
 
-    // Bind the bootstrap Principal to all kernel processes (0-2)
-    let mut cap_guard = CAPABILITY_MANAGER.lock();
-    if let Some(cap_mgr) = cap_guard.as_mut() {
-        for pid in 0..3u32 {
-            if let Err(e) = cap_mgr.bind_principal(ProcessId::new(pid, 0), bootstrap) {
-                println!("  ✗ Failed to bind bootstrap Principal to process {}: {}", pid, e);
-            }
-        }
-    }
-    drop(cap_guard);
-
-    println!("✓ Bootstrap identity bound (compiled-in public key)");
+    println!("✓ Bootstrap verification key loaded (compiled-in public key)");
     println!(
         "  Principal: {} (AID prefix: {:02x}{:02x})",
         bootstrap, BOOTSTRAP_KEY.aid_prefix[0], BOOTSTRAP_KEY.aid_prefix[1]
@@ -2321,46 +2239,6 @@ fn object_store_init() {
     *OBJECT_STORE.lock() = Some(ObjectStoreBackend::Ram(store));
 
     println!("✓ Object store initialized (RAM, disk upgrade deferred to first use)");
-}
-
-/// Initialize process table — populate the first 3 kernel processes.
-///
-/// The `ProcessTable` itself was constructed in
-/// `init_kernel_object_tables` with slice-backed storage. This step
-/// only creates the first three `ProcessDescriptor`s, allocating each
-/// one's heap via the frame allocator.
-fn process_table_init() {
-    use cambios_core::FRAME_ALLOCATOR;
-
-    // Lock order: PROCESS_TABLE (5) -> FRAME_ALLOCATOR (6). Valid.
-    let mut pt_guard = PROCESS_TABLE.lock();
-    let pt = match pt_guard.as_mut() {
-        Some(pt) => pt,
-        None => {
-            println!("✗ PROCESS_TABLE not initialized before process_table_init — halting");
-            cambios_core::halt();
-        }
-    };
-
-    let mut fa_guard = FRAME_ALLOCATOR.lock();
-
-    // Create process descriptors for the first 3 processes (matching
-    // task count). Each one gets a freshly allocated heap region via
-    // FrameAllocator::allocate_contiguous (1024 frames / 4 MiB each).
-    // Slot + generation assigned by process table.
-    for i in 0..3 {
-        match pt.create_process(&mut fa_guard, /* create_page_table = */ false) {
-            Ok(process_id) => {
-                let heap_base = pt.get_heap_base(process_id);
-                println!("  ✓ Process {} (gen {}) heap at {:#x}", process_id.slot(), process_id.generation(), heap_base);
-            }
-            Err(e) => {
-                println!("  ✗ Failed to create process {}: {}", i, e);
-            }
-        }
-    }
-
-    println!("✓ Process table initialized");
 }
 
 // ============================================================================

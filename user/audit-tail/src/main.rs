@@ -143,9 +143,10 @@ fn print_event(event_base: usize) {
         let _ = write!(w, " {}{}", style::dim(label), value_str);
     }
 
-    // subject_pid == 0 is the kernel-context sentinel (BinaryLoaded /
-    // BinaryRejected / AuditDropped). No principal to resolve.
-    if subject_pid != 0 {
+    // AUDIT_SUBJECT_KERNEL marks an event about the kernel's own work
+    // (BinaryLoaded / BinaryRejected / AuditDropped). No process has
+    // that id, so there is no principal to resolve.
+    if subject_pid != cambios_abi::audit::AUDIT_SUBJECT_KERNEL {
         let mut pk = [0u8; 32];
         let rc = sys::get_process_principal(subject_pid, &mut pk);
         if rc == 32 {

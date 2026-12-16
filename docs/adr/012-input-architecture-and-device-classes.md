@@ -155,7 +155,7 @@ New `CapabilityKind` variants (reserved — added when consumers exist, not now)
 - `InputTrustTier(u8)` — minimum trust tier this app accepts. Apps set this at create-window time; the Hub filters events accordingly before delivery.
 - `InputWriteDevice(DeviceId)` — the rumble / LED / feedback direction. Require explicit grant to prevent invisible motor-control by a background app.
 
-All are system capabilities, not endpoint capabilities. Grant pattern follows `CapabilityKind::CreateProcess` (Phase 3.2b): kernel processes and specific boot modules receive them at boot, runtime grants go through the policy service.
+All are system capabilities, not endpoint capabilities. Grant pattern follows `CapabilityKind::CreateProcess`: a service receives them at spawn from its row in the signed boot manifest ([ADR-018](018-init-process-and-boot-manifest.md)), runtime grants go through the policy service.
 
 ### Hotplug protocol
 
@@ -284,3 +284,7 @@ This is the Tree-unblocker — the drawing substrate + event delivery are now bo
 **Not a second consumer.** The Hub's trigger ("second simultaneous consumer") has not fired: each image has exactly one consumer on endpoint 30. When the Hub lands it takes endpoint 30 in every profile and routes to compositor or shell by capability; the shell's reader does not change shape.
 
 **Prior wording (for the record).** 2026-10-23 entry: "The kernel still sees no keystrokes; the console-read syscall remains the serial debug console. The alternative — a kernel console-injection syscall so the headless text shell could take USB input — was rejected as scaffolding the GUI path would tear down". Still true; the headless shell now takes USB input through IPC, not the kernel.
+
+### 2026-12-16 — System capabilities are granted by the boot manifest
+
+**What changed.** § Capability model for input access said the grant pattern was "kernel processes and specific boot modules receive them at boot" (Phase 3.2b). Since [ADR-018](018-init-process-and-boot-manifest.md) a service receives its system capabilities at spawn, from its row in the signed manifest, and on 2026-12-16 the kernel process entries that sentence named were removed ([ADR-008](008-boot-time-sized-object-tables.md) § Divergence, same date). The body says the manifest; the prior wording is the quotation above.

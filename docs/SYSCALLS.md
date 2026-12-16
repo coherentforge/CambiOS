@@ -404,7 +404,7 @@ Additionally, the zero-trust interceptor ([`src/ipc/interceptor.rs`](../src/ipc/
 
 IPC messages carry an unforgeable `sender_principal` field, stamped by the kernel in `send_message_with_capability()`. This enables receiver-side identity verification without trusting the sender's self-reported identity. `SYS_RECV_MSG` exposes this metadata to userspace.
 
-The bootstrap Principal (deterministic seed in Phase 0, real entropy planned for Phase 1) is bound to kernel processes at boot and is the only identity authorized to call `SYS_BIND_PRINCIPAL`.
+The bootstrap Principal is a verification key: the public key compiled into the kernel, against which it checks the signatures of boot modules, the boot manifest and the volume header. No process is bound to it, and the kernel itself is not a process and holds no Principal. A process gets its Principal from the kernel at spawn, from its row in the signed boot manifest; there is no binding syscall (slot 11, `SYS_BIND_PRINCIPAL`, is retired).
 
 ## Usage Patterns
 

@@ -402,6 +402,10 @@ pub fn init_num_slots_override(n: usize) {
 /// Read the runtime slot count. Returns 0 before `init_num_slots` has
 /// been called (bug indicator: callers should never read this before
 /// kernel boot is complete).
+///
+/// This counts slots, not processes: the process table reserves slot 0
+/// (`ProcessId::KERNEL_CONTEXT`), so `num_slots()` slots admit
+/// `num_slots() - 1` processes.
 #[inline]
 pub fn num_slots() -> usize {
     NUM_SLOTS.load(Ordering::Acquire)

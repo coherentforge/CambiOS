@@ -226,7 +226,7 @@ A `Principal` is a 32-byte Ed25519 public key bound to a process by the kernel. 
 
 - Only a process whose own Principal matches the **bootstrap Principal** can call `SYS_BIND_PRINCIPAL` (syscall 11). All other callers get `PermissionDenied`.
 - A process can be bound at most once. Double-bind attempts are rejected.
-- Kernel processes 0–2 are bound to the bootstrap Principal at boot.
+- No process is bound to the bootstrap Principal; kernel-originated messages carry `Sender::Kernel`.
 
 The bootstrap Principal's public key is compiled into the kernel from `bootstrap_pubkey.bin`, which each checkout that builds a kernel generates (`make gen-bootstrap-key`); no commit carries it or its private key. The private key never enters kernel memory: the build signs boot modules with it on the build host, or, under `SIGN_MODE=yubikey`, inside a YubiKey through the `sign-elf` tool's OpenPGP smart card interface.
 

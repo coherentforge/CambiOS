@@ -162,7 +162,7 @@ This closes [SECURITY.md gap #5](../SECURITY.md#gap-analysis) and provides the s
 
 ### What gets logged
 
-The kernel emits fixed-size 64-byte events (`RawAuditEvent`, one cache line) into per-CPU staging buffers, drained to a global audit ring that user-space consumers read. Each event carries a discriminant, a coarse class, a subject, and event-specific arguments.
+The kernel emits fixed-size 64-byte events (`RawAuditEvent`, one cache line) into per-CPU staging buffers, drained to a global audit ring that user-space consumers read. Each event carries a discriminant, a coarse class, a subject, and event-specific arguments. The subject is a process id, or `AUDIT_SUBJECT_KERNEL` (raw 0) for an event about the kernel's own work, such as a binary verified or refused; no process has that id ([ADR-008](008-boot-time-sized-object-tables.md) reserves slot 0).
 
 Events are organized into **categories** (this is the durable decision; the specific variant list is not):
 
@@ -499,3 +499,5 @@ The audit taxonomy restructure (2026-06-17, commit 336b395) relocates this ADR's
 11. **Path 3's bootstrap-Principal stand-in is retired, and the `revoke` right (path 2) is the live authority (2026-09-15, e40096e).** After the ADR-018 cutover no process is bootstrap-bound, so the `revoker_principal == bootstrap` gate admitted nobody. The knife removed it and moved `SYS_REVOKE_CAPABILITY` onto path 2: the caller holds the `revoke` right on the endpoint, which the manifest grants with `Rights::revoke` (CLAIMS C-18 proves the rule from both sides). Entry 6's migration target, a system capability held by the policy service, is path 3 as the body now states it. Neither path 3 nor path 1, the original grantor, is built. **Revisit when:** the policy service (ADR-006) issues its first revoke.
 
     Prior wording of path 3 (until 2026-11-29): "The bootstrap Principal (and, after ADR-006's policy service exists, anyone holding the policy service's revoke endpoint capability). This is the "policy service can intervene" path. The policy service holds a special capability that lets it revoke any other capability in the system, granted at boot time as part of the policy service's bootstrap manifest."
+
+12. **The kernel-context subject is a named, reserved value (2026-12-16).** Events the kernel records about its own work (`BinaryLoaded`, `BinaryRejected`, `AuditDropped`, `ReapWouldFreeActiveRoot`) always carried `subject_pid` 0, written as a bare literal, and `audit-tail` compared against a bare 0. Nothing guaranteed that no process had raw id 0; three vestigial boot-time process entries happened to occupy slot 0. The value is now `cambios_abi::audit::AUDIT_SUBJECT_KERNEL`; the kernel writes it as `ProcessId::KERNEL_CONTEXT`, `audit-tail` compares against the constant, and the process table reserves slot 0 ([ADR-008](008-boot-time-sized-object-tables.md) § Divergence, same date). The wire value is unchanged.

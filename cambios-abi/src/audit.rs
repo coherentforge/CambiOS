@@ -132,6 +132,17 @@ pub const AUDIT_CLASS_SHIFT: u8 = 1;
 /// flags byte. Bits 4..=7 remain reserved. Wire-format constant.
 pub const AUDIT_CLASS_MASK: u8 = 0b0000_1110;
 
+/// ARCHITECTURAL: the `subject_pid` of an event no process is the
+/// subject of: one the kernel records about its own work (a binary
+/// verified or refused, audit events dropped). Wire-format constant.
+///
+/// No process ever has this id. A process id is `slot | generation << 32`,
+/// and the kernel's process table reserves slot 0 for exactly this
+/// reason (`ProcessId::KERNEL_CONTEXT`, `SlotState::Reserved`), so every
+/// process's id has a non-zero low half. A consumer may treat this value
+/// as "no process to look up" without a second check.
+pub const AUDIT_SUBJECT_KERNEL: u64 = 0;
+
 /// Build the flags byte from the sampled bit and an event class.
 ///
 /// The kernel's event builders call this so every event carries its

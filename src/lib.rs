@@ -1055,10 +1055,9 @@ pub fn try_load_balance() {
 /// The kernel-baked bootstrap public key as a Principal (ADR-032:
 /// AID equals pubkey). The trust anchor for every signed artifact
 /// (service ELFs, init, the boot manifest, the volume header). No
-/// user process is bound to it since the ADR-018 cutover: each is
-/// bound to its manifest row's AID. Boot still binds it to the three
-/// kernel task entries (processes 0-2, `bootstrap_identity_init`).
-/// Written once during boot, read-only after.
+/// process is bound to it: each is bound to its manifest row's AID,
+/// and the kernel is not a process. It is a verification key, not a
+/// runtime identity. Written once during boot, read-only after.
 pub static BOOTSTRAP_PRINCIPAL: BootstrapPrincipal = BootstrapPrincipal::new();
 
 /// Atomic-like wrapper for the bootstrap Principal.
