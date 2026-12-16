@@ -1727,14 +1727,20 @@ pub fn map_framebuffer(index: u32, out: &mut FramebufferDescriptor) -> Result<()
 // ============================================================================
 //
 // Thin wrappers over the `write` + `recv_verified` pair for talking to the
-// virtio-blk driver at endpoint 22. Each wrapper sends a single control-frame
+// block driver at endpoint 24. Each wrapper sends a single control-frame
 // request and polls the caller's own endpoint for the response. `block_read`
 // and `block_write` are deliberately absent — the 4 KiB data path is Phase
 // 4a.iii work and the protocol (multi-frame, channel, shared map) has not
 // landed. Callers that need bulk I/O today must roll their own path.
+//
+// The endpoint, command and status values and the capacity reply's layout
+// are `cambios-blk-proto`'s, written out here because this crate depends
+// only on `cambios-abi`. `blk_proto_mirror_tests` below fails when a copy
+// and the proto crate disagree.
 
-/// IPC endpoint registered by the virtio-blk driver. Endpoint 22 is the
-/// policy-service query channel; virtio-blk lives on 24.
+/// IPC endpoint registered by the block driver (virtio-blk or nvme).
+/// Endpoint 22 is the policy-service query channel; the block driver
+/// lives on 24.
 pub const BLK_DRIVER_ENDPOINT: u32 = 24;
 
 const BLK_CMD_FLUSH: u8 = 3;
@@ -1742,6 +1748,15 @@ const BLK_CMD_GET_CAPACITY: u8 = 4;
 const BLK_CMD_GET_STATUS: u8 = 5;
 
 const BLK_STATUS_OK: u8 = 0;
+
+/// Parse a `[status:1][value:8 LE]` reply: the value when the status is
+/// OK and all nine bytes arrived.
+fn blk_parse_u64_reply(reply: &[u8]) -> Option<u64> {
+    if reply.len() < 9 || reply[0] != BLK_STATUS_OK {
+        return None;
+    }
+    Some(u64::from_le_bytes(reply[1..9].try_into().ok()?))
+}
 
 /// Poll the caller's endpoint for up to 20 yields waiting for a reply.
 /// Returns the verified message's payload bytes copied into `out`, or `None`
@@ -1771,10 +1786,7 @@ pub fn block_capacity(caller_endpoint: u32) -> Option<u64> {
     }
     let mut reply = [0u8; 256];
     let n = blk_await_reply(caller_endpoint, &mut reply)?;
-    if n < 9 || reply[0] != BLK_STATUS_OK {
-        return None;
-    }
-    Some(u64::from_le_bytes(reply[1..9].try_into().ok()?))
+    blk_parse_u64_reply(&reply[..n])
 }
 
 /// Ask the driver to issue a `VIRTIO_BLK_T_FLUSH`. Returns `true` on success.
@@ -1802,4 +1814,41 @@ pub fn block_status(caller_endpoint: u32) -> Option<bool> {
         return None;
     }
     Some(reply[1] != 0)
+}
+
+/// The block client above writes out values `cambios-blk-proto` defines.
+/// These tests are what ties each copy to its definition.
+#[cfg(test)]
+mod blk_proto_mirror_tests {
+    use super::*;
+    use cambios_blk_proto as proto;
+
+    #[test]
+    fn endpoint_commands_and_status_match_the_proto_crate() {
+        assert_eq!(BLK_DRIVER_ENDPOINT, proto::BLK_ENDPOINT);
+        assert_eq!(BLK_CMD_FLUSH, proto::CMD_FLUSH);
+        assert_eq!(BLK_CMD_GET_CAPACITY, proto::CMD_GET_CAPACITY);
+        assert_eq!(BLK_CMD_GET_STATUS, proto::CMD_GET_STATUS);
+        assert_eq!(BLK_STATUS_OK, proto::STATUS_OK);
+    }
+
+    #[test]
+    fn capacity_reply_parses_what_the_proto_crate_encodes() {
+        let mut reply = [0u8; proto::U64_REPLY_LEN];
+        let n = proto::encode_u64_reply(proto::STATUS_OK, 0x0123_4567_89ab_cdef, &mut reply);
+        assert_eq!(blk_parse_u64_reply(&reply[..n]), Some(0x0123_4567_89ab_cdef));
+    }
+
+    #[test]
+    fn capacity_reply_refuses_an_error_status_and_a_short_reply() {
+        let mut reply = [0u8; proto::U64_REPLY_LEN];
+        let n = proto::encode_u64_reply(proto::STATUS_NO_DEVICE, 7, &mut reply);
+        assert_eq!(blk_parse_u64_reply(&reply[..n]), None);
+
+        // The driver's short form: a status byte alone.
+        let mut short = [0u8; 1];
+        let n = proto::encode_u64_reply(proto::STATUS_OK, 7, &mut short);
+        assert_eq!(n, 1);
+        assert_eq!(blk_parse_u64_reply(&short[..n]), None);
+    }
 }

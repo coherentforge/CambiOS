@@ -9,3 +9,8 @@ license = "MPL-2.0"
 
 [dependencies]
 cambios-abi = { path = "../../cambios-abi" }
+
+# Host tests only: the block client in src/lib.rs writes out values this
+# crate defines, and blk_proto_mirror_tests checks each copy against it.
+[dev-dependencies]
+cambios-blk-proto = { path = "../../cambios-blk-proto" }

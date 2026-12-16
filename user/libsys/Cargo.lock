@@ -7,8 +7,13 @@ name = "cambios-abi"
 version = "0.1.0"
 
 [[package]]
+name = "cambios-blk-proto"
+version = "0.1.0"
+
+[[package]]
 name = "cambios-libsys"
 version = "0.1.0"
 dependencies = [
  "cambios-abi",
+ "cambios-blk-proto",
 ]
