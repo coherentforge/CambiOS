@@ -138,8 +138,9 @@ struct MadtEntryHeader {
     length: u8,
 }
 
-// MADT entry type constants
-const MADT_TYPE_LOCAL_APIC: u8 = 0;
+// MADT entry type constants. The parser reads I/O APIC and interrupt
+// source override entries; CPUs come from the bootloader's SMP list, not
+// the MADT's Local APIC entries.
 const MADT_TYPE_IO_APIC: u8 = 1;
 const MADT_TYPE_INTERRUPT_SOURCE_OVERRIDE: u8 = 2;
 

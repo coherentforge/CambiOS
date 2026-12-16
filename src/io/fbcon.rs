@@ -535,7 +535,6 @@ pub struct LinearFb {
     width: u32,
     height: u32,
     pitch: u32,
-    packing: Packing,
 }
 
 // SAFETY: the pointer is a kernel-mapped MMIO/HHDM address valid for the
@@ -638,7 +637,7 @@ pub fn init() -> Result<(usize, usize), InitError> {
     let fb = info.framebuffers().next().ok_or(InitError::NoFramebuffer)?;
     let (cols, rows, packing) = geometry(fb)?;
     let base = (fb.phys_addr + crate::hhdm_offset()) as *mut u8;
-    let mut dev = LinearFb { base, width: fb.width, height: fb.height, pitch: fb.pitch, packing };
+    let mut dev = LinearFb { base, width: fb.width, height: fb.height, pitch: fb.pitch };
     let fg = packing.pack(FG.0, FG.1, FG.2);
     let bg = packing.pack(BG.0, BG.1, BG.2);
     // Clear the whole panel (writes only; bounded by width × height).

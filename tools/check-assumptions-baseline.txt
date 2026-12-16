@@ -3,11 +3,10 @@
 # Format: path:line:CONST_NAME (see tools/check-assumptions.py).
 
 src/acpi/mod.rs:95:SDT_HEADER_SIZE
-src/acpi/mod.rs:142:MADT_TYPE_LOCAL_APIC
-src/acpi/mod.rs:143:MADT_TYPE_IO_APIC
-src/acpi/mod.rs:144:MADT_TYPE_INTERRUPT_SOURCE_OVERRIDE
-src/acpi/mod.rs:181:MAX_IO_APICS
-src/acpi/mod.rs:184:MAX_OVERRIDES
+src/acpi/mod.rs:144:MADT_TYPE_IO_APIC
+src/acpi/mod.rs:145:MADT_TYPE_INTERRUPT_SOURCE_OVERRIDE
+src/acpi/mod.rs:182:MAX_IO_APICS
+src/acpi/mod.rs:185:MAX_OVERRIDES
 src/arch/aarch64/gic.rs:33:MAX_CPUS
 src/arch/aarch64/gic.rs:166:DEVICE_VECTOR_BASE
 src/arch/aarch64/mod.rs:217:USER_CS
@@ -15,10 +14,9 @@ src/arch/aarch64/mod.rs:219:USER_SS
 src/arch/aarch64/mod.rs:221:KERNEL_CS
 src/arch/aarch64/mod.rs:223:KERNEL_SS
 src/arch/aarch64/mod.rs:825:SAVED_CTX_ELR_INDEX
-src/arch/aarch64/mod.rs:827:SAVED_CTX_SPSR_INDEX
-src/arch/aarch64/mod.rs:829:SAVED_CTX_SP_EL0_INDEX
-src/arch/aarch64/mod.rs:832:PL011_PHYS
-src/arch/aarch64/mod.rs:842:MAX_DEBUG_SWITCHES
+src/arch/aarch64/mod.rs:827:SAVED_CTX_SP_EL0_INDEX
+src/arch/aarch64/mod.rs:830:PL011_PHYS
+src/arch/aarch64/mod.rs:840:MAX_DEBUG_SWITCHES
 src/arch/aarch64/paging.rs:49:DESC_VALID
 src/arch/aarch64/paging.rs:51:DESC_TABLE
 src/arch/aarch64/paging.rs:53:DESC_AF

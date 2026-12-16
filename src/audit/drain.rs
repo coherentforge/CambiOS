@@ -82,8 +82,6 @@ pub struct AuditRing {
     physical_base: u64,
     /// Virtual address in kernel space (HHDM-mapped).
     kernel_vaddr: u64,
-    /// Total size of the ring region in bytes (pages × PAGE_SIZE).
-    region_bytes: usize,
     /// Number of event slots (derived from region size minus header).
     capacity: u32,
     /// Next write position (modulo capacity). Kernel-internal; the
@@ -132,7 +130,6 @@ impl AuditRing {
         let mut ring = Self {
             physical_base,
             kernel_vaddr,
-            region_bytes,
             capacity,
             write_idx: 0,
             total_produced: 0,
@@ -396,7 +393,6 @@ mod tests {
         let mut ring = AuditRing {
             physical_base: 0x1000, // fake
             kernel_vaddr,
-            region_bytes: total_size,
             capacity,
             write_idx: 0,
             total_produced: 0,
@@ -517,7 +513,7 @@ mod tests {
 
     #[test]
     fn drain_reports_staging_drops() {
-        let (mut ring, _backing) = make_test_ring(32);
+        let (mut ring, backing) = make_test_ring(32);
         let bufs = [StagingBuffer::new()];
 
         // Fill staging buffer to capacity, then push one more to trigger a drop
@@ -531,6 +527,8 @@ mod tests {
 
         // Should have: 1 AuditDropped event + up to DRAIN_BATCH_SIZE-1 real events
         assert!(ring.total_dropped > 0);
+        // The consumer reads the count from the ring header, not the struct.
+        assert_eq!(read_header_total_dropped(&backing), ring.total_dropped);
         // The first event written to the ring should be AuditDropped
         // (drops are reported before real events)
     }

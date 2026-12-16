@@ -19,7 +19,7 @@ extern crate alloc;
 
 #[cfg(target_arch = "x86_64")]
 use x86_64::instructions::hlt;
-use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 pub mod config;
 pub mod io;
@@ -1528,54 +1528,6 @@ pub fn wfi() {
     unsafe { core::arch::asm!("wfi", options(nomem, nostack)); }
 }
 
-/// Microkernel system state
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KernelState {
-    Booting = 0,
-    Running = 1,
-    Pausing = 2,
-    Paused = 3,
-    Halted = 4,
-}
-
-impl KernelState {
-    /// Convert to u8 for atomic storage
-    fn as_u8(self) -> u8 {
-        self as u8
-    }
-    
-    /// Convert from u8 (atomic storage)
-    fn from_u8(val: u8) -> Self {
-        match val {
-            0 => KernelState::Booting,
-            1 => KernelState::Running,
-            2 => KernelState::Pausing,
-            3 => KernelState::Paused,
-            4 => KernelState::Halted,
-            _ => KernelState::Halted, // Default fallback
-        }
-    }
-}
-
-/// Atomic kernel state - safe for multicore access
-/// 
-/// Uses AtomicU8 for lock-free, multicore-safe state management.
-/// State transitions are atomic so all cores see consistent state.
-static KERNEL_STATE: AtomicU8 = AtomicU8::new(KernelState::Booting as u8);
-
-/// Get current microkernel state (multicore-safe, atomic read)
-pub fn state() -> KernelState {
-    let val = KERNEL_STATE.load(Ordering::Acquire);
-    KernelState::from_u8(val)
-}
-
-/// Set microkernel state (multicore-safe, atomic write)
-/// 
-/// Uses Release ordering to ensure all state changes are visible to other cores.
-pub(crate) fn set_state(new_state: KernelState) {
-    KERNEL_STATE.store(new_state.as_u8(), Ordering::Release);
-}
-
 // ============================================================================
 // AArch64 logic tests — portable (run on macOS host)
 // ============================================================================
@@ -1588,9 +1540,6 @@ pub(crate) fn set_state(new_state: KernelState) {
 #[cfg(test)]
 mod aarch64_logic_tests {
     // GIC register math (mirrors gic.rs constants)
-    const GICD_ISENABLER: usize = 0x0100;
-    const GICD_ICENABLER: usize = 0x0180;
-    const GICD_ICFGR: usize = 0x0C00;
     const GICR_SGI_BASE: usize = 0x10000;
     const GICR_STRIDE: usize = 0x20000;
 

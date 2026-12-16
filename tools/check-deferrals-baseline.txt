@@ -75,13 +75,13 @@ src/arch/aarch64/mod.rs:218:placeholder
 src/arch/aarch64/mod.rs:220:placeholder
 src/arch/aarch64/mod.rs:222:placeholder
 src/arch/aarch64/mod.rs:391:placeholder
-src/arch/aarch64/mod.rs:1216:eventually
+src/arch/aarch64/mod.rs:1214:eventually
 src/arch/riscv64/mod.rs:119:placeholder
 src/arch/riscv64/mod.rs:121:placeholder
 src/arch/riscv64/mod.rs:123:placeholder
 src/arch/riscv64/mod.rs:125:placeholder
 src/arch/riscv64/mod.rs:528:for-now
-src/audit/drain.rs:359:for-now
+src/audit/drain.rs:356:for-now
 src/boot/limine.rs:15:deferred
 src/boot/limine.rs:16:for-now
 src/boot/riscv.rs:24:deferred

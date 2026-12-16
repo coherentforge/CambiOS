@@ -823,8 +823,6 @@ extern "C" fn fault_el1_inner(esr: u64, far: u64, elr: u64) {
 
 /// Index of ELR_EL1 in SavedContext (gpr[0..31] then elr_el1 at index 31).
 const SAVED_CTX_ELR_INDEX: usize = 31;
-/// Index of SPSR_EL1 in SavedContext (index 32).
-const SAVED_CTX_SPSR_INDEX: usize = 32;
 /// Index of SP_EL0 in SavedContext (index 33).
 const SAVED_CTX_SP_EL0_INDEX: usize = 33;
 
