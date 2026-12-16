@@ -781,8 +781,6 @@ unsafe extern "C" fn kmain_riscv64(hart_id: u64, dtb_phys: u64) -> ! {
     println!();
 
     // Memory subsystem bring-up.
-    // SAFETY: called once, single-hart, immediately after DTB populate.
-    unsafe { cambios_core::memory::init(); }
     init_kernel_heap();
     init_frame_allocator();
 

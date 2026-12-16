@@ -175,13 +175,13 @@ unsafe impl GlobalAlloc for LockedHeapAllocator {
         let inner = unsafe { &mut *self.inner.get() };
 
         // Pre-init allocation is a callsite bug: something ran before
-        // memory::init() and tried to allocate on the kernel heap. The
+        // init_kernel_heap() and tried to allocate on the kernel heap. The
         // silent null-return below is the correct release-build fallback
         // but hides the callsite; this assert names it directly in debug
         // builds so the failure lands at the bad call, not downstream.
         debug_assert!(
             inner.initialized,
-            "kernel heap alloc before memory::init()",
+            "kernel heap alloc before init_kernel_heap()",
         );
 
         if !inner.initialized {

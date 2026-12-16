@@ -6,8 +6,6 @@
 //! Handles memory initialization, paging, and allocation strategies.
 //! Designed with verification in mind: clear interfaces and explicit assumptions.
 
-use core::sync::atomic::{AtomicU8, Ordering};
-
 pub mod buddy_allocator;
 pub mod frame_allocator;
 pub mod heap;
@@ -715,44 +713,5 @@ pub mod paging {
         flush(va);
 
         Ok(())
-    }
-}
-
-/// Memory initialization state
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MemoryInitState {
-    Uninitialized = 0,
-    Configured = 1,
-    Ready = 2,
-}
-
-static MEMORY_STATE: AtomicU8 = AtomicU8::new(MemoryInitState::Uninitialized as u8);
-
-/// Initialize memory management
-///
-/// # Safety
-/// Must be called once during boot. Currently a placeholder.
-pub unsafe fn init() {
-    // SAFETY: configure_memory only writes an atomic; no actual unsafe memory ops yet.
-    unsafe { configure_memory() };
-    MEMORY_STATE.store(MemoryInitState::Ready as u8, Ordering::Release);
-}
-
-/// Configure memory structures and enable protections
-unsafe fn configure_memory() {
-    // Placeholder for memory configuration
-    // In a full implementation, this would:
-    // - Set up page tables
-    // - Enable paging
-    // - Configure memory protection units
-    MEMORY_STATE.store(MemoryInitState::Configured as u8, Ordering::Release);
-}
-
-/// Get current memory initialization state
-pub fn state() -> MemoryInitState {
-    match MEMORY_STATE.load(Ordering::Acquire) {
-        1 => MemoryInitState::Configured,
-        2 => MemoryInitState::Ready,
-        _ => MemoryInitState::Uninitialized,
     }
 }

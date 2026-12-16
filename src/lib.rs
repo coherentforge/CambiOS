@@ -1488,22 +1488,6 @@ pub fn kernel_page_table_root() -> u64 {
     KERNEL_PAGE_TABLE_ROOT.load(Ordering::Acquire)
 }
 
-/// Core subsystem initialization
-///
-/// # Safety
-/// Must be called exactly once, early in boot, on the BSP core.
-/// Caller must ensure hardware is in a known-good state (serial port at 0x3F8,
-/// no prior IDT loaded, interrupts disabled).
-pub unsafe fn init() {
-    // SAFETY: Called once during boot; serial port 0x3F8 is the standard COM1 address.
-    unsafe { io::init() };
-    // SAFETY: Called once during boot; memory subsystem not yet initialized.
-    unsafe { memory::init() };
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: Called once during boot with interrupts disabled; IDT not yet loaded.
-    unsafe { interrupts::init() };
-}
-
 /// Halt the system — permanently stops this CPU.
 ///
 /// Disables interrupts before halting so the timer ISR cannot preempt us.

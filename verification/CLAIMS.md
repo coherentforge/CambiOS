@@ -129,13 +129,13 @@ If a row would conflate two values (e.g. "Tested at the unit level but Proven at
 | Gap          | No proof that for *all* queue states the wake-up is delivered exactly once with no torn read. Concurrency claims (cross-CPU send + recv with intervening preemption) are not proof-shaped under Kani; eventually a TLA+ or seL4-style refinement target. |
 | Cited where  | [ADR-005](../docs/adr/005-ipc-primitives-control-and-bulk.md), `src/ipc/mod.rs` |
 
-## C-9: Heap allocation requires `memory::init()` to have completed first
+## C-9: Heap allocation requires `init_kernel_heap()` to have completed first
 
 | Layer        | 1 |
 | Status       | Asserted |
 | Backing      | `debug_assert!` at `src/memory/heap.rs::alloc` entry (CLAUDE.md changelog 2026-04-16) |
 | Bound        | N/A — fires at the bad call-site in debug builds; silent in release |
-| Gap          | Release builds lose the guard. The invariant is also documented in CLAUDE.md ("No heap allocation before `memory::init()` completes in `main.rs`"), but the only mechanical enforcement is the assert. A static analysis pass that traces reachable code from boot symbols and rejects allocator calls before the init point would be the upgrade. |
+| Gap          | Release builds lose the guard. The invariant is also documented in CLAUDE.md ("No heap allocation before `init_kernel_heap()` completes in `main.rs`"), but the only mechanical enforcement is the assert. A static analysis pass that traces reachable code from boot symbols and rejects allocator calls before the init point would be the upgrade. |
 | Cited where  | CLAUDE.md "Critical Rules" / Development Convention 5, `src/memory/heap.rs` |
 
 ## C-10: Exit revokes every capability held by the exiting process

@@ -47,7 +47,7 @@ docs/adr/020-typed-user-buffer-slices-at-syscall-boundary.md:191:deferred
 docs/adr/020-typed-user-buffer-slices-at-syscall-boundary.md:209:deferred
 docs/adr/020-typed-user-buffer-slices-at-syscall-boundary.md:247:deferred
 docs/adr/020-typed-user-buffer-slices-at-syscall-boundary.md:267:deferred
-docs/adr/021-typed-boot-error-propagation.md:269:deferred
+docs/adr/021-typed-boot-error-propagation.md:268:deferred
 docs/adr/022-wall-clock-time.md:167:eventually
 docs/adr/023-audit-consumer-capability.md:30:eventually
 docs/adr/027-service-clusters.md:20:eventually
@@ -93,13 +93,11 @@ src/lib.rs:102:TBD
 src/lib.rs:1336:deferred
 src/lib.rs:1344:deferred
 src/lib.rs:1352:deferred
-src/memory/mod.rs:734:placeholder
-src/memory/mod.rs:743:placeholder
-src/microkernel/main.rs:1069:for-now
-src/microkernel/main.rs:1175:for-now
-src/microkernel/main.rs:2249:deferred
-src/microkernel/main.rs:2278:deferred
-src/microkernel/main.rs:2657:for-now
+src/microkernel/main.rs:1067:for-now
+src/microkernel/main.rs:1173:for-now
+src/microkernel/main.rs:2247:deferred
+src/microkernel/main.rs:2276:deferred
+src/microkernel/main.rs:2655:for-now
 src/process.rs:1310:deferred
 src/process.rs:1311:deferred
 src/reaper.rs:4:deferred

@@ -502,8 +502,8 @@ const ECAM_MAP_BYTES: u64 = 1024 * 1024;
 /// On **aarch64**, Limine's HHDM does not cover high-memory device MMIO,
 /// so the ECAM region is explicitly mapped into TTBR1 via
 /// [`crate::memory::paging::map_range`] against the kernel page-table
-/// root. This must run **after** [`crate::memory::init`] and
-/// [`crate::FRAME_ALLOCATOR`] are live.
+/// root. This must run **after** the kernel heap (`init_kernel_heap` in
+/// the kernel binary) and [`crate::FRAME_ALLOCATOR`] are live.
 ///
 /// On **riscv64**, the S-mode boot trampoline already publishes four
 /// 1 GiB gigapages covering `[0, 4 GiB)` through the HHDM, which spans

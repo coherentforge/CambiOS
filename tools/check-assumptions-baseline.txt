@@ -270,7 +270,7 @@ src/memory/frame_allocator.rs:42:MAX_FRAMES
 src/memory/frame_allocator.rs:67:BITMAP_WORDS
 src/memory/heap.rs:17:MIN_BLOCK_SIZE
 src/memory/heap.rs:20:HEAP_ALIGN
-src/memory/mod.rs:85:ENTRIES_PER_TABLE
+src/memory/mod.rs:83:ENTRIES_PER_TABLE
 src/policy/mod.rs:116:DECISION_NONE
 src/policy/mod.rs:117:DECISION_ALLOW
 src/policy/mod.rs:118:DECISION_DENY

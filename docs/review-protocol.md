@@ -52,7 +52,7 @@ Verify no change introduces a lock ordering violation against the canonical hier
 
 ## 5. Memory Safety
 - Large structs are constructed in place (Convention 4, `.claude/rules/kernel.md`): `new_boxed()` or an in-place initializer into a static, never `Box::new(T::new())`
-- No heap allocation before `memory::init()` completes
+- No heap allocation before `init_kernel_heap()` completes
 - Frame allocator regions don't overlap with kernel heap or reserved memory
 
 ## 6. Security Review (for loader/IPC/syscall changes)

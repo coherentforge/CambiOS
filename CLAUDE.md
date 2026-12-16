@@ -123,7 +123,7 @@ Convention 3 (architecture portability) applies to the kernel tree and is in [.c
 
 4. **Large structs are constructed in place**, never as a stack local that is then moved: kernel and boot stacks are small and so are user stacks (64 KiB). The kernel pattern and the reference failure are in [.claude/rules/kernel.md](.claude/rules/kernel.md).
 
-5. **`no_std` only.** No standard library. No heap allocation before `memory::init()` completes in `main.rs`.
+5. **`no_std` only.** No standard library. No heap allocation before `init_kernel_heap()` completes in `main.rs`.
 
 Convention 6 (the GDT is `static mut`) is x86_64-only, in [.claude/rules/x86_64.md](.claude/rules/x86_64.md).
 

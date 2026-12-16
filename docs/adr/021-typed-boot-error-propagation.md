@@ -123,7 +123,6 @@ fn kmain() -> ! {
 
 fn kmain_init() -> Result<(), BootError> {
     boot::populate_info()?;
-    memory::init()?;
     interrupts::init()?;
     timer::init(TIMER_HZ)?;
     // … every current init call, each returning Result<(), BootError> …
@@ -283,3 +282,17 @@ A grep-based `make check-boot-panics` lint that enforces "no `.expect` / `panic!
 ### Assertion policy across the kernel
 
 `assert!` sites in kernel code are currently un-inventoried. Some express preconditions (fine), some are stand-ins for typed errors (should convert). A separate ADR could set a policy: "assertions express preconditions; typed errors express operational failures; `debug_assert!` expresses invariants we want to check in dev but trust in release." **Revisit when:** an `assert!` fires in production (real signal that the distinction was unclear) or a new subsystem adds several assertions of ambiguous intent during review.
+
+## Divergence
+
+### 2026-12-15 — The § 2 `kmain_init` sketch no longer calls `memory::init`
+
+**What changed.** `memory::init` was removed. It stored a state value that nothing read, and only `kmain_riscv64` called it: its other caller, the crate-root `init` in `src/lib.rs`, was itself called by nothing, so x86_64 and aarch64 never ran it. The kernel heap becomes usable at `init_kernel_heap` in `src/microkernel/main.rs` on all three architectures; that function does not return a `Result`. The § 2 sketch drops the line, which makes it match the copy of the sketch in `src/boot/error.rs`. The decision is unchanged.
+
+Prior wording, the first three lines of `kmain_init` in § 2:
+
+```rust
+    boot::populate_info()?;
+    memory::init()?;
+    interrupts::init()?;
+```
