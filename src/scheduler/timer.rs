@@ -124,11 +124,6 @@ impl Timer {
         self.state
     }
 
-    /// Convert ticks to milliseconds
-    pub fn ticks_to_ms(ticks: u64, config: TimerConfig) -> u64 {
-        (ticks * config.tick_interval_us as u64) / 1000
-    }
-
     /// Verify timer state integrity
     pub fn verify_integrity(&self) -> Result<(), &'static str> {
         match self.state {
@@ -158,18 +153,6 @@ impl fmt::Debug for Timer {
             .field("global_ticks", &Self::get_ticks())
             .finish()
     }
-}
-
-/// Timer interrupt handler (to be called by ISR)
-pub fn on_timer_interrupt() {
-    // Signal to scheduler that a tick occurred
-    // In real implementation, would:
-    // 1. Increment global tick counter
-    // 2. Check if current task's time slice expired
-    // 3. Request context switch if needed
-    // 4. Send EOI to interrupt controller
-
-    TICK_COUNT.fetch_add(1, Ordering::SeqCst);
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 doc_type: implementation_reference
 owns: src/scheduler/
 auto_refresh: required
-last_synced_to_code: 2026-12-09
+last_synced_to_code: 2026-12-15
 authoritative_for: scheduler internals, task lifecycle, time slicing, priority bands, blocking primitives, IPC integration with the scheduler
 -->
 
@@ -282,10 +282,10 @@ These are the verification targets the scheduler is designed for. Several are ch
 
 ## Tests
 
-94 unit tests cover the scheduler (2026-12-09):
+104 unit tests cover the scheduler (2026-12-15):
 
-- 88 tests in `mod.rs`: scheduler creation, init, task lifecycle, schedule selection, time slice expiration, block/wake, IRQ wake, message wake, idle task immutability, remove/accept/migrate primitives, `active_runnable_count`, `pick_migratable_task`, invariants, IPC integration, the ADR-034 Phase B slot reclaim / selective child-wake / exit-ring (`reap_slot`, `wake_child_waiter`, `TaskExitRing`), the ADR-034 global-allocator defensive refusal (`create_isr_task` → `SlotOccupied` on an occupied slot), the `BrokenSwitch` arms, the ADR-027 quiesce hooks, a stale queue entry for a reused slot, the `Created` state (`admit`, `discard_created`, and the refusals of wake, block and migration), and the migration refusals of § Task Migration with the shadow model `test_model_migration_never_takes_a_stack_in_use`, which also creates, admits and discards tasks and asserts that no CPU is ever on an unadmitted one
-- 6 tests in `timer.rs`: timer creation, init, configuration verification, frequency presets, tick counting, `ticks_to_ms` conversion
+- 98 tests in `mod.rs`: scheduler creation, init, task lifecycle, schedule selection, time slice expiration, block/wake, IRQ wake, message wake, idle task immutability, remove/accept/migrate primitives, `active_runnable_count`, `pick_migratable_task`, invariants, IPC integration, the ADR-034 Phase B slot reclaim / selective child-wake / exit-ring (`reap_slot`, `wake_child_waiter`, `TaskExitRing`), the ADR-034 global-allocator defensive refusal (`create_isr_task` → `SlotOccupied` on an occupied slot), the `BrokenSwitch` arms, the ADR-027 quiesce hooks, a stale queue entry for a reused slot, the `Created` state (`admit`, `discard_created`, and the refusals of wake, block and migration), the kernel-mode hold (set by a kernel-mode tick, released by a user-mode tick or `syscall_caller`, kept across a block, never set by a yield), and the migration refusals of § Task Migration with the shadow model `test_model_migration_never_takes_a_stack_in_use`, which also creates, admits and discards tasks and asserts that no CPU is ever on an unadmitted one
+- 6 tests in `timer.rs`: configuration verification, timer creation, init, and the three `AdaptiveTickMode` selectors (`from_task_count`, `from_utilization`, `to_timer_config`)
 
 Test layer sits on the host (`x86_64-apple-darwin`) — no QEMU dependency, no x86 hardware features. Run with:
 

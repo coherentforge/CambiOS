@@ -1555,30 +1555,6 @@ impl Scheduler {
         woken
     }
 
-    /// Find all tasks blocked on a specific endpoint (for message delivery)
-    ///
-    /// Scans all tasks and returns the highest-priority task awaiting
-    /// messages on the given endpoint, if any.
-    pub fn find_highest_priority_receiver(&self, endpoint: u32) -> Option<TaskId> {
-        let mut highest_priority_task: Option<(TaskId, Priority)> = None;
-
-        for task in self.tasks.iter().flatten() {
-            if let TaskState::Blocked(BlockReason::MessageWait(ep)) = task.state() {
-                if ep == endpoint {
-                    if let Some((_, current_priority)) = highest_priority_task {
-                        if task.priority > current_priority {
-                            highest_priority_task = Some((task.id, task.priority));
-                        }
-                    } else {
-                        highest_priority_task = Some((task.id, task.priority));
-                    }
-                }
-            }
-        }
-
-        highest_priority_task.map(|(id, _)| id)
-    }
-
     /// Verify scheduler invariants.
     ///
     /// Uses `current_task` directly instead of scanning all tasks — O(1).
@@ -1788,42 +1764,6 @@ impl Scheduler {
     /// Get task count (number of active tasks in this scheduler).
     pub fn task_count(&self) -> usize {
         self.task_count
-    }
-
-    /// Dump every task slot's (id, state, in_ready_queue flag) to serial.
-    /// Diagnostic-only; used by the idle-loop heartbeat when chasing a
-    /// scheduler bug.
-    pub fn debug_dump_tasks(&self) {
-        crate::println!(
-            "    tasks.len={} task_count={} current_task={:?} runnable_count={}",
-            self.tasks.len(), self.task_count, self.current_task, self.runnable_count,
-        );
-        // Bound iteration to the first MAX_TASKS = 256 legitimate slots;
-        // any corruption past that tells us the Vec buffer overflowed.
-        let bound = core::cmp::min(self.tasks.len(), 16);
-        let mut found = 0;
-        for idx in 0..bound {
-            if let Some(task) = self.tasks.get(idx).and_then(|s| s.as_ref()) {
-                crate::println!(
-                    "    slot {}: id={} state={:?} in_q={} band={} saved_sp={:#x}",
-                    idx,
-                    task.id.slot(),
-                    task.state(),
-                    task.in_ready_queue,
-                    priority_to_band(task.priority),
-                    task.saved_sp,
-                );
-                found += 1;
-                if found >= self.task_count { break; }
-            }
-        }
-        for band in (0..NUM_PRIORITY_BANDS).rev() {
-            crate::print!("    ready_queue[band {}] len={}:", band, self.ready_queues[band].len());
-            for tid in self.ready_queues[band].iter() {
-                crate::print!(" {}", tid.slot());
-            }
-            crate::println!();
-        }
     }
 
     /// Count non-idle runnable tasks (Ready + Running, excluding idle task 0).

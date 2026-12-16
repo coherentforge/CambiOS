@@ -111,7 +111,7 @@ for cpu in 0..count {
 
 ### IPC helper functions (cross-CPU via TASK_CPU_MAP)
 
-IPC helpers (`ipc_send_and_notify`, `sync_ipc_send/recv/call/reply`, `dispatch_interrupt`) need to wake or block tasks that may reside on any CPU. Rather than scanning all schedulers or hardcoding CPU 0, these use a lock-free task→CPU lookup (see "Cross-CPU Task Wake" below) to acquire the correct CPU's scheduler directly.
+A wake that targets one task resolves the task's CPU through a lock-free task→CPU lookup (see "Cross-CPU Task Wake" below) and acquires that CPU's scheduler directly, rather than scanning all schedulers or hardcoding CPU 0: `wake_task_on_cpu` (the policy service's reply waking the task whose syscall it decided) and `wake_child_waiter` (a child's exit waking its parent in `SYS_WAIT_TASK`). A wake keyed by endpoint rather than by task cannot use the lookup: `wake_message_waiters_all_cpus` scans every CPU (§ IPC send below).
 
 ## Task IDs and Global Uniqueness
 
@@ -181,23 +181,24 @@ pub fn block_local_task(task_id: TaskId, reason: BlockReason) -> bool {
 
 All IPC helpers, ISR dispatch, and diagnostics use these instead of hardcoded `PER_CPU_SCHEDULER[0]`. This is what makes task migration transparent to the rest of the kernel: wake a task by ID and the infrastructure finds it.
 
-### IPC send: cross-CPU receiver search
+### IPC send: cross-CPU receiver wake
 
-`ipc_send_and_notify()` is a special case — it must find the highest-priority receiver blocked on an endpoint, across all CPUs. This requires scanning all schedulers:
+The send path (`handle_write`) enqueues the message, then wakes every task blocked on the endpoint on every online CPU through `wake_message_waiters_all_cpus(endpoint)`. An endpoint is not a task, so `TASK_CPU_MAP` cannot name a CPU, and the wake scans the schedulers:
 
 ```rust
-for cpu in 0..MAX_CPUS {
-    if let Some(guard) = PER_CPU_SCHEDULER[cpu].try_lock() {
-        if let Some(sched) = guard.as_ref() {
-            if let Some(tid) = sched.find_highest_priority_receiver(endpoint) {
-                // Compare priority, track best candidate + its CPU
-            }
-        }
+for (cpu, sched_lock) in PER_CPU_SCHEDULER.iter().enumerate().take(online_cpu_count()) {
+    let woken_here = {
+        let mut guard = sched_lock.lock();
+        guard.as_mut().map_or(0, |sched| sched.wake_message_waiters(endpoint))
+    };
+    // The guard has dropped: kick after the lock is released.
+    if woken_here > 0 && cpu_is_idle(cpu) {
+        arch::kick_cpu(cpu);
     }
 }
 ```
 
-Each lock is acquired and released independently (never two held simultaneously). If a lock is contended, that CPU is skipped — the message stays queued and will be picked up by the next recv.
+Each lock is acquired and released in turn, never two held at once. The lock is a plain `lock()`, not `try_lock()`: a skipped CPU would be a lost wake, since the receiver's lost-wakeup guard in `handle_recv_msg` relies on the sender's wake reaching a receiver that is mid-block. ISR wakers keep the `try_lock` discipline and do not call it.
 
 ## Task Migration
 
@@ -534,3 +535,11 @@ The ADR's examples (GS base, `IA32_GS_BASE`, TSS.RSP0, APIC timer, naked-ASM `ir
 **Evidence.** Seven host tests on the hold, and the scheduler model test, which now carries each task's mode and fails with the refusal removed (seed 1, step 343). No ring-3 reproduction: the window was a few instructions wide.
 
 **Prior state (for the record).** A Ready task was migratable whatever its saved context, and the x86_64 syscall stub read: "Interrupts are enabled (sti) after the kernel stack switch so the handler is preemptible by the timer ISR."
+
+### 2026-12-15 — IPC send wakes every receiver; `find_highest_priority_receiver` removed (with the code change)
+
+**What changed.** `Scheduler::find_highest_priority_receiver` is removed. The 2026-04-05 entry above kept it as "the per-scheduler receiver-lookup primitive", but nothing called it after the send path moved to `ShardedIpcManager`: the send path wakes every task blocked on the endpoint, on every online CPU (`wake_message_waiters_all_cpus`), and no path selects a highest-priority receiver. § IPC send now describes that path. The wake takes each scheduler lock with a plain `lock()`, where the old pseudocode used `try_lock()` and skipped a contended CPU. § IPC helper functions named six helpers that no longer exist; it now names the two task-keyed wakes, `wake_task_on_cpu` and `wake_child_waiter`, and points the endpoint-keyed one to § IPC send.
+
+**Unchanged.** One scheduler lock at a time, never two.
+
+**Prior wording (for the record).** § IPC helper functions: "IPC helpers (`ipc_send_and_notify`, `sync_ipc_send/recv/call/reply`, `dispatch_interrupt`) need to wake or block tasks that may reside on any CPU. Rather than scanning all schedulers or hardcoding CPU 0, these use a lock-free task→CPU lookup (see "Cross-CPU Task Wake" below) to acquire the correct CPU's scheduler directly." § IPC send: cross-CPU receiver search: "`ipc_send_and_notify()` is a special case — it must find the highest-priority receiver blocked on an endpoint, across all CPUs. This requires scanning all schedulers:", then a loop over `0..MAX_CPUS` taking each `PER_CPU_SCHEDULER[cpu].try_lock()` and calling `sched.find_highest_priority_receiver(endpoint)`, then "Each lock is acquired and released independently (never two held simultaneously). If a lock is contended, that CPU is skipped — the message stays queued and will be picked up by the next recv."
