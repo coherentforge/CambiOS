@@ -61,7 +61,7 @@ Each entry carries a `Revisit when:` line naming an **observable trigger** (per 
 
 **Severity.** Critical (attacker with physical access). **Status.** Out-of-scope-today pending the bare-metal boot story; Live the moment physical deployment begins without a firmware anchor.
 
-**Revisit when:** the bare-metal target and its boot anchor (Secure Boot, TPM, or `docs/camBIOS.md` per project memory `cambios_firmware`) are chosen.
+**Revisit when:** the bare-metal target and its boot anchor (Secure Boot, a TPM, or a CambiOS-native firmware) are chosen.
 
 ---
 
