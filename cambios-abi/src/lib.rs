@@ -1102,26 +1102,6 @@ impl SyscallArgs {
         self.arg2 as u32
     }
 
-    /// Get first argument as pointer
-    pub fn arg1_ptr<T>(&self) -> *const T {
-        self.arg1 as *const T
-    }
-
-    /// Get first argument as mutable pointer
-    pub fn arg1_mut_ptr<T>(&self) -> *mut T {
-        self.arg1 as *mut T
-    }
-
-    /// Get second argument as pointer
-    pub fn arg2_ptr<T>(&self) -> *const T {
-        self.arg2 as *const T
-    }
-
-    /// Get second argument as mutable pointer
-    pub fn arg2_mut_ptr<T>(&self) -> *mut T {
-        self.arg2 as *mut T
-    }
-
     /// Get argument as usize (common for sizes)
     pub fn arg_usize(&self, n: usize) -> usize {
         match n {
