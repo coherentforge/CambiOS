@@ -313,9 +313,12 @@ impl ScanoutBackend for LimineFbBackend {
 // Backend dispatch
 // ============================================================================
 
-/// Runtime backend selection. Enum dispatch today (only Headless +
-/// Limine known); will become `Box<dyn ScanoutBackend>` per ADR-014 once
-/// virtio-gpu / Intel land and a heap allocator is wired in user-space.
+/// Runtime backend selection, by enum: the no-display state and the one
+/// IPC client both scanout drivers speak to. ADR-014's
+/// `Box<dyn ScanoutBackend>` would replace it only if a second IPC
+/// client is written and the compositor gains a heap allocator; with
+/// one wire protocol covering both drivers, it may never need to
+/// (ADR-014 § Divergence 2026-12-16).
 pub enum Backend {
     Headless(HeadlessBackend),
     Limine(LimineFbBackend),

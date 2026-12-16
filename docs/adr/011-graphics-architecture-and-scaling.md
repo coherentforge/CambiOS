@@ -124,7 +124,7 @@ Captured for future-maintainer visibility:
 - **New capabilities:** `LegacyPortIo` (PS/2 port access whitelist), `MapFramebuffer` (compositor/gpu-driver only), `LargeChannel` (tier-gated large-channel allocations).
 - **Limine pixel-format exposure:** kernel currently logs only `width × height @ addr` ([src/microkernel/main.rs:273](../../src/microkernel/main.rs#L273)); needs to also capture `bpp`, `pitch`, pixel format masks, and iterate the full framebuffer list (currently calls `.next()` once — single-display assumption).
 - **libsys `wait_irq` wrapper:** kernel implements `SYS_WAIT_IRQ = 5` but there is no userspace wrapper.
-- **`BlockReason::TimerWait` wire-up:** variant exists in [src/scheduler/task.rs:280](../../src/scheduler/task.rs#L280) but is currently dead code; `SYS_SLEEP` will use it.
+- **`BlockReason::TimerWait` wire-up:** variant exists on `BlockReason` in [src/scheduler/task.rs](../../src/scheduler/task.rs) but is currently dead code; `SYS_SLEEP` will use it.
 - **Default tick rate bump (HZ_100 → HZ_1000):** 100 Hz is inadequate for 120Hz frame pacing. HZ_1000 is already defined in [src/scheduler/timer.rs](../../src/scheduler/timer.rs); flipping it touches every timing-sensitive subsystem (network timeouts, audit drain cadence, scheduler quanta). Deferred to a measurement pass during graphics bring-up.
 
 ### Phased implementation (future work)

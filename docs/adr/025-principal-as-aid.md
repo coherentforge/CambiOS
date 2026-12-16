@@ -22,7 +22,7 @@ The struct field name is the contract: the 32 bytes are the Ed25519 public key, 
 
 These two designs cannot both be true at v1.5. The collision surfaces in three places:
 
-1. **256-byte IPC envelope.** Every IPC message carries a `sender_principal: Option<Principal>` ([src/ipc/mod.rs:172](../../src/ipc/mod.rs#L172)) stamped by the kernel. If `Principal` grows from 32 bytes to 1952 bytes when ML-DSA-65 lands, the message envelope ([ADR-005](005-ipc-primitives-control-and-bulk.md)) breaks structurally — either `sender_principal` becomes variable-length (defeats the verification-tractability rationale) or it migrates out of the message (defeats unforgeable identity stamping).
+1. **256-byte IPC envelope.** Every IPC message carries a kernel-stamped sender (`sender_principal: Option<Principal>` when this was written; now the private `sender: Sender` field of `Message` in [src/ipc/mod.rs](../../src/ipc/mod.rs)). If `Principal` grows from 32 bytes to 1952 bytes when ML-DSA-65 lands, the message envelope ([ADR-005](005-ipc-primitives-control-and-bulk.md)) breaks structurally — either `sender_principal` becomes variable-length (defeats the verification-tractability rationale) or it migrates out of the message (defeats unforgeable identity stamping).
 
 2. **Capability table sizing.** [ADR-008](008-boot-time-sized-object-tables.md)'s `[Option<ProcessCapabilities>; num_slots]` allocates fixed memory at boot under the assumption that a Principal is 32 bytes. A 60× growth in Principal size is not a tuning question; it forces the table out of contiguous boot memory.
 

@@ -155,7 +155,7 @@ trait ScanoutBackend {
     fn enumerate_displays(&self) -> &[DisplayInfo];
     fn attach_scanout(&mut self, display_id: u32) -> Result<ScanoutBuffer, ScanoutError>;
     fn submit_frame(&mut self, display_id: u32, damage: &[Rect]) -> Result<(), ScanoutError>;
-    fn poll_event(&mut self) -> Option<ScanoutEvent>;
+    fn handle_scanout_payload(&mut self, payload: &[u8]) -> Option<ScanoutEvent>;
     fn request_mode(&mut self, display_id: u32, mode: Mode) -> Result<(), ScanoutError>;
 }
 
@@ -166,6 +166,8 @@ let backend: Box<dyn ScanoutBackend> = match probe_scanout_backend()? {
     Backend::Limine    => Box::new(LimineFbBackend::attach()?),
 };
 ```
+
+Today the compositor holds its two backends in an enum, `Backend`, and dispatches by `match`: `HeadlessBackend`, and `LimineFbBackend`, the one IPC client both scanout drivers speak to (they share the `libscanout` wire protocol). `Box<dyn ScanoutBackend>` replaces the enum only when two things are true: a second IPC client exists, and the compositor has a heap allocator, which it does not have today. Because one wire protocol now covers both drivers, a second client may never be needed, and the enum may be the lasting shape. `handle_scanout_payload` takes a payload the compositor has already received: the compositor owns the receive loop on its endpoint, because client messages arrive there too.
 
 The dyn dispatch is *intra-process*, in the compositor only. Each `Box<dyn ScanoutBackend>` is a thin wrapper over an IPC client to the scanout-driver service; the actual rendering work happens in the scanout-driver process. This is userspace dyn dispatch (Box<dyn> in user/compositor) — explicitly allowed under CLAUDE.md's verification stance because:
 
@@ -253,6 +255,16 @@ v0 models display power as binary: connected = on, disconnected = off. Real syst
 A future optimization: compositor tells driver "this client surface IS the scanout buffer for this display, no compositing needed" (e.g., fullscreen video, fullscreen game). Eliminates the compositor copy. Not in v0; design when a real workload demands it.
 
 ## Divergence
+
+### 2026-12-16 — The trait takes a received payload, and dispatch is an enum
+
+**What changed.** § Trait abstraction showed `fn poll_event(&mut self) -> Option<ScanoutEvent>` and a `Box<dyn ScanoutBackend>` chosen at a startup probe. Since Scanout-3 the method is `handle_scanout_payload(&mut self, payload: &[u8])`: the compositor receives on its own endpoint, where client messages also arrive, and hands scanout-direction payloads to the backend. The compositor holds `HeadlessBackend` and `LimineFbBackend` in the `Backend` enum. The trait object waits on two things, a second IPC client and a heap allocator in the compositor, and since both drivers speak one wire protocol through `LimineFbBackend`, the first may never come. The 2026-04-20 entry's "the `ScanoutBackend` trait shape in the compositor stayed exactly as specified" was written before the method changed.
+
+Prior wording of the trait sketch's fourth method:
+
+```rust
+    fn poll_event(&mut self) -> Option<ScanoutEvent>;
+```
 
 ### 2026-04-20 — Scanout-4.a / 4.b landed; modern virtio-pci transport plumbed through a new kernel syscall
 

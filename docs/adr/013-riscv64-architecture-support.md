@@ -80,7 +80,7 @@ RISC-V S-mode supports four paging modes selectable via the `MODE` field in `sat
 
 **Why Sv48:**
 
-- Structural parity with x86_64 4-level paging and AArch64's existing 4-level Sv48-equivalent. CambiOS's shared paging module ([src/memory/mod.rs:60+](../../src/memory/mod.rs#L60)) already operates on a 4-level model under `#[cfg(not(target_arch = "x86_64"))]` — RISC-V slots in directly with only the PTE bit encoding differing from AArch64's descriptor format.
+- Structural parity with x86_64 4-level paging and AArch64's existing 4-level Sv48-equivalent. CambiOS's shared paging module (the `#[cfg(not(target_arch = "x86_64"))]` paging module in [src/memory/mod.rs](../../src/memory/mod.rs)) already operates on a 4-level model — RISC-V slots in directly with only the PTE bit encoding differing from AArch64's descriptor format.
 - 256 TiB of virtual address space is comfortably above any v1 workload and matches the address-space model the rest of the kernel assumes (HHDM at `0xffff_8000_0000_0000`-class offsets, kernel at `0xffff_ffff_8000_0000`).
 - Sv48 is the universally-supported "real workload" paging mode on RISC-V hardware with MMUs. Sv39 exists for very small embedded systems; Sv57 exists for hyperscalers. CambiOS is targeting general-purpose computing across deployment tiers (per [ADR-009](009-purpose-tiers-scope.md)), which is squarely Sv48 territory.
 
@@ -156,7 +156,7 @@ make check-riscv64  # riscv64 only
 
 This ADR also commits to two structural conventions that reduce the cost of three backends:
 
-- **Negated cfg when AArch64 + RISC-V share behavior.** The paging module at [src/memory/mod.rs:60](../../src/memory/mod.rs#L60) already uses `#[cfg(not(target_arch = "x86_64"))]` for the 4-level Sv48-class implementation that both ARM and RISC-V want. This pattern auto-includes RISC-V without modification. Where all three diverge, use positive cfgs for all three.
+- **Negated cfg when AArch64 + RISC-V share behavior.** The `#[cfg(not(target_arch = "x86_64"))]` paging module in [src/memory/mod.rs](../../src/memory/mod.rs) already uses that negated cfg for the 4-level Sv48-class implementation that both ARM and RISC-V want. This pattern auto-includes RISC-V without modification. Where all three diverge, use positive cfgs for all three.
 - **When a 3-way cfg block emerges, factor.** Two-arch inline-asm cfg blocks become noisy at three. The right time to factor `arch::interrupts_enable()`, `arch::read_page_table_root()`, `arch::wait_for_interrupt()` helpers is when the third arm appears, not after the noise has accumulated.
 
 ## Implementation
