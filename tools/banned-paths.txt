@@ -47,3 +47,12 @@ tools/check-demo-readiness.sh
 # 2026-11-21 syscall review
 # (docs/dev-notes/review-syscalls-ipc-2026-11-21.md, which counts eleven).
 src/syscalls/userspace.rs
+
+# src/platform/mod.rs: a power-management and platform-detection stub
+# from the first commit (6a6d512): PowerManager, PowerState,
+# PerformanceState, PlatformInfo, cpu_vendor, cpu_model. Nothing
+# constructed or called any of it; the only mention outside the file was
+# a re-export in src/lib.rs. Its frequency-scaling write was a comment
+# ("In real implementation ... just track the state change"). Found by
+# the 2026-12-15 pre-review cleanup survey.
+src/platform/mod.rs

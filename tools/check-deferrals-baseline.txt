@@ -89,10 +89,10 @@ src/boot/riscv.rs:750:deferred
 src/fs/block.rs:174:eventually
 src/ipc/capability.rs:1337:deferred
 src/ipc/capability.rs:1396:TODO
-src/lib.rs:105:TBD
-src/lib.rs:1339:deferred
-src/lib.rs:1347:deferred
-src/lib.rs:1355:deferred
+src/lib.rs:102:TBD
+src/lib.rs:1336:deferred
+src/lib.rs:1344:deferred
+src/lib.rs:1352:deferred
 src/memory/mod.rs:750:placeholder
 src/memory/mod.rs:759:placeholder
 src/microkernel/main.rs:1069:for-now
@@ -100,7 +100,6 @@ src/microkernel/main.rs:1175:for-now
 src/microkernel/main.rs:2249:deferred
 src/microkernel/main.rs:2278:deferred
 src/microkernel/main.rs:2657:for-now
-src/platform/mod.rs:334:for-now
 src/process.rs:1310:deferred
 src/process.rs:1311:deferred
 src/reaper.rs:4:deferred

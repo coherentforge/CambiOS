@@ -25,7 +25,6 @@ pub mod config;
 pub mod io;
 pub mod memory;
 pub mod interrupts;
-pub mod platform;
 pub mod ipc;
 pub mod scheduler;
 pub mod arch;
@@ -50,8 +49,6 @@ pub mod time;
 #[global_allocator]
 pub static KERNEL_HEAP: memory::heap::LockedHeapAllocator = memory::heap::LockedHeapAllocator::new();
 
-// Re-export power management from platform
-pub use platform::{PowerManager, PowerState, PerformanceState};
 pub use arch::spinlock::{Spinlock, IrqSpinlock};
 
 use alloc::boxed::Box;
