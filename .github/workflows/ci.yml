@@ -76,6 +76,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
+      # The kernel compiles in bootstrap_pubkey.bin, which no commit carries
+      # (identity.md § The Bootstrap Principal): every run generates its own.
+      - name: make gen-bootstrap-key
+        run: make gen-bootstrap-key
       - name: cargo build --release --locked
         run: cargo build --locked --target ${{ matrix.target }} --release
       # ADR-041 § 1: the aarch64 kernel binary holds no FP/SIMD instruction
@@ -179,6 +183,8 @@ jobs:
         run: make check-dco RANGE="origin/${{ github.base_ref }}..HEAD"
       - name: check-banned-paths (deleted-stays-deleted)
         run: make check-banned-paths
+      - name: check-tracked-keys (no commit carries a bootstrap key)
+        run: make check-tracked-keys
       - name: check-unsafe-coverage (Convention 1 SAFETY comments)
         run: make check-unsafe-coverage
       - name: check-status-freshness (Kani-harness drift, --strict)

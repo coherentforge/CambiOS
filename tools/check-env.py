@@ -239,7 +239,6 @@ def main():
     else:
         ok("Limine cache", "not fetched yet; the first image build fetches the pinned commit")
     tool("image", "sgdisk", "`make img-usb` (bare-metal USB image)", pkg("gptfdisk", "gdisk"))
-    tool("image", "xxd", "`SIGN_MODE=dev-piv` builds", pkg("xxd", "xxd"), version_arg=None)
     if not IS_MAC:
         print("  note     `make usb` and `make verify-usb` call diskutil and run on macOS only")
 

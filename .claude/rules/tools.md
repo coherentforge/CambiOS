@@ -95,20 +95,21 @@ make fs-service                  # user/fs-service — separate crate, uses CARG
 make sign-tool                   # tools/sign-elf — host-side tool, built for the detected host triple
 make manifest                    # ADR-018: emit manifest.bin from manifest.toml via tools/build-manifest (`--arch x86_64 --profile default`; manifest-aarch64 / manifest-riscv64 for the other arches), sign with sign-elf. What the manifest governs: platform-gotchas.md, first entry. A dependant can name a role by endpoint (`depends_on_endpoints = [27]`); build-manifest resolves it to the one kept owner per arch/profile, so the wire blob is always plain name deps.
 make init                        # user/init — PID 1 supervisor (init-aarch64 / init-riscv64 for other arches); host tests: `make host-test-user-init`
-make gen-bootstrap-key           # tools/gen-bootstrap-key — derives dev Ed25519+X25519 keys from a persistent per-developer seed at tools/gen-bootstrap-key/.dev-seed.bin (gitignored); writes dev_bootstrap_pubkey.bin (workspace root) + dev_slot_9c_seed.bin (workspace root, for sign-elf via SIGN_MODE=dev-piv) + user/key-store-service/dev_piv_secret.bin. Idempotent; required before any `--features dev-piv` build (kernel + key-store-service must both be built with this feature for SwPivBackend's pubkey to match the kernel-baked bootstrap pubkey).
-make format-volume               # tools/format-volume — host tool that writes a fresh signed ADR-032 volume header to a raw disk image. Run as `$(make -s print-FORMAT_VOLUME) <disk-image>`. Requires gen-bootstrap-key to have run first. The header pairs with the dev_bootstrap_pubkey.bin baked into the kernel under `--features dev-piv`; fde-mount reads + verifies + unwraps the master key at boot. Stream A A-v.e.
+make gen-bootstrap-key           # tools/gen-bootstrap-key — this checkout's bootstrap key (identity.md § The Bootstrap Principal). From a seed at tools/gen-bootstrap-key/.dev-seed.bin (made on first run) it writes bootstrap_pubkey.bin (the public key the kernel compiles in and trusts), bootstrap_signing_seed.bin (the build signs with it) and user/key-store-service/dev_piv_secret.bin (SwPivBackend's keys; its slot-9C key is the bootstrap key). All gitignored, secrets mode 0600; a file whose bytes would not change is left alone, so the kernel does not rebuild.
+make bootstrap-key               # the trust root for the current SIGN_MODE: gen-bootstrap-key under `software` (the default), the YubiKey's exported signing pubkey under `yubikey`. A prerequisite of every kernel build (kernel, kernel-aarch64, kernel-riscv64, check-*, check-clippy-*) and every manifest signing; a bare `cargo build` for a kernel target without bootstrap_pubkey.bin stops in build.rs with this advice. No key is committed: `make check-tracked-keys` (CI, hook).
+make format-volume               # tools/format-volume — host tool that writes a fresh signed ADR-032 volume header to a raw disk image. Run as `$(make -s print-FORMAT_VOLUME) <disk-image>`. Requires gen-bootstrap-key to have run first. The header is signed with the dev-PIV bundle's slot-9C key, the bootstrap key every kernel built under SIGN_MODE=software trusts; fde-mount reads + verifies + unwraps the master key at boot. Stream A A-v.e.
 
-# Dev-PIV feature builds (Stream A; ADR-032 Migration Path step 2)
-make kernel-dev-piv              # kernel built with --features dev-piv (replaces baked bootstrap pubkey with the dev one)
+# Dev-PIV builds (Stream A; ADR-032 Migration Path step 2)
 make key-store-service-dev-piv   # key-store-service built with --features dev-piv (loads SwPivBackend with the DPIV's slot-9C/9D keys)
-make iso-dev-piv                 # Re-assembles the ISO with dev-piv kernel + key-store binaries (uses --assume-old + SIGN_MODE=dev-piv so sign-elf signs with the slot-9C seed the dev-piv kernel accepts)
+make iso-dev-piv                 # Re-assembles the ISO with the dev-piv key-store binary (uses --assume-old, and SIGN_MODE=software: the bundle holds that key)
 make run-quiet-dev-piv           # Formats cambios-disk.img with a fresh signed FDE header + boots under iso-dev-piv. Stream A A-v.d end-to-end smoke test.
-# Manual: cargo build --target x86_64-unknown-none --release --features dev-piv (kernel) + CARGO_ENCODED_RUSTFLAGS=... cargo build --release --features dev-piv inside user/key-store-service/
+# Manual: make gen-bootstrap-key, then CARGO_ENCODED_RUSTFLAGS=... cargo build --release --features dev-piv inside user/key-store-service/
 
 # ELF signing (produces ARCSIG trailer). The tool is built under its host triple; `make -s print-SIGN_ELF` prints the path.
-$(make -s print-SIGN_ELF) <elf-file>                                    # YubiKey (default)
-$(make -s print-SIGN_ELF) --seed <hex> <elf-file>                       # seed (CI/test)
-$(make -s print-SIGN_ELF) --export-pubkey bootstrap_pubkey.bin          # one-time setup
+$(make -s print-SIGN_ELF) --seed-file bootstrap_signing_seed.bin <elf-file>   # what SIGN_MODE=software runs (the file: 32 raw bytes or 64 hex chars)
+$(make -s print-SIGN_ELF) <elf-file>                                    # YubiKey (the tool's default with no seed; SIGN_MODE=yubikey)
+$(make -s print-SIGN_ELF) --seed <hex> <elf-file>                       # seed on the command line (visible in the process list)
+$(make -s print-SIGN_ELF) --export-pubkey <path>                        # CKEY v1 pubkey file of the signing source
 $(make -s print-SIGN_ELF) --print-pubkey
 ```
 

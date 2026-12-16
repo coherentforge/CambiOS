@@ -41,13 +41,6 @@ authors = ["CambiOS Development Team"]
 
 [features]
 default = []
-# When set, the kernel's baked bootstrap pubkey switches from the
-# committed `bootstrap_pubkey.bin` (real YubiKey) to the per-developer
-# `dev_bootstrap_pubkey.bin` written by `make gen-bootstrap-key`. Used
-# in tandem with `--features dev-piv` on `cambios-key-store-service`
-# so that the kernel's verification path agrees with `SwPivBackend`'s
-# signing key.
-dev-piv = []
 # Diagnostic build for hardware without a serial console: the kernel's
 # framebuffer text console stays mirrored onto framebuffer 0 after a
 # scanout driver maps it, instead of yielding (ADR-011 says the kernel

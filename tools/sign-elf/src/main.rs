@@ -7,9 +7,14 @@
 //! SignedBinaryVerifier. Appends a signature trailer to the binary.
 //!
 //! Two signing modes:
-//!   - **YubiKey** (default): Signs via the OpenPGP smart card interface.
-//!     The private key lives on the YubiKey and never touches host memory.
-//!   - **Seed**: Signs via a deterministic Ed25519 keypair. For CI/testing only.
+//!   - **YubiKey** (the tool's default when no seed is given): Signs via the
+//!     OpenPGP smart card interface. The private key lives on the YubiKey
+//!     and never touches host memory. The build uses it under
+//!     `SIGN_MODE=yubikey`.
+//!   - **Seed**: Signs with the Ed25519 key pair a 32-byte seed determines.
+//!     The build's default, `SIGN_MODE=software`, passes the seed
+//!     `make gen-bootstrap-key` generated for this checkout with
+//!     `--seed-file`, which keeps it out of the process list.
 //!
 //! Trailer format: [Ed25519 signature: 64 bytes][magic: "ARCSIG\x01\x00"]
 //! The signature covers all original bytes (everything before the trailer).
@@ -25,6 +30,7 @@
 //! Usage:
 //!   sign-elf <elf-file> [--output <path>]                  # sign via YubiKey
 //!   sign-elf --seed <hex> <elf-file> [--output <path>]     # sign via seed
+//!   sign-elf --seed-file <path> <elf-file>                 # seed from a file (raw or hex)
 //!   sign-elf --print-pubkey                                # print public key (hex)
 //!   sign-elf --export-pubkey <path>                        # write CKEY-headered pubkey file
 //!   sign-elf --rewrap-pubkey <input> [--output <path>]     # convert raw 32-byte pubkey -> CKEY format
@@ -164,11 +170,11 @@ fn parse_args() -> Args {
     let mode = if let Some(hex) = seed_hex {
         SigningMode::Seed(parse_hex_seed(&hex))
     } else if let Some(path) = seed_file {
-        let content = fs::read_to_string(&path).unwrap_or_else(|e| {
+        let content = fs::read(&path).unwrap_or_else(|e| {
             eprintln!("Failed to read seed file '{}': {}", path, e);
             process::exit(1);
         });
-        SigningMode::Seed(parse_hex_seed(content.trim()))
+        SigningMode::Seed(parse_seed_file(&path, &content))
     } else {
         let pin = pin.or_else(|| env::var("CAMBIO_SIGN_PIN").ok());
         SigningMode::YubiKey { pin }
@@ -208,6 +214,7 @@ fn print_usage(prog: &str) {
     eprintln!("  --output, -o <path>   Write signed binary to <path> (default: in-place)");
     eprintln!("  --pin <pin>           YubiKey OpenPGP PIN (or set CAMBIO_SIGN_PIN env var)");
     eprintln!("  --seed <hex>          Use seed-derived key (64 hex chars = 32 bytes)");
+    eprintln!("  --seed-file <path>    Use the seed in <path>: 32 raw bytes or 64 hex chars");
 }
 
 // ============================================================================
@@ -514,6 +521,27 @@ fn main() {
 // ============================================================================
 // Helpers
 // ============================================================================
+
+/// A seed file holds the 32 seed bytes themselves (what
+/// `make gen-bootstrap-key` writes to bootstrap_signing_seed.bin) or
+/// their 64-character hex spelling. The two cannot be confused: hex text
+/// for a 32-byte seed is at least 64 bytes long.
+fn parse_seed_file(path: &str, content: &[u8]) -> [u8; 32] {
+    if content.len() == 32 {
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(content);
+        return seed;
+    }
+    let text = std::str::from_utf8(content).unwrap_or_else(|_| {
+        eprintln!(
+            "Seed file '{}' is neither 32 raw bytes nor hex text ({} bytes)",
+            path,
+            content.len()
+        );
+        process::exit(1);
+    });
+    parse_hex_seed(text)
+}
 
 fn parse_hex_seed(hex: &str) -> [u8; 32] {
     let hex = hex.trim();

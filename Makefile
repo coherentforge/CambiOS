@@ -10,10 +10,12 @@
 #   make clean   - Remove build artifacts
 #   make test    - Run unit tests
 #
-# Signing modes:
-#   make run                        # YubiKey signing (default, requires CAMBIO_SIGN_PIN)
-#   make run SIGN_MODE=seed         # Seed-based signing (CI/testing)
-#   CAMBIO_SIGN_PIN=123456 make run # YubiKey with PIN via env var
+# Signing (identity.md § The Bootstrap Principal). No key is committed: the
+# kernel trusts bootstrap_pubkey.bin, which the build writes from the source
+# SIGN_MODE names, and every module is signed with the matching secret.
+#   make run                        # software (default): a key generated for this checkout
+#   make run SIGN_MODE=yubikey      # the plugged-in YubiKey's OpenPGP signing key
+#   CAMBIO_SIGN_PIN=123456 make run SIGN_MODE=yubikey   # its PIN via env var
 
 # Force bash for all recipes. GNU make defaults SHELL to /bin/sh, which on Linux
 # is dash — and dash's printf does NOT support `\xHH` hex escapes. Every
@@ -223,13 +225,17 @@ SIGN_ELF = $(SIGN_ELF_DIR)/target/$(HOST_TARGET)/release/sign-elf
 BUILD_MANIFEST_DIR := tools/build-manifest
 BUILD_MANIFEST = $(BUILD_MANIFEST_DIR)/target/$(HOST_TARGET)/release/build-manifest
 
-# Dev-PIV keypair generator (host-side). Derives Ed25519+X25519 keys from a
-# persistent per-developer seed; writes dev_bootstrap_pubkey.bin (consumed by
-# the kernel under --features dev-piv) and user/key-store-service/
-# dev_piv_secret.bin (consumed by SwPivBackend under --features dev-piv).
+# Bootstrap key generator (host-side). Derives, from a seed kept in this
+# checkout, the key pair the kernel trusts and the build signs with. Writes
+# bootstrap_pubkey.bin (the kernel's trust root), bootstrap_signing_seed.bin
+# (sign-elf --seed-file) and user/key-store-service/dev_piv_secret.bin
+# (SwPivBackend under key-store-service's --features dev-piv, and
+# format-volume). All three are gitignored; make check-tracked-keys keeps
+# them out of commits.
 GEN_BOOTSTRAP_KEY_DIR := tools/gen-bootstrap-key
 GEN_BOOTSTRAP_KEY = $(GEN_BOOTSTRAP_KEY_DIR)/target/$(HOST_TARGET)/release/gen-bootstrap-key
-DEV_BOOTSTRAP_PUBKEY := dev_bootstrap_pubkey.bin
+BOOTSTRAP_PUBKEY := bootstrap_pubkey.bin
+BOOTSTRAP_SIGNING_SEED := bootstrap_signing_seed.bin
 DEV_PIV_SECRET := user/key-store-service/dev_piv_secret.bin
 
 # Format-volume host tool (stream A A-v.e). Writes a fresh signed
@@ -238,32 +244,28 @@ DEV_PIV_SECRET := user/key-store-service/dev_piv_secret.bin
 FORMAT_VOLUME_DIR := tools/format-volume
 FORMAT_VOLUME = $(FORMAT_VOLUME_DIR)/target/$(HOST_TARGET)/release/format-volume
 
-# Signing mode: "yubikey" (default) or "seed" (for CI/testing without hardware key)
-SIGN_MODE ?= seed
+# Signing mode. The kernel trusts bootstrap_pubkey.bin and `make
+# bootstrap-key` writes it from the source this names, so the trust root
+# always matches the key the build signs with:
+#   software (default): the key `make gen-bootstrap-key` generated for this
+#     checkout; sign-elf reads its seed from a file, not the command line.
+#   yubikey: the OpenPGP signing key of the YubiKey plugged in. Its public
+#     key is exported without a PIN; each signature asks for the PIN
+#     (CAMBIO_SIGN_PIN, or a prompt).
+# Any other value stops the build. `seed` (a seed written in this file,
+# whose public key was committed as the trust root) and `dev-piv` were
+# removed on 2026-12-16.
+SIGN_MODE ?= software
 
-# Bootstrap seed hex — only used when SIGN_MODE=seed (for dev/CI builds)
-BOOTSTRAP_SEED_HEX := 4172634f532d426f6f7473747261702d4964656e746974792d50686173653021
-
-# Resolve sign-elf flags based on signing mode
-ifeq ($(SIGN_MODE),seed)
-  SIGN_FLAGS := --seed $(BOOTSTRAP_SEED_HEX)
-else ifeq ($(SIGN_MODE),dev-piv)
-  # Sign ELFs with the dev-PIV slot-9C Ed25519 seed (matches the
-  # bootstrap pubkey baked into a kernel built with `--features
-  # dev-piv`). Requires `make gen-bootstrap-key` to have produced
-  # dev_slot_9c_seed.bin. NOTE: this is the *derived* slot-9C
-  # seed (blake3(.dev-seed.bin || "cambios-dev-piv:slot-9c-
-  # ed25519")), not .dev-seed.bin itself — the bootstrap pubkey
-  # under `--features dev-piv` is the slot-9C public key, so
-  # sign-elf needs the slot-9C secret to produce signatures the
-  # kernel accepts.
-  DEV_PIV_SEED_HEX := $(shell xxd -p -c 32 dev_slot_9c_seed.bin)
-  SIGN_FLAGS := --seed $(DEV_PIV_SEED_HEX)
-else
+ifeq ($(SIGN_MODE),software)
+  SIGN_FLAGS := --seed-file $(BOOTSTRAP_SIGNING_SEED)
+else ifeq ($(SIGN_MODE),yubikey)
   SIGN_FLAGS :=
+else
+  $(error SIGN_MODE=$(SIGN_MODE): the signing modes are software (the default) and yubikey)
 endif
 
-.PHONY: manifest-profile all kernel iso run run-gui run-uefi test clean symbols img-x86 run-img-x86 img-usb run-img-usb usb verify-usb disk-img kernel-aarch64 img-aarch64 run-aarch64 run-aarch64-gui kernel-riscv64 img-riscv64 run-riscv64 check-all check-stable check-x86 check-clippy check-clippy-x86 check-adrs new-adr check-doc-refs update-doc-refs-baseline check-lists check-env check-elf-link check-dco install-hooks audit-taxonomy check-audit-taxonomy check-index-isolation check-deferrals update-deferrals-baseline check-fail-open update-fail-open-baseline check-sched-entries claude-preflight claude-rm sync-site sync-site-check user-elf user-elf-aarch64 sign-tool manifest manifest-headless manifest-aarch64 manifest-riscv64 mkinitrd gen-bootstrap-key format-volume bake-font export-pubkey kernel-dev-piv key-store-service-dev-piv iso-dev-piv run-quiet-dev-piv run-regress
+.PHONY: manifest-profile all kernel iso run run-gui run-uefi test clean symbols img-x86 run-img-x86 img-usb run-img-usb usb verify-usb disk-img kernel-aarch64 img-aarch64 run-aarch64 run-aarch64-gui kernel-riscv64 img-riscv64 run-riscv64 check-all check-stable check-x86 check-clippy check-clippy-x86 check-adrs new-adr check-doc-refs update-doc-refs-baseline check-lists check-env check-elf-link check-dco install-hooks audit-taxonomy check-audit-taxonomy check-index-isolation check-deferrals update-deferrals-baseline check-fail-open update-fail-open-baseline check-sched-entries claude-preflight claude-rm sync-site sync-site-check user-elf user-elf-aarch64 sign-tool manifest manifest-headless manifest-aarch64 manifest-riscv64 mkinitrd gen-bootstrap-key format-volume bake-font bootstrap-key check-tracked-keys key-store-service-dev-piv iso-dev-piv run-quiet-dev-piv run-regress
 
 all: iso
 
@@ -274,15 +276,8 @@ all: iso
 # through iso / img-x86 / img-usb / usb.
 KERNEL_FEATURES ?=
 
-kernel:
+kernel: bootstrap-key
 	cargo build --target x86_64-unknown-none --release $(if $(KERNEL_FEATURES),--features "$(KERNEL_FEATURES)",)
-
-# Kernel built with `--features dev-piv` — replaces the committed
-# bootstrap pubkey with the per-developer dev one from
-# tools/gen-bootstrap-key/.dev-seed.bin. Used end-to-end by
-# `run-dev-piv` for the stream A FDE unlock smoke test.
-kernel-dev-piv:
-	cargo build --target x86_64-unknown-none --release --features dev-piv
 
 # Key-store-service built with `--features dev-piv` — loads
 # SwPivBackend with the slot-9C/9D keys from
@@ -401,7 +396,7 @@ sign-tool:
 # tools/build-manifest, then signs it with the same ARCSIG path +
 # SIGN_MODE resolution as the boot-module ELFs. Not yet consumed by
 # the ISO — boot wiring lands at ADR-018 migration step 7.
-manifest: sign-tool
+manifest: sign-tool bootstrap-key
 	@echo "=== Building build-manifest tool ==="
 	cd $(BUILD_MANIFEST_DIR) && cargo build --release --target $(HOST_TARGET)
 	@echo "=== Emitting + signing manifest.bin (x86_64) ==="
@@ -417,7 +412,7 @@ manifest: sign-tool
 PROFILE ?= headless
 MANIFEST_PROFILE_BIN := manifest-$(PROFILE).bin
 
-manifest-profile: sign-tool
+manifest-profile: sign-tool bootstrap-key
 	@echo "=== Building build-manifest tool ==="
 	cd $(BUILD_MANIFEST_DIR) && cargo build --release --target $(HOST_TARGET)
 	@echo "=== Emitting + signing $(MANIFEST_PROFILE_BIN) (x86_64, --profile $(PROFILE)) ==="
@@ -428,7 +423,7 @@ manifest-profile: sign-tool
 manifest-headless:
 	$(MAKE) manifest-profile PROFILE=headless
 
-manifest-aarch64: sign-tool
+manifest-aarch64: sign-tool bootstrap-key
 	@echo "=== Building build-manifest tool ==="
 	cd $(BUILD_MANIFEST_DIR) && cargo build --release --target $(HOST_TARGET)
 	@echo "=== Emitting + signing manifest-aarch64.bin ==="
@@ -436,7 +431,7 @@ manifest-aarch64: sign-tool
 	$(SIGN_ELF) $(SIGN_FLAGS) manifest-aarch64.bin
 	@echo "=== manifest-aarch64.bin ready (signed) ==="
 
-manifest-riscv64: sign-tool
+manifest-riscv64: sign-tool bootstrap-key
 	@echo "=== Building build-manifest tool ==="
 	cd $(BUILD_MANIFEST_DIR) && cargo build --release --target $(HOST_TARGET)
 	@echo "=== Emitting + signing manifest-riscv64.bin ==="
@@ -449,16 +444,14 @@ mkinitrd:
 	cd $(MKINITRD_DIR) && cargo build --release --target $(HOST_TARGET)
 	@echo "=== mkinitrd ready ==="
 
-# Builds the gen-bootstrap-key tool (idempotent; rebuilds only on source
-# change) and runs it. Idempotent at the file-output level: same seed →
-# byte-identical dev_bootstrap_pubkey.bin and dev_piv_secret.bin.
-# Required before any build with `--features dev-piv` enabled.
+# Builds the gen-bootstrap-key tool (rebuilds only on source change) and
+# runs it. The first run in a checkout generates its seed; every later run
+# derives the same files from it and leaves a file whose bytes would not
+# change untouched, so an unchanged key does not rebuild the kernel.
 gen-bootstrap-key:
-	@echo "=== Building dev-PIV keypair generator ==="
+	@echo "=== Building bootstrap key generator ==="
 	cd $(GEN_BOOTSTRAP_KEY_DIR) && cargo build --release --target $(HOST_TARGET)
-	@echo "=== Generating dev-PIV keypair files ==="
 	$(GEN_BOOTSTRAP_KEY)
-	@echo "=== dev-PIV keypair files ready ==="
 
 # Builds the format-volume host tool. Doesn't run it — invoke
 # directly with a disk image path (e.g.,
@@ -486,12 +479,20 @@ bake-font:
 	    --px $(JBM_PX_HEIGHT) --cell $(JBM_CELL) --const-prefix JBM
 	@echo "=== bake-font ready ==="
 
-# Export the bootstrap public key from the signing source.
-# Run this once after setting up your YubiKey to generate bootstrap_pubkey.bin.
-# Usage: make export-pubkey                   (from YubiKey)
-#        make export-pubkey SIGN_MODE=seed    (from seed, for dev)
-export-pubkey: sign-tool
-	$(SIGN_ELF) $(SIGN_FLAGS) --export-pubkey bootstrap_pubkey.bin
+# The kernel's trust root, bootstrap_pubkey.bin, for this SIGN_MODE. Every
+# kernel build and every signing step depends on it, so the kernel always
+# trusts the key the same build signs with. software: gen-bootstrap-key.
+# yubikey: export the YubiKey's signing public key (no PIN needed), and
+# replace the file only when the key differs, so an unchanged key does not
+# rebuild the kernel.
+ifeq ($(SIGN_MODE),yubikey)
+bootstrap-key: sign-tool
+	$(SIGN_ELF) --export-pubkey $(BOOTSTRAP_PUBKEY).new
+	@if cmp -s $(BOOTSTRAP_PUBKEY).new $(BOOTSTRAP_PUBKEY); then rm -f $(BOOTSTRAP_PUBKEY).new; \
+	else mv $(BOOTSTRAP_PUBKEY).new $(BOOTSTRAP_PUBKEY); fi
+else
+bootstrap-key: gen-bootstrap-key
+endif
 
 # Auto-clone Limine if $(LIMINE_DIR) was cleaned or partially nibbled.
 # rm -rf before clone defends against the macOS /tmp daily-cleanup case
@@ -517,14 +518,16 @@ $(LIMINE_DIR)/limine: $(LIMINE_DIR)/BOOTX64.EFI
 
 limine: $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/limine
 
-# `iso-dev-piv` produces the same ISO as `iso`, but with the kernel
-# and key-store-service binaries built under `--features dev-piv`
-# (stream A FDE end-to-end). Approach: build the dev-piv variants
-# first, then re-invoke `iso` with `--assume-old` so make doesn't
-# clobber them with the default (non-dev-piv) cargo build.
-iso-dev-piv: kernel-dev-piv key-store-service-dev-piv gen-bootstrap-key format-volume fde-mount sign-tool
-	@echo "=== Re-assembling ISO with --features dev-piv binaries ==="
-	$(MAKE) --assume-old=kernel --assume-old=key-store-service SIGN_MODE=dev-piv iso
+# `iso-dev-piv` produces the same ISO as `iso`, but with
+# key-store-service built under `--features dev-piv` (stream A FDE
+# end-to-end): it loads SwPivBackend from the bundle gen-bootstrap-key
+# wrote, whose signing key is the one the kernel trusts. Approach: build
+# that variant first (after the key, which it compiles in), then
+# re-invoke `iso` with `--assume-old` so make doesn't clobber it with the
+# default cargo build. Software signing always: the bundle holds that key.
+iso-dev-piv: gen-bootstrap-key key-store-service-dev-piv format-volume fde-mount sign-tool
+	@echo "=== Re-assembling ISO with the --features dev-piv key-store-service ==="
+	$(MAKE) --assume-old=key-store-service SIGN_MODE=software iso
 
 iso: kernel $(STAGE_x86_64) init manifest sign-tool limine
 	@echo "=== Building ISO (signing mode: $(SIGN_MODE)) ==="
@@ -1154,6 +1157,14 @@ check-index-isolation:
 check-banned-paths:
 	@python3 tools/check-banned-paths.py
 
+# No commit carries a bootstrap key (identity.md § The Bootstrap
+# Principal): fails when git tracks a file named like a gen-bootstrap-key
+# output or one that begins with the CKEY or DPIV magic. The default kernel
+# trusted a committed public key whose secret was a seed in this file until
+# 2026-12-16. Wired into .githooks/pre-commit and CI.
+check-tracked-keys:
+	@python3 tools/check-tracked-keys.py
+
 # Surface every new (crate, version) pair pulled into Cargo.lock by this
 # commit (or, when run between commits, since HEAD). Advisory — does not
 # block. The point is visibility: build.rs and proc macros run with full
@@ -1309,7 +1320,7 @@ IMG_AARCH64 := cambios-aarch64.img
 # QEMU 8.2) boots.
 EFI_FW_AARCH64 ?= $(or $(call efi_fw,edk2-aarch64-code.fd),$(wildcard /usr/share/qemu-efi-aarch64/QEMU_EFI.fd))
 
-kernel-aarch64:
+kernel-aarch64: bootstrap-key
 	cargo build --target $(KERNEL_TRIPLE_aarch64) --release
 
 # ADR-041 § 1: the aarch64 kernel binary holds no FP/SIMD instruction
@@ -1411,7 +1422,7 @@ run-aarch64-gui: img-aarch64
 # ---------------------------------------------------------------------------
 KERNEL_RISCV64 := target/riscv64gc-unknown-none-elf/release/cambios_microkernel
 
-kernel-riscv64:
+kernel-riscv64: bootstrap-key
 	cargo build --target riscv64gc-unknown-none-elf --release
 
 # Build + sign all RISC-V boot modules and pack them into the initrd the
@@ -1507,10 +1518,10 @@ check-stable: check-x86_64 check-aarch64
 # check-clippy-x86 are the historical names for the x86_64 pair.
 define ARCH_GATE_RULES
 .PHONY: check-$(1) check-clippy-$(1)
-check-$(1):
+check-$(1): bootstrap-key
 	cargo build --target $$(KERNEL_TRIPLE_$(1)) --release
 	$$(BUILD_GATE_$(1))
-check-clippy-$(1):
+check-clippy-$(1): bootstrap-key
 	cargo clippy --target $$(KERNEL_TRIPLE_$(1)) --release --lib --bins -- -D warnings
 endef
 $(foreach a,$(ARCHES),$(eval $(call ARCH_GATE_RULES,$(a))))

@@ -1,25 +1,38 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2024-2026 Jason Ricca
 
-//! CambiOS dev-PIV keypair generator (host-side).
+//! CambiOS bootstrap key generator (host-side).
 //!
-//! Derives slot-9C (Ed25519, signing) and slot-9D (X25519, key management)
-//! keypairs from a persistent per-developer seed. Writes:
+//! The kernel trusts one public key, compiled in from `bootstrap_pubkey.bin`
+//! (identity.md § The Bootstrap Principal). No commit carries that file or
+//! its secret: each checkout that builds a kernel generates its own key
+//! here, so whoever compiles CambiOS is the bootstrap Principal of what they
+//! compiled. `make gen-bootstrap-key` runs this tool; every kernel build
+//! depends on it in the default `SIGN_MODE=software`.
 //!
-//! 1. `<workspace>/dev_bootstrap_pubkey.bin` — 40-byte CKEY v1 file (same
-//!    format `tools/sign-elf --export-pubkey` produces). The kernel picks
-//!    this up when built with `--features dev-piv` (substitutes for the
-//!    YubiKey-derived `bootstrap_pubkey.bin`).
+//! The key pair is derived from a 32-byte master seed kept at
+//! `tools/gen-bootstrap-key/.dev-seed.bin`, generated from `/dev/urandom`
+//! on first run and reused after. Outputs, all gitignored, all derived from
+//! that seed (same seed, byte-identical files):
 //!
-//! 2. `<workspace>/user/key-store-service/dev_piv_secret.bin` — 168-byte
-//!    secret bundle (DPIV v1 format below). `SwPivBackend` picks this up
-//!    when key-store-service is built with `--features dev-piv`.
+//! 1. `<workspace>/bootstrap_pubkey.bin` — 40-byte CKEY v1 file (the
+//!    format `tools/sign-elf --export-pubkey` produces). The kernel's trust
+//!    root.
 //!
-//! Both outputs are gitignored. The seed at
-//! `tools/gen-bootstrap-key/.dev-seed.bin` is also gitignored. The tool is
-//! idempotent: same seed → byte-identical derived files. Fresh-clone
-//! developers run `make gen-bootstrap-key` once before `make iso`-ish flows
-//! that need `--features dev-piv`.
+//! 2. `<workspace>/bootstrap_signing_seed.bin` — the 32-byte Ed25519 seed
+//!    of the matching secret key. The Makefile signs every boot module and
+//!    manifest with it (`sign-elf --seed-file`).
+//!
+//! 3. `<workspace>/user/key-store-service/dev_piv_secret.bin` — 168-byte
+//!    secret bundle (DPIV v1 format below) for `SwPivBackend`, the software
+//!    stand-in for a YubiKey's PIV applet that key-store-service loads under
+//!    `--features dev-piv`, and for `tools/format-volume`. Its slot-9C key
+//!    is the bootstrap key, so the volume header it signs verifies against
+//!    the kernel's trust root.
+//!
+//! The master seed and the two secret outputs are created readable by
+//! their owner only. A file whose bytes would not change is not rewritten,
+//! so an unchanged key does not make cargo rebuild the kernel.
 //!
 //! ## DPIV v1 secret file format (168 bytes)
 //!
@@ -47,26 +60,28 @@
 //! ```
 //!
 //! Different label = different secret = different pubkey. No accidental
-//! key reuse across slots.
+//! key reuse across slots. The slot-9C key is the bootstrap key. The
+//! labels keep their original `dev-piv` spelling: changing them would
+//! change every key derived from an existing seed.
 
 use std::env;
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
 
+const TOOL_DIR: &str = "tools/gen-bootstrap-key";
 const SEED_FILE: &str = ".dev-seed.bin";
-const DEV_BOOTSTRAP_PUBKEY_FILE: &str = "dev_bootstrap_pubkey.bin";
+const BOOTSTRAP_PUBKEY_FILE: &str = "bootstrap_pubkey.bin";
 const DEV_PIV_SECRET_FILE: &str = "dev_piv_secret.bin";
 const KEY_STORE_SERVICE_DIR: &str = "user/key-store-service";
 
-/// 32-byte raw Ed25519 seed for slot 9C — written alongside the
-/// other outputs so `sign-elf --seed <hex>` (and any future ELF-
-/// signing path) can sign with the same private key that the
-/// kernel under `--features dev-piv` expects signatures *from*.
-/// The seed is `blake3(.dev-seed.bin || SLOT_9C_LABEL)` — derived
-/// here for once at generation time so consumers don't have to
-/// duplicate the derivation. Gitignored alongside the secret.
-const DEV_SLOT_9C_SEED_FILE: &str = "dev_slot_9c_seed.bin";
+/// The 32-byte Ed25519 seed of the bootstrap secret key (the slot-9C
+/// seed, `blake3(.dev-seed.bin || SLOT_9C_LABEL)`), written out so
+/// `sign-elf --seed-file` signs with the key the kernel trusts without
+/// repeating the derivation.
+const BOOTSTRAP_SIGNING_SEED_FILE: &str = "bootstrap_signing_seed.bin";
 
 // CKEY v1 constants (must match tools/sign-elf and src/microkernel/main.rs).
 const CKEY_MAGIC: &[u8; 4] = b"CKEY";
@@ -82,15 +97,20 @@ const DPIV_V1_SIZE: usize = 168;
 const SLOT_9C_LABEL: &[u8] = b"cambios-dev-piv:slot-9c-ed25519";
 const SLOT_9D_LABEL: &[u8] = b"cambios-dev-piv:slot-9d-x25519";
 
+/// Owner read and write, nobody else: the mode of every secret this tool
+/// writes.
+const SECRET_MODE: u32 = 0o600;
+
 fn print_usage(prog: &str) {
     eprintln!("Usage: {} [options]", prog);
     eprintln!();
-    eprintln!("Generates / refreshes dev-PIV keypair files for the");
-    eprintln!("`dev-piv` kernel + key-store-service feature.");
+    eprintln!("Generates or refreshes this checkout's bootstrap key: the public key");
+    eprintln!("the kernel trusts, the seed the build signs with, and the dev-PIV");
+    eprintln!("bundle for key-store-service --features dev-piv and format-volume.");
     eprintln!();
     eprintln!("Options:");
     eprintln!("  --regenerate       Force a fresh seed (deletes existing .dev-seed.bin)");
-    eprintln!("  --print-pubkey     Print the slot-9C bootstrap pubkey hex; no file writes");
+    eprintln!("  --print-pubkey     Print the bootstrap (slot-9C) pubkey hex; no file writes");
     eprintln!("  --workspace <p>    Workspace root (default: auto-detect)");
     eprintln!("  -h, --help         Show this help");
 }
@@ -112,12 +132,53 @@ fn workspace_root() -> PathBuf {
     }
 }
 
+/// Narrows an existing file to owner read and write. Seeds written by
+/// earlier versions of this tool were created with the default mode.
+fn restrict_to_owner(path: &Path) -> std::io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(SECRET_MODE))
+}
+
+/// Writes `bytes` to `path` unless the file already holds exactly them.
+/// The write goes to a temporary file that is then renamed over `path`, so
+/// a reader never sees half a key; a secret's temporary file is created
+/// with `SECRET_MODE`, so the secret is never readable by others, even
+/// briefly.
+fn write_if_changed(path: &Path, bytes: &[u8], secret: bool) -> std::io::Result<()> {
+    if fs::read(path).map(|old| old == bytes).unwrap_or(false) {
+        if secret {
+            restrict_to_owner(path)?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    // A leftover temporary file would keep its old mode: OpenOptions sets
+    // the mode only when it creates the file.
+    let _ = fs::remove_file(&tmp);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    if secret {
+        opts.mode(SECRET_MODE);
+    }
+    let mut file = opts.open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, path)
+}
+
 fn read_or_generate_seed(seed_path: &Path, force: bool) -> [u8; 32] {
     if force {
         let _ = fs::remove_file(seed_path);
     }
     if let Ok(bytes) = fs::read(seed_path) {
         if bytes.len() == 32 {
+            if let Err(e) = restrict_to_owner(seed_path) {
+                eprintln!("failed to restrict {} to its owner: {}", seed_path.display(), e);
+                process::exit(1);
+            }
             let mut seed = [0u8; 32];
             seed.copy_from_slice(&bytes);
             return seed;
@@ -138,14 +199,11 @@ fn read_or_generate_seed(seed_path: &Path, force: bool) -> [u8; 32] {
     urandom
         .read_exact(&mut seed)
         .expect("failed to read 32 bytes from /dev/urandom");
-    if let Some(parent) = seed_path.parent() {
-        fs::create_dir_all(parent).ok();
-    }
-    fs::write(seed_path, seed).unwrap_or_else(|e| {
+    write_if_changed(seed_path, &seed, true).unwrap_or_else(|e| {
         eprintln!("failed to write seed file {}: {}", seed_path.display(), e);
         process::exit(1);
     });
-    eprintln!("Generated fresh dev seed: {}", seed_path.display());
+    eprintln!("Generated a fresh bootstrap seed: {}", seed_path.display());
     seed
 }
 
@@ -163,10 +221,8 @@ struct DevKeys {
     x25519_pk: [u8; 32],
     /// 32-byte Ed25519 seed for slot 9C — the seed that
     /// `KeyPair::from_seed` consumed to produce `ed25519_sk`/
-    /// `ed25519_pk`. Materialized for downstream tools (sign-elf
-    /// via `--seed <hex>`) that need to reproduce the same
-    /// signing keypair without re-running the Blake3 derivation
-    /// from `.dev-seed.bin`.
+    /// `ed25519_pk`. Written to `BOOTSTRAP_SIGNING_SEED_FILE` for
+    /// sign-elf.
     slot_9c_seed: [u8; 32],
 }
 
@@ -231,22 +287,19 @@ fn build_dpiv_v1(keys: &DevKeys) -> [u8; DPIV_V1_SIZE] {
     out
 }
 
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
-}
-
 fn hex_encode(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         s.push_str(&format!("{:02x}", b));
     }
     s
+}
+
+fn write_or_exit(path: &Path, bytes: &[u8], secret: bool) {
+    write_if_changed(path, bytes, secret).unwrap_or_else(|e| {
+        eprintln!("failed to write {}: {}", path.display(), e);
+        process::exit(1);
+    });
 }
 
 fn main() {
@@ -282,13 +335,10 @@ fn main() {
     }
 
     let workspace = workspace_override.unwrap_or_else(workspace_root);
-    let seed_path = workspace
-        .join("tools")
-        .join("gen-bootstrap-key")
-        .join(SEED_FILE);
-    let pubkey_path = workspace.join(DEV_BOOTSTRAP_PUBKEY_FILE);
+    let seed_path = workspace.join(TOOL_DIR).join(SEED_FILE);
+    let pubkey_path = workspace.join(BOOTSTRAP_PUBKEY_FILE);
+    let signing_seed_path = workspace.join(BOOTSTRAP_SIGNING_SEED_FILE);
     let secret_path = workspace.join(KEY_STORE_SERVICE_DIR).join(DEV_PIV_SECRET_FILE);
-    let slot_9c_seed_path = workspace.join(DEV_SLOT_9C_SEED_FILE);
 
     let seed = read_or_generate_seed(&seed_path, force);
     let keys = derive_dev_keys(&seed);
@@ -296,32 +346,19 @@ fn main() {
     let secret_blob = build_dpiv_v1(&keys);
 
     if print_only {
-        println!("slot 9C Ed25519 pubkey: {}", hex_encode(&keys.ed25519_pk));
-        println!("slot 9D X25519  pubkey: {}", hex_encode(&keys.x25519_pk));
-        println!("CKEY v1 (40 bytes):     {}", hex_encode(&pubkey_blob));
+        println!("bootstrap (slot 9C) Ed25519 pubkey: {}", hex_encode(&keys.ed25519_pk));
+        println!("slot 9D X25519 pubkey:              {}", hex_encode(&keys.x25519_pk));
+        println!("CKEY v1 (40 bytes):                 {}", hex_encode(&pubkey_blob));
         return;
     }
 
-    write_file_atomic(&pubkey_path, &pubkey_blob).unwrap_or_else(|e| {
-        eprintln!("failed to write {}: {}", pubkey_path.display(), e);
-        process::exit(1);
-    });
-    write_file_atomic(&secret_path, &secret_blob).unwrap_or_else(|e| {
-        eprintln!("failed to write {}: {}", secret_path.display(), e);
-        process::exit(1);
-    });
-    write_file_atomic(&slot_9c_seed_path, &keys.slot_9c_seed).unwrap_or_else(|e| {
-        eprintln!("failed to write {}: {}", slot_9c_seed_path.display(), e);
-        process::exit(1);
-    });
+    write_or_exit(&pubkey_path, &pubkey_blob, false);
+    write_or_exit(&signing_seed_path, &keys.slot_9c_seed, true);
+    write_or_exit(&secret_path, &secret_blob, true);
 
-    println!("dev-PIV keypair files written.");
-    println!("  pubkey:        {} (40 bytes, CKEY v1)", pubkey_path.display());
-    println!("  secret:        {} (168 bytes, DPIV v1)", secret_path.display());
-    println!("  9C-sign seed:  {} (32 bytes, raw Ed25519 seed)", slot_9c_seed_path.display());
-    println!("  master seed:   {} (32 bytes, persistent)", seed_path.display());
-    println!();
-    println!("Kernel must be built with `--features dev-piv` to pick up the new bootstrap pubkey.");
-    println!("key-store-service must be built with `--features dev-piv` to load SwPivBackend.");
-    println!("sign-elf must use --seed $(xxd -p -c 32 {}) to sign ELFs the dev-piv kernel accepts.", DEV_SLOT_9C_SEED_FILE);
+    println!("Bootstrap key ready (AID prefix {:02x}{:02x}).", pubkey_blob[6], pubkey_blob[7]);
+    println!("  trust root:    {} (40 bytes, CKEY v1; compiled into the kernel)", pubkey_path.display());
+    println!("  signing seed:  {} (32 bytes, secret; sign-elf --seed-file)", signing_seed_path.display());
+    println!("  dev-PIV:       {} (168 bytes, DPIV v1, secret)", secret_path.display());
+    println!("  master seed:   {} (32 bytes, secret, persistent)", seed_path.display());
 }

@@ -23,6 +23,16 @@
 //!
 //! [ADR-008]: docs/adr/008-boot-time-sized-object-tables.md
 //! [ADR-009]: docs/adr/009-purpose-tiers-scope.md
+//!
+//! It also checks that the kernel's trust root is present. The kernel
+//! compiles in `bootstrap_pubkey.bin` (`bootstrap_identity_init` in
+//! src/microkernel/main.rs), which no commit carries: each building
+//! machine generates its own. A bare-metal build without it would stop at
+//! `include_bytes!` with only "couldn't read"; this stops it first and
+//! says how to make one. Host builds (unit tests, fuzzing) build the
+//! library alone, which does not read the file, so they are not checked.
+
+use std::path::Path;
 
 fn main() {
     // Register the cfg names so the compiler doesn't warn about unknown
@@ -37,6 +47,21 @@ fn main() {
 
     // Re-run if the user changes the tier selection.
     println!("cargo:rerun-if-env-changed=CAMBIOS_TIER");
+
+    // Re-run when the trust root appears, changes or goes away.
+    println!("cargo:rerun-if-changed=bootstrap_pubkey.bin");
+    let bare_metal = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("none");
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    if bare_metal && !Path::new(&manifest_dir).join("bootstrap_pubkey.bin").is_file() {
+        eprintln!(
+            "bootstrap_pubkey.bin is missing. It is the public key this kernel \
+             trusts, and no commit carries it: each checkout makes its own. \
+             Run `make gen-bootstrap-key` once (or build with `make kernel`, \
+             which does it), or `make bootstrap-key SIGN_MODE=yubikey` to \
+             trust a YubiKey's signing key."
+        );
+        std::process::exit(1);
+    }
 
     let tier = std::env::var("CAMBIOS_TIER").unwrap_or_else(|_| "tier3".to_string());
 

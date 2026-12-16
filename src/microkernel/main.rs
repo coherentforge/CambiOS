@@ -2129,12 +2129,15 @@ fn capability_manager_init() {
 
 /// Initialize bootstrap identity.
 ///
-/// Loads the bootstrap Principal from a compiled-in public key (extracted
-/// from the signing YubiKey at build time). Binds it to kernel processes 0-2.
+/// Loads the bootstrap Principal from a public key compiled in at build
+/// time and binds it to kernel processes 0-2. It is the anchor for every
+/// signature the kernel checks: boot modules, the boot manifest, the
+/// volume header ([identity.md § The Bootstrap Principal](../../docs/identity.md)).
 ///
-/// The bootstrap secret key lives exclusively on the hardware YubiKey — it
-/// never enters kernel memory. Runtime object signing is delegated to
-/// user-space services with their own operational keys.
+/// No bootstrap secret key enters kernel memory or the repository: the
+/// build signs with the matching secret, a key generated on the building
+/// machine or a YubiKey (the Makefile's `SIGN_MODE`). Runtime object
+/// signing is delegated to user-space services with their own keys.
 ///
 /// File format: CKEY v1 (see [ADR-025](../../docs/adr/025-principal-as-aid.md)).
 /// Header is parsed at compile time via `parse_bootstrap_pubkey_v1`; mismatched
@@ -2143,27 +2146,14 @@ fn capability_manager_init() {
 fn bootstrap_identity_init() {
     use cambios_core::ipc::Principal;
 
-    // Bootstrap public key compiled in. Two sources depending on build mode:
-    //
-    //  - default (production): bootstrap_pubkey.bin — Jason's real YubiKey
-    //    pubkey, committed to the repo. Generated once by
-    //    `sign-elf --yubikey --export-pubkey bootstrap_pubkey.bin`.
-    //
-    //  - --features dev-piv (dev / CI / SwPivBackend integration):
-    //    dev_bootstrap_pubkey.bin — per-developer pubkey derived from a
-    //    persistent seed by `make gen-bootstrap-key`. Pairs with
-    //    `--features dev-piv` on `cambios-key-store-service` so the kernel's
-    //    verification path agrees with `SwPivBackend`'s signing key. ADR-032
-    //    Migration Path step 2; see notes/yubikey-stream-a-handoff.md.
-    //
-    // Either path produces a 40-byte CKEY v1 file; the parser below is the
-    // same.
-    #[cfg(not(feature = "dev-piv"))]
+    // `bootstrap_pubkey.bin` at the repository root: a 40-byte CKEY v1 file
+    // that no commit carries (.gitignore; `make check-tracked-keys`).
+    // `make bootstrap-key` writes it before every kernel build from the
+    // signing source `SIGN_MODE` names, so the kernel trusts exactly the
+    // key its build signed the modules with. build.rs stops a kernel build
+    // that lacks it and names the make target.
     const BOOTSTRAP_PUBKEY_FILE: &[u8] =
         include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/bootstrap_pubkey.bin"));
-    #[cfg(feature = "dev-piv")]
-    const BOOTSTRAP_PUBKEY_FILE: &[u8] =
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/dev_bootstrap_pubkey.bin"));
     const BOOTSTRAP_PUBKEY: [u8; 32] = parse_bootstrap_pubkey_v1(BOOTSTRAP_PUBKEY_FILE);
     const BOOTSTRAP_AID_PREFIX: [u8; 2] =
         parse_bootstrap_aid_prefix_v1(BOOTSTRAP_PUBKEY_FILE);
@@ -2171,8 +2161,7 @@ fn bootstrap_identity_init() {
     let bootstrap = Principal::from_aid(BOOTSTRAP_PUBKEY);
 
     // Store globally as the signature-verification anchor (ELFs, manifest,
-    // volume header). No secret key stored — the signing key lives on the
-    // hardware YubiKey.
+    // volume header). No secret key is stored.
     BOOTSTRAP_PRINCIPAL.store(bootstrap);
 
     // Bind the bootstrap Principal to all kernel processes (0-2)
@@ -2186,7 +2175,7 @@ fn bootstrap_identity_init() {
     }
     drop(cap_guard);
 
-    println!("✓ Bootstrap identity bound (hardware-backed public key)");
+    println!("✓ Bootstrap identity bound (compiled-in public key)");
     println!(
         "  Principal: {} (AID prefix: {:02x}{:02x})",
         bootstrap, BOOTSTRAP_AID_PREFIX[0], BOOTSTRAP_AID_PREFIX[1]

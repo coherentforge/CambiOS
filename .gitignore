@@ -24,14 +24,20 @@ __pycache__/
 # Personal scratch notes — drafts, proposals, working memos.
 notes/
 
-# Dev-PIV keypair files. Generated per-developer by
-# `make gen-bootstrap-key`; never committed. Production builds use the
-# committed bootstrap_pubkey.bin (real YubiKey) instead, selected by
-# the absence of `--features dev-piv`.
-dev_bootstrap_pubkey.bin
-dev_slot_9c_seed.bin
+# The bootstrap key: the public key the kernel trusts, its signing seed,
+# the dev-PIV bundle and the master seed they derive from. Each checkout
+# generates its own (`make bootstrap-key`); no commit carries one, and
+# `make check-tracked-keys` refuses a commit that tracks one. The `.new`
+# file is bootstrap-key's staging copy under SIGN_MODE=yubikey.
+/bootstrap_pubkey.bin
+/bootstrap_pubkey.bin.new
+/bootstrap_signing_seed.bin
 user/key-store-service/dev_piv_secret.bin
 tools/gen-bootstrap-key/.dev-seed.bin
+# Names the generator used before 2026-12-16; a checkout from before then
+# may still hold them.
+/dev_bootstrap_pubkey.bin
+/dev_slot_9c_seed.bin
 
 # Claude Code state. settings.json (shared allowlist for the project's
 # own lint/check commands) and rules/ (path-scoped reference split out

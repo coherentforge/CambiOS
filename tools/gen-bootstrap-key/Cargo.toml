@@ -6,7 +6,7 @@ name = "gen-bootstrap-key"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-description = "CambiOS dev-PIV keypair generator (host-side) — derives Ed25519 + X25519 keypairs from a persistent per-developer seed for use with the dev-piv kernel feature and SwPivBackend."
+description = "CambiOS bootstrap key generator (host-side) — derives, from a seed kept in the checkout, the Ed25519 key pair the kernel trusts and the build signs with, plus the X25519 key pair of the dev-PIV bundle SwPivBackend and format-volume read."
 
 [dependencies]
 blake3 = "1.8"

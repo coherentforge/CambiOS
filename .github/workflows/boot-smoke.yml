@@ -19,7 +19,9 @@
 #   * The Makefile detects the runner's host triple, so the host tools
 #     (sign-elf, build-manifest) build for it with no override.
 #   * QEMU_DISPLAY=-display none runs QEMU headless (no Cocoa/gtk window).
-#   * SIGN_MODE=seed signs modules with the dev seed, not a YubiKey.
+#   * The default SIGN_MODE=software signs with a key the run generates
+#     (make bootstrap-key, a prerequisite of the kernel build); no key is
+#     committed, so each run's kernel trusts only that run's key.
 #   * x86_64 run-quiet boots via SeaBIOS + the BIOS-CD ISO, so no UEFI firmware
 #     is needed (the /opt/homebrew edk2 lookup is only in the run-uefi path).
 #
@@ -50,14 +52,14 @@ jobs:
     timeout-minutes: 45
     env:
       QEMU_DISPLAY: -display none
-      SIGN_MODE: seed
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install QEMU + boot-media tooling
         # libpcsclite-dev: sign-elf depends on card-backend-pcsc (its YubiKey
         # backend) unconditionally, which links the system libpcsclite. macOS
-        # ships PC/SC in-OS; Linux needs the dev package. CI signs with --seed
-        # and never touches PC/SC at runtime, but the tool must still build.
+        # ships PC/SC in-OS; Linux needs the dev package. CI signs with
+        # --seed-file and never touches PC/SC at runtime, but the tool must
+        # still build.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -69,7 +71,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: boot-smoke-x86_64
-      - name: Boot to shell under QEMU (headless, seed-signed)
+      - name: Boot to shell under QEMU (headless, signed with this run's key)
         # Beyond the shell banner, the run must show the boot wave settled
         # with nothing failed (Makefile default) and the policy service
         # actually answering: the `[sched]` diagnostic the BSP prints ~20 s

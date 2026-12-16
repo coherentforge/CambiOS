@@ -84,8 +84,9 @@ phase_profile() {
 # CambiOS sandbox guest environment (tools/sandbox/provision.sh, phase profile)
 # Zero telemetry; the proxy's deny log shows anything that still tries.
 export DISABLE_TELEMETRY=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-# Linux host-tool target, seed signing, headless QEMU (same as CI).
-export HOST_TARGET=aarch64-unknown-linux-gnu SIGN_MODE=seed QEMU_DISPLAY="-display none"
+# Linux host-tool target, headless QEMU (same as CI). Signing is the default,
+# SIGN_MODE=software: a key the checkout generates (make bootstrap-key).
+export HOST_TARGET=aarch64-unknown-linux-gnu QEMU_DISPLAY="-display none"
 # The block below applies only to a SEALED image (provision.sh phase stamp
 # writes the marker). The golden-image build VM has no marker and reaches the
 # network directly; a session VM has it, and its only route out is the proxy

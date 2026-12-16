@@ -209,7 +209,8 @@ Six things have to agree: the crate itself, the Makefile's build lists, `workspa
 ## Quick Reference
 
 ```bash
-# Kernel builds
+# Kernel builds. The kernel compiles in bootstrap_pubkey.bin, which no commit carries: `make gen-bootstrap-key`
+# once per checkout before a bare cargo build (the make targets do it; identity.md § The Bootstrap Principal).
 cargo build --target x86_64-unknown-none [--release]
 cargo build --target aarch64-unknown-none-softfloat --release
 cargo build --target riscv64gc-unknown-none-elf --release
@@ -254,6 +255,7 @@ make check-sched-entries     # ADR-001 § Task Migration: note_entry and schedul
 make check-aarch64-fpsimd    # ADR-041 § 1: no FP/SIMD instruction in the aarch64 kernel binary; fails closed on undecodable words (CI; inside check-aarch64)
 make check-doc-refs          # ASSUMPTIONS.md file.rs#Lnnn refs still name their symbol (CI, hook)
 make check-banned-paths      # tools/banned-paths.txt entries absent (CI, hook)
+make check-tracked-keys      # no tracked file is a bootstrap key (by name, or CKEY/DPIV magic) (CI, hook)
 make check-index-isolation   # no STATUS.md diff >20 lines with .rs staged (hook)
 make check-lockfile          # lists Cargo.lock crate changes (hook, advisory)
 make check-unsafe-coverage   # Convention 1: every unsafe block has SAFETY (CI, hook)
