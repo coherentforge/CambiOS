@@ -213,17 +213,6 @@ src/fs/posix/mod.rs:355:RIGHTS_VALID_MASK
 src/fs/posix/mod.rs:358:INODE_KIND_REGULAR
 src/fs/posix/mod.rs:359:INODE_KIND_DIRECTORY
 src/fs/posix/mod.rs:360:INODE_KIND_SYMLINK
-src/interrupts/pic.rs:15:PIC1_COMMAND
-src/interrupts/pic.rs:16:PIC1_DATA
-src/interrupts/pic.rs:19:PIC2_COMMAND
-src/interrupts/pic.rs:20:PIC2_DATA
-src/interrupts/pic.rs:23:ICW1_INIT
-src/interrupts/pic.rs:24:ICW1_ICW4
-src/interrupts/pic.rs:27:ICW4_8086
-src/interrupts/pic.rs:30:PIC_EOI
-src/interrupts/pic.rs:33:PIC1_OFFSET
-src/interrupts/pic.rs:36:PIC2_OFFSET
-src/interrupts/pic.rs:39:TIMER_VECTOR
 src/interrupts/pit.rs:15:PIT_CHANNEL0
 src/interrupts/pit.rs:16:PIT_COMMAND
 src/interrupts/pit.rs:19:PIT_BASE_FREQUENCY

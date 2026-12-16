@@ -29,8 +29,6 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 pub mod routing;
 #[cfg(target_arch = "x86_64")]
-pub mod pic;
-#[cfg(target_arch = "x86_64")]
 pub mod pit;
 
 pub use routing::{InterruptRoutingTable, InterruptRoute, IrqNumber, InterruptContext, InterruptRoutingError};

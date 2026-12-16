@@ -56,3 +56,13 @@ src/syscalls/userspace.rs
 # ("In real implementation ... just track the state change"). Found by
 # the 2026-12-15 pre-review cleanup survey.
 src/platform/mod.rs
+
+# src/interrupts/pic.rs: a legacy 8259 PIC (Programmable Interrupt
+# Controller) driver from the first commit (6a6d512): init remapped the
+# PICs to vectors 32-47 and unmasked the timer line; send_eoi
+# acknowledged an IRQ. Nothing named the module. The kernel delivers
+# every hardware interrupt through the Local APIC, and
+# src/arch/x86_64/apic.rs disable_pic() remaps the 8259 to 0xF0-0xFF
+# and masks it at boot. The file held 11 entries of the assumptions
+# baseline. Found by the 2026-12-15 pre-review cleanup survey.
+src/interrupts/pic.rs
