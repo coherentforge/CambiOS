@@ -8,9 +8,6 @@
 //! `GuiBackend` adapter. Replaces the serial shell as the primary
 //! user-facing surface.
 //!
-//! See `[plan](../../../.claude/plans/hi-let-s-talk-about-scalable-sketch.md)`
-//! § "Revision: Terminal-in-Window (GUI-primary UX)" for the design.
-//!
 //! ## Modules
 //!
 //! - [`encoder`] — pure `InputEvent` → ANSI byte encoder. Host-tested

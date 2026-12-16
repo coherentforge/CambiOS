@@ -11,7 +11,6 @@ license = "AGPL-3.0-or-later"
 cambios-libsys = { path = "../libsys" }
 cambios-libterm = { path = "../libterm" }
 cambios-libgui = { path = "../libgui" }
-cambios-libgui-proto = { path = "../libgui-proto" }
 cambios-libinput-proto = { path = "../libinput-proto" }
 cambios-style = { path = "../cambios-style" }
 cambios-libsys-rt = { path = "../libsys-rt", features = ["heap"] }

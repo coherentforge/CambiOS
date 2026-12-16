@@ -65,7 +65,6 @@ name = "cambios-terminal-window"
 version = "0.1.0"
 dependencies = [
  "cambios-libgui",
- "cambios-libgui-proto",
  "cambios-libinput-proto",
  "cambios-libsys",
  "cambios-libsys-rt",
