@@ -30,7 +30,8 @@ const ELF_MACHINE_EXPECTED: u16 = 0xF3; // EM_RISCV
 )))]
 const ELF_MACHINE_EXPECTED: u16 = 0x00; // unknown — will reject all ELFs
 
-/// Public re-export for `build_boot_elf()` to use.
+/// The `e_machine` value this build accepts, for code that builds an ELF
+/// header to feed the parser: the loader's tests and `verification/elf-proofs`.
 pub const ELF_MACHINE_CURRENT: u16 = ELF_MACHINE_EXPECTED;
 
 /// Errors that can occur during ELF parsing
@@ -107,16 +108,10 @@ pub struct Elf64ProgramHeader {
     pub p_align: u64,            // Alignment
 }
 
-/// Program header segment types
+/// Program header segment types. The loader maps `PT_LOAD` segments and
+/// reads no other type.
 pub mod phdr_type {
-    pub const PT_NULL: u32 = 0;
     pub const PT_LOAD: u32 = 1;
-    pub const PT_DYNAMIC: u32 = 2;
-    pub const PT_INTERP: u32 = 3;
-    pub const PT_NOTE: u32 = 4;
-    pub const PT_SHLIB: u32 = 5;
-    pub const PT_PHDR: u32 = 6;
-    pub const PT_TLS: u32 = 7;
 }
 
 /// Program header flags
@@ -341,11 +336,4 @@ pub fn collect_load_segments(
     }
 
     Ok((segments, count))
-}
-
-/// Verify ELF integrity
-pub fn verify_binary(binary: &[u8]) -> Result<(), ElfError> {
-    let _header = parse_header(binary)?;
-    let _analysis = analyze_binary(binary)?;
-    Ok(())
 }

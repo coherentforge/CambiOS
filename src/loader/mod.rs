@@ -19,7 +19,6 @@ use elf::{ElfBinary, ElfError, SegmentLoad};
 
 extern crate alloc;
 use alloc::alloc::{alloc, Layout};
-use core::mem::size_of;
 
 // ============================================================================
 // Constants
@@ -314,9 +313,6 @@ pub const SIGNATURE_TRAILER_V1_ED25519_SIZE: usize = 64 + SIGNATURE_TRAILER_HEAD
 /// Backward-compat alias for tests that emit v1 Ed25519 trailers.
 /// New code should construct trailers via the (version, algo) bytes directly.
 pub const SIGNATURE_TRAILER_MAGIC: &[u8; 8] = b"ARCSIG\x01\x00";
-/// Backward-compat alias. Equal to `SIGNATURE_TRAILER_V1_ED25519_SIZE`; kept
-/// because existing tests use the legacy constant name.
-pub const SIGNATURE_TRAILER_SIZE: usize = SIGNATURE_TRAILER_V1_ED25519_SIZE;
 
 /// Result of inspecting an ELF binary for an `ARCSIG` signature trailer.
 #[derive(Debug, Clone, Copy)]
@@ -1070,86 +1066,6 @@ fn place_at_slot(
         page_table_root: built.page_table_root,
         entry_point: built.entry_point,
     })
-}
-
-// ============================================================================
-// ELF construction from raw code
-// ============================================================================
-
-/// Construct a minimal valid ELF64 binary from raw machine code bytes.
-///
-/// Creates a single PT_LOAD segment (RX) at the given virtual address.
-/// Used during boot to wrap inline assembly into an ELF for the loader pipeline.
-///
-/// The resulting ELF passes `DefaultVerifier`: entry is within the segment,
-/// segment is in user space, and it's read-execute only (no W^X violation).
-pub fn build_boot_elf(code: &[u8], entry_vaddr: u64) -> alloc::vec::Vec<u8> {
-    use elf::{Elf64Header, Elf64ProgramHeader, phdr_type, phdr_flags};
-
-    let ehdr_size = size_of::<Elf64Header>();
-    let phdr_size = size_of::<Elf64ProgramHeader>();
-    let headers_size = ehdr_size + phdr_size;
-
-    let mut binary = alloc::vec![0u8; headers_size];
-
-    // Append the raw code bytes after headers
-    binary.extend_from_slice(code);
-
-    // Build the single LOAD program header
-    let phdr = Elf64ProgramHeader {
-        p_type: phdr_type::PT_LOAD,
-        p_flags: phdr_flags::PF_R | phdr_flags::PF_X,
-        p_offset: headers_size as u64,
-        p_vaddr: entry_vaddr,
-        p_paddr: entry_vaddr,
-        p_filesz: code.len() as u64,
-        p_memsz: code.len() as u64,
-        p_align: 0x1000,
-    };
-
-    // Build ELF header
-    let header = Elf64Header {
-        magic: *b"\x7fELF",
-        class: 2,  // 64-bit
-        data: 1,   // little-endian
-        version: 1,
-        os_abi: 0,
-        abi_version: 0,
-        _padding: [0; 7],
-        e_type: 2,  // ET_EXEC
-        e_machine: elf::ELF_MACHINE_CURRENT,
-        e_version: 1,
-        e_entry: entry_vaddr,
-        e_phoff: ehdr_size as u64,
-        e_shoff: 0,
-        e_flags: 0,
-        e_ehsize: ehdr_size as u16,
-        e_phentsize: phdr_size as u16,
-        e_phnum: 1,
-        e_shentsize: 0,
-        e_shnum: 0,
-        e_shstrndx: 0,
-    };
-
-    // SAFETY: Elf64Header is repr(C), POD. Reinterpreting as bytes is valid.
-    let header_bytes = unsafe {
-        core::slice::from_raw_parts(
-            &header as *const Elf64Header as *const u8,
-            ehdr_size,
-        )
-    };
-    binary[..ehdr_size].copy_from_slice(header_bytes);
-
-    // SAFETY: Elf64ProgramHeader is repr(C), POD. Reinterpreting as bytes is valid.
-    let phdr_bytes = unsafe {
-        core::slice::from_raw_parts(
-            &phdr as *const Elf64ProgramHeader as *const u8,
-            phdr_size,
-        )
-    };
-    binary[ehdr_size..ehdr_size + phdr_size].copy_from_slice(phdr_bytes);
-
-    binary
 }
 
 // ============================================================================
