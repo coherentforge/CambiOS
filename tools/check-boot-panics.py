@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2024-2026 Jason Ricca
 """
-check-boot-panics: enforce ADR-021 Phase C — no `.expect()` /
-`panic!()` / `unimplemented!()` / `todo!()` in kernel boot-path
-init code.
+check-boot-panics: enforce ADR-021 Phase C: no `.expect()` /
+`.unwrap()` / `panic!()` / `unimplemented!()` / `todo!()` in kernel
+boot-path init code.
 
 Phases 021.B.1 – 021.B.3 migrated the eleven boot-path
 panic/expect sites identified in ADR-021 to typed
@@ -14,6 +14,9 @@ one from appearing in the same scope without an exemption.
 Scope: curated list of files that make up the boot init surface:
   - src/boot/**/*.rs               — boot-protocol adapters,
                                      BootInfo abstraction, initrd.
+  - src/microkernel/main.rs        — kmain, the init sequence it
+                                     threads BootError through, and the
+                                     per-arch entry points.
   - src/interrupts/mod.rs          — IDT / APIC / I/O APIC init.
   - src/arch/x86_64/apic.rs        — APIC enable + calibration.
   - src/arch/aarch64/{timer,gic}.rs — ARM timer + GIC init.
@@ -24,12 +27,15 @@ explicitly out of scope; kernel-mode fault recovery is deferred
 per ADR-019.
 
 Patterns flagged (case-sensitive):
-  `.expect(`, `panic!(`, `unimplemented!(`, `todo!(`
+  `.expect(`, `.unwrap(`, `panic!(`, `unimplemented!(`, `todo!(`
 
 Skips:
   - `#[cfg(test)]` / `mod tests` blocks (brace-depth walker).
   - `// BOOT_PANIC_OK:` exemption comment within 3 lines
-    (above or on the same line).
+    (above or on the same line). An `.unwrap()` that cannot fail
+    (ADR-021 § Scope Boundary: a fixed-length slice converted to an
+    array) takes one, with its reason; so does a `panic!` the compiler
+    evaluates, in a `const` item's initializer.
 
 Baseline exemptions live in `tools/check-boot-panics-baseline.txt`
 — one record per line in `path:line:pattern` form. Today the
@@ -51,6 +57,7 @@ BASELINE_PATH = ROOT / "tools" / "check-boot-panics-baseline.txt"
 
 PATTERNS = [
     ("expect", re.compile(r"\.expect\s*\(")),
+    ("unwrap", re.compile(r"\.unwrap\s*\(")),
     ("panic", re.compile(r"\bpanic!\s*\(")),
     ("unimplemented", re.compile(r"\bunimplemented!\s*\(")),
     ("todo", re.compile(r"\btodo!\s*\(")),
@@ -61,6 +68,7 @@ EXEMPT_MARKER = re.compile(r"BOOT_PANIC_OK:")
 # Curated scope. Directories recurse *.rs; individual files scan as-is.
 SCAN_PATHS = [
     ("dir", "src/boot"),
+    ("file", "src/microkernel/main.rs"),
     ("file", "src/interrupts/mod.rs"),
     ("file", "src/arch/x86_64/apic.rs"),
     ("file", "src/arch/aarch64/timer.rs"),

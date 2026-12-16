@@ -261,7 +261,7 @@ The verification target unlocked: a Hoare-style proof of the boot sequence of th
 
 Each commit is independently revertable. Each lands under the tri-arch gate.
 
-**Phase 021.C — Remove the compatibility surface.** Verify no boot-path `.expect` / `panic!` remains (outside of explicitly out-of-scope sites documented above). Add a targeted grep-based self-test to the Makefile or CI that fails if a new `.expect` or `panic!` appears in `src/boot/`, `src/interrupts/mod.rs`, or arch init modules without an exemption comment.
+**Phase 021.C — Remove the compatibility surface.** Verify no boot-path `.expect` / `panic!` remains (outside of explicitly out-of-scope sites documented above). `make check-boot-panics` (`tools/check-boot-panics.py`, run by CI) fails when `.expect(`, `.unwrap(`, `panic!(`, `unimplemented!(` or `todo!(` appears in `src/boot/`, `src/microkernel/main.rs`, `src/interrupts/mod.rs` or the arch init modules, outside test code, without a `// BOOT_PANIC_OK: <reason>` comment on its line or within the three lines above. An infallible-by-construction `.unwrap()` (§ Scope Boundary) takes that comment with its reason, and so does a `panic!` in a `const` item's initializer, which the compiler evaluates: it fails the build, never a boot.
 
 Each phase is independently useful. 021.A unblocks 020-style adoption patterns for future work; 021.B lands the eleven migrations; 021.C prevents regression.
 
@@ -275,15 +275,27 @@ If a boot failure happens before serial is initialized (e.g., a Limine response 
 
 `map_err(|_| BootError::ApicInitFailed)` discards the underlying error's context. An optional `source` field on `BootError` variants would preserve it (`BootError::ApicInitFailed(ApicError)`). Not needed for v1 because the operator's question on boot failure is almost always "what subsystem, what category" — which the flat enum already answers. **Revisit when:** a boot-failure investigation asks a question the top-level variant cannot answer.
 
-### Lint against `.expect` / `panic!` in init paths
-
-A grep-based `make check-boot-panics` lint that enforces "no `.expect` / `panic!` in `src/boot/`, `src/interrupts/mod.rs:init`, or arch timer/apic/plic init functions" would make regressions mechanical to catch. Parallels `make check-assumptions` and `make check-deferrals`. **Revisit when:** Phase 021.C lands and a regression appears — that is the signal that the discipline needs tooling, not just convention.
-
 ### Assertion policy across the kernel
 
 `assert!` sites in kernel code are currently un-inventoried. Some express preconditions (fine), some are stand-ins for typed errors (should convert). A separate ADR could set a policy: "assertions express preconditions; typed errors express operational failures; `debug_assert!` expresses invariants we want to check in dev but trust in release." **Revisit when:** an `assert!` fires in production (real signal that the distinction was unclear) or a new subsystem adds several assertions of ambiguous intent during review.
 
 ## Divergence
+
+### 2026-12-16 — The boot-panic lint covers `src/microkernel/main.rs` and `.unwrap(`
+
+**What changed.** `make check-boot-panics`, built with Phase 021.C in 87d4b1f, scanned `src/boot/`, `src/interrupts/mod.rs` and seven arch init files for `.expect(`, `panic!(`, `unimplemented!(` and `todo!(`. It now also scans `src/microkernel/main.rs`, which holds `kmain`, the init sequence that threads `BootError`, and the site Phase B3 migrated (the PLIC init), and it flags `.unwrap(`. The § Migration Path paragraph for Phase 021.C names the lint, its scope and its exemption comment, and the § Open Problems entry that deferred the lint is removed, since the lint exists. The only hits the wider scope found were five `panic!` calls inside the `const fn` parsers of `bootstrap_pubkey.bin`; the parser now returns a `Result`, and the one `panic!` left is in the initializer of the `const` item that calls it, with an exemption comment.
+
+**Trigger.** An outside review of the Makefile and its gates (2026-12-15) noted that the lint did not scan `main.rs` or look for `.unwrap(`.
+
+Prior wording of the Phase 021.C paragraph:
+
+> **Phase 021.C — Remove the compatibility surface.** Verify no boot-path `.expect` / `panic!` remains (outside of explicitly out-of-scope sites documented above). Add a targeted grep-based self-test to the Makefile or CI that fails if a new `.expect` or `panic!` appears in `src/boot/`, `src/interrupts/mod.rs`, or arch init modules without an exemption comment.
+
+Prior wording of the removed § Open Problems entry:
+
+> ### Lint against `.expect` / `panic!` in init paths
+>
+> A grep-based `make check-boot-panics` lint that enforces "no `.expect` / `panic!` in `src/boot/`, `src/interrupts/mod.rs:init`, or arch timer/apic/plic init functions" would make regressions mechanical to catch. Parallels `make check-assumptions` and `make check-deferrals`. **Revisit when:** Phase 021.C lands and a regression appears — that is the signal that the discipline needs tooling, not just convention.
 
 ### 2026-12-15 — The § 2 `kmain_init` sketch no longer calls `memory::init`
 

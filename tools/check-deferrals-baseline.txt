@@ -94,9 +94,9 @@ src/lib.rs:1328:deferred
 src/lib.rs:1336:deferred
 src/microkernel/main.rs:1067:for-now
 src/microkernel/main.rs:1173:for-now
-src/microkernel/main.rs:2236:deferred
-src/microkernel/main.rs:2265:deferred
-src/microkernel/main.rs:2644:for-now
+src/microkernel/main.rs:2294:deferred
+src/microkernel/main.rs:2323:deferred
+src/microkernel/main.rs:2702:for-now
 src/process.rs:1310:deferred
 src/process.rs:1311:deferred
 src/reaper.rs:4:deferred

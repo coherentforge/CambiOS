@@ -2139,9 +2139,9 @@ fn capability_manager_init() {
 /// machine or a YubiKey (the Makefile's `SIGN_MODE`). Runtime object
 /// signing is delegated to user-space services with their own keys.
 ///
-/// File format: CKEY v1 (see [ADR-025](../../docs/adr/025-principal-as-aid.md)).
-/// Header is parsed at compile time via `parse_bootstrap_pubkey_v1`; mismatched
-/// magic / version / algo fails the build rather than producing a confused
+/// File format: CKEY v1 ([`CkeyV1`]). The compiler parses the file with
+/// [`parse_ckey_v1`] while it builds the kernel; a wrong length, magic,
+/// version or algorithm fails the build rather than producing a confused
 /// trust root.
 fn bootstrap_identity_init() {
     use cambios_core::ipc::Principal;
@@ -2154,11 +2154,14 @@ fn bootstrap_identity_init() {
     // that lacks it and names the make target.
     const BOOTSTRAP_PUBKEY_FILE: &[u8] =
         include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/bootstrap_pubkey.bin"));
-    const BOOTSTRAP_PUBKEY: [u8; 32] = parse_bootstrap_pubkey_v1(BOOTSTRAP_PUBKEY_FILE);
-    const BOOTSTRAP_AID_PREFIX: [u8; 2] =
-        parse_bootstrap_aid_prefix_v1(BOOTSTRAP_PUBKEY_FILE);
+    const BOOTSTRAP_KEY: CkeyV1 = match parse_ckey_v1(BOOTSTRAP_PUBKEY_FILE) {
+        Ok(parsed) => parsed,
+        // BOOT_PANIC_OK: a const item, so the compiler evaluates this arm;
+        // a malformed key file fails the build and never reaches a boot.
+        Err(err) => panic!("{}", err.message()),
+    };
 
-    let bootstrap = Principal::from_aid(BOOTSTRAP_PUBKEY);
+    let bootstrap = Principal::from_aid(BOOTSTRAP_KEY.key);
 
     // Store globally as the signature-verification anchor (ELFs, manifest,
     // volume header). No secret key is stored.
@@ -2178,36 +2181,72 @@ fn bootstrap_identity_init() {
     println!("✓ Bootstrap identity bound (compiled-in public key)");
     println!(
         "  Principal: {} (AID prefix: {:02x}{:02x})",
-        bootstrap, BOOTSTRAP_AID_PREFIX[0], BOOTSTRAP_AID_PREFIX[1]
+        bootstrap, BOOTSTRAP_KEY.aid_prefix[0], BOOTSTRAP_KEY.aid_prefix[1]
     );
 }
 
-/// Parse the v1 CKEY-format bootstrap pubkey file at compile time, returning
-/// the 32-byte Ed25519 public key. Fails the build via const-eval `panic!` if
-/// the magic, version, or algo bytes do not match expectations.
+/// A CKEY v1 Ed25519 public-key file, parsed: what `bootstrap_pubkey.bin`
+/// holds.
 ///
 /// File layout (40 bytes, see [ADR-025](../../docs/adr/025-principal-as-aid.md)):
 /// `[magic:4 = "CKEY"][version:1 = 0x01][algo:1 = 0x00 (Ed25519)]
 ///  [aid_prefix:2 = blake3(key)[..2]][key:32]`
-const fn parse_bootstrap_pubkey_v1(raw: &[u8]) -> [u8; 32] {
+struct CkeyV1 {
+    /// The Ed25519 public key.
+    key: [u8; 32],
+    /// `blake3(key)[..2]` as the file records it. Informational only, for
+    /// boot-log fingerprinting and future KERI key-id lookup: the kernel
+    /// does not check it against the key. `gen-bootstrap-key` and `sign-elf`
+    /// write it.
+    aid_prefix: [u8; 2],
+}
+
+/// Why a key file is not a CKEY v1 Ed25519 file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CkeyV1Error {
+    /// The file is not 40 bytes.
+    Length,
+    /// The first four bytes are not `CKEY`.
+    Magic,
+    /// The version byte is not 1.
+    Version,
+    /// The algorithm byte is not Ed25519's.
+    Algorithm,
+}
+
+impl CkeyV1Error {
+    /// The message a kernel build that compiled in a bad file fails with.
+    const fn message(self) -> &'static str {
+        match self {
+            CkeyV1Error::Length => "bootstrap_pubkey.bin: expected 40 bytes (CKEY v1 \
+                Ed25519). Run `make bootstrap-key` to write it again.",
+            CkeyV1Error::Magic => "bootstrap_pubkey.bin: magic bytes are not 'CKEY'; \
+                the file is not a v1 CKEY public key. See \
+                docs/adr/025-principal-as-aid.md.",
+            CkeyV1Error::Version => "bootstrap_pubkey.bin: version byte != 1; the \
+                kernel only knows CKEY v1.",
+            CkeyV1Error::Algorithm => "bootstrap_pubkey.bin: algo byte != 0; the kernel \
+                only knows Ed25519. ML-DSA-65 (algo=1) is reserved for future \
+                post-quantum support; not yet implemented.",
+        }
+    }
+}
+
+/// Parse a CKEY v1 Ed25519 key file. Pure: the kernel calls it only in the
+/// initializer of a `const` item, which the compiler evaluates.
+const fn parse_ckey_v1(raw: &[u8]) -> Result<CkeyV1, CkeyV1Error> {
     // ARCHITECTURAL: 40-byte file = 8-byte CKEY v1 header + 32-byte Ed25519 key.
     if raw.len() != 40 {
-        panic!("bootstrap_pubkey.bin: expected 40 bytes (CKEY v1 Ed25519). \
-                Run `sign-elf --rewrap-pubkey bootstrap_pubkey.bin` to migrate \
-                from the legacy 32-byte raw format.");
+        return Err(CkeyV1Error::Length);
     }
     if !(raw[0] == b'C' && raw[1] == b'K' && raw[2] == b'E' && raw[3] == b'Y') {
-        panic!("bootstrap_pubkey.bin: magic bytes are not 'CKEY' — file is not \
-                a v1 CKEY pubkey. See docs/adr/025-principal-as-aid.md.");
+        return Err(CkeyV1Error::Magic);
     }
     if raw[4] != 1 {
-        panic!("bootstrap_pubkey.bin: version byte != 1 — kernel only knows \
-                CKEY v1.");
+        return Err(CkeyV1Error::Version);
     }
-    if raw[5] != 0 {
-        panic!("bootstrap_pubkey.bin: algo byte != 0 — kernel only knows \
-                Ed25519. ML-DSA-65 (algo=1) is reserved for future \
-                post-quantum support; not yet implemented.");
+    if raw[5] != cambios_core::crypto::SignatureAlgo::Ed25519 as u8 {
+        return Err(CkeyV1Error::Algorithm);
     }
     let mut key = [0u8; 32];
     let mut i = 0;
@@ -2215,19 +2254,38 @@ const fn parse_bootstrap_pubkey_v1(raw: &[u8]) -> [u8; 32] {
         key[i] = raw[8 + i];
         i += 1;
     }
-    key
+    Ok(CkeyV1 { key, aid_prefix: [raw[6], raw[7]] })
 }
 
-/// Extract the 2-byte AID prefix `blake3(key)[..2]` recorded in the CKEY v1
-/// header. Informational only — used for boot-log fingerprinting and future
-/// KERI key-id lookup. The kernel does not verify the prefix matches the key
-/// at runtime; `sign-elf` is the source of truth for prefix correctness.
-const fn parse_bootstrap_aid_prefix_v1(raw: &[u8]) -> [u8; 2] {
-    if raw.len() != 40 {
-        panic!("bootstrap_pubkey.bin: expected 40 bytes (CKEY v1 Ed25519).");
-    }
-    [raw[6], raw[7]]
-}
+// The parser's answers, checked by the compiler on every kernel build: a
+// well-formed file yields its key and prefix, and each malformed field is
+// refused with its own error.
+const _: () = {
+    let mut good = [0u8; 40];
+    good[0] = b'C';
+    good[1] = b'K';
+    good[2] = b'E';
+    good[3] = b'Y';
+    good[4] = 1;
+    good[6] = 0xa1;
+    good[7] = 0xa2;
+    good[8] = 0xb1;
+    good[39] = 0xb2;
+    assert!(matches!(
+        parse_ckey_v1(&good),
+        Ok(CkeyV1 { key, aid_prefix: [0xa1, 0xa2] }) if key[0] == 0xb1 && key[31] == 0xb2
+    ));
+    assert!(matches!(parse_ckey_v1(good.split_at(39).0), Err(CkeyV1Error::Length)));
+    let mut bad = good;
+    bad[3] = b'X';
+    assert!(matches!(parse_ckey_v1(&bad), Err(CkeyV1Error::Magic)));
+    bad = good;
+    bad[4] = 2;
+    assert!(matches!(parse_ckey_v1(&bad), Err(CkeyV1Error::Version)));
+    bad = good;
+    bad[5] = 1;
+    assert!(matches!(parse_ckey_v1(&bad), Err(CkeyV1Error::Algorithm)));
+};
 
 /// Initialize the object store. Wires the disk-backed `LazyDiskStore`
 /// so objects persist across reboots. The handshake with
