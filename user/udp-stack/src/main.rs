@@ -903,58 +903,6 @@ fn handle_dhcp_send(our_mac: &[u8; 6], data: &[u8], resp: &mut [u8]) -> usize {
 }
 
 // ============================================================================
-// Printing helpers (kept for future diagnostic use; currently silenced per
-// the "chat on fail only" policy — see services cleanup, Phase 3.4b).
-// ============================================================================
-
-#[allow(dead_code)]
-fn print_u64(mut val: u64) {
-    if val == 0 {
-        sys::print(b"0");
-        return;
-    }
-    let mut buf = [0u8; 20];
-    let mut i = 20;
-    while val > 0 {
-        i -= 1;
-        buf[i] = b'0' + (val % 10) as u8;
-        val /= 10;
-    }
-    sys::print(&buf[i..]);
-}
-
-#[allow(dead_code)]
-fn print_padded_u8(val: u8) {
-    let buf = [b'0' + val / 10, b'0' + val % 10];
-    sys::print(&buf);
-}
-
-#[allow(dead_code)]
-fn print_ip(ip: &[u8; 4]) {
-    for i in 0..4 {
-        print_u64(ip[i] as u64);
-        if i < 3 {
-            sys::print(b".");
-        }
-    }
-}
-
-#[allow(dead_code)]
-fn print_mac(mac: &[u8; 6]) {
-    let mut buf = [0u8; 17];
-    for i in 0..6 {
-        let hi = mac[i] >> 4;
-        let lo = mac[i] & 0xF;
-        buf[i * 3] = if hi < 10 { b'0' + hi } else { b'a' + hi - 10 };
-        buf[i * 3 + 1] = if lo < 10 { b'0' + lo } else { b'a' + lo - 10 };
-        if i < 5 {
-            buf[i * 3 + 2] = b':';
-        }
-    }
-    sys::print(&buf);
-}
-
-// ============================================================================
 // Entry point — _start + panic handler emitted by `service_main!`
 // (ADR-037 L0, no-endpoint form: DHCP/ARP bring-up sits between
 // registration and `ready()`, so `run` owns the ordering).

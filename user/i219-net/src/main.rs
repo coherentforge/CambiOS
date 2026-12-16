@@ -321,19 +321,6 @@ impl I219Driver {
     }
 }
 
-#[allow(dead_code)] // Kept for future diagnostic use
-fn print_mac(mac: &[u8; 6]) {
-    let mut buf = [0u8; 17];
-    for i in 0..6 {
-        let hi = mac[i] >> 4;
-        let lo = mac[i] & 0xF;
-        buf[i * 3] = if hi < 10 { b'0' + hi } else { b'a' + hi - 10 };
-        buf[i * 3 + 1] = if lo < 10 { b'0' + lo } else { b'a' + lo - 10 };
-        if i < 5 { buf[i * 3 + 2] = b':'; }
-    }
-    sys::print(&buf);
-}
-
 // ============================================================================
 // Request handlers
 // ============================================================================
