@@ -58,13 +58,13 @@ LIMINE_REPO := https://github.com/limine-bootloader/limine.git
 # The architectures are the backend directories under src/arch/.
 ARCHES := $(sort $(patsubst src/arch/%/mod.rs,%,$(wildcard src/arch/*/mod.rs)))
 
-# Per architecture: the kernel's Rust target triple, the user crates' triple,
-# make-target suffix, the user crates' linker script, and the `--target`
-# argument user crates are built with. The two triples differ on aarch64:
-# the kernel builds soft-float, so kernel code holds no FP/SIMD state
-# (ADR-041 § 1; `check-aarch64-fpsimd` checks the binary), while user crates
-# stay hard-float and may use the vector unit. x86_64 user crates pass no
-# `--target`; the repository's .cargo/config.toml default applies.
+# Per architecture: the kernel's Rust target triple, the user crates' triple
+# (every user crate build passes it as `--target`, so none depends on a
+# .cargo/config.toml default), make-target suffix, and the user crates'
+# linker script. The two triples differ on aarch64: the kernel builds
+# soft-float, so kernel code holds no FP/SIMD state (ADR-041 § 1;
+# `check-aarch64-fpsimd` checks the binary), while user crates stay
+# hard-float and may use the vector unit.
 KERNEL_TRIPLE_x86_64  := x86_64-unknown-none
 KERNEL_TRIPLE_aarch64 := aarch64-unknown-none-softfloat
 KERNEL_TRIPLE_riscv64 := riscv64gc-unknown-none-elf
@@ -77,9 +77,6 @@ SUFFIX_riscv64 := -riscv64
 USER_LINK_x86_64  := link.ld
 USER_LINK_aarch64 := link-aarch64.ld
 USER_LINK_riscv64 := link-riscv64.ld
-USER_TARGET_ARG_x86_64  :=
-USER_TARGET_ARG_aarch64 := --target $(TRIPLE_aarch64)
-USER_TARGET_ARG_riscv64 := --target $(TRIPLE_riscv64)
 
 # A backend directory with no entries above stops the build here, instead of
 # generating rules with an empty triple.
@@ -295,7 +292,7 @@ key-store-service-dev-piv:
 	@echo "=== Building Key Store service (--features dev-piv) ==="
 	cd user/key-store-service && CARGO_ENCODED_RUSTFLAGS=$$(printf '%s\x1f%s\x1f%s\x1f%s' \
 		'-Clink-arg=--script=link.ld' '-Clink-arg=-z' '-Clink-arg=noexecstack' \
-		'-Crelocation-model=static') cargo build --release --features dev-piv
+		'-Crelocation-model=static') cargo build --target $(TRIPLE_x86_64) --release --features dev-piv
 	@echo "=== Key Store service ready (dev-piv) ==="
 
 user-elf:
@@ -340,7 +337,7 @@ $(1)$$(SUFFIX_$(2)):
 	@echo "=== Building $(1) ($(2)) ==="
 	cd user/$(1) && CARGO_ENCODED_RUSTFLAGS=$$$$(printf '%s\x1f%s\x1f%s\x1f%s' \
 		'-Clink-arg=--script=$$(USER_LINK_$(2))' '-Clink-arg=-z' '-Clink-arg=noexecstack' \
-		'-Crelocation-model=static') cargo build $$(strip $$(CARGO_LOCKED) $$(USER_TARGET_ARG_$(2)) --release $$(FEATURES_$(1)_$(2)))
+		'-Crelocation-model=static') cargo build $$(strip $$(CARGO_LOCKED) --target $$(TRIPLE_$(2)) --release $$(FEATURES_$(1)_$(2)))
 	@echo "=== $(1) ($(2)) ready ==="
 endef
 $(foreach a,$(ARCHES),$(foreach c,$(CRATES_$(a)),$(eval $(call USER_CRATE_RULE,$(c),$(a)))))
