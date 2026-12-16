@@ -31,7 +31,6 @@
 //! Run with `cargo kani` from this directory.
 
 #![no_std]
-#![allow(dead_code)]
 
 // Stubs for the items `src/boot/riscv.rs` imports via `super::`.
 // Only constants referenced by the parser core are needed; populate()
@@ -45,6 +44,17 @@ pub const MAX_MEMORY_REGIONS: usize = 4;
 pub const MAX_HARTS: usize = 4;
 pub const MAX_VIRTIO_MMIO_DEVICES: usize = 4;
 
+// Not dead code: the kernel uses all of `riscv.rs`, and its riscv64
+// build checks the file for dead code. Here, outside Kani the `proofs`
+// module is compiled out and `populate()` is gated off by the
+// `fuzzing` cfg, so nothing uses the parser; under Kani the harnesses
+// reach the header and byte readers but not the tree walker
+// (`walk_dtb_slice`, `DtbFacts`, `classify_node` and the token
+// constants), whose proof, P-DTB-6, is deferred at the bottom of
+// `proofs`.
+// Revisit when: P-DTB-6 lands; the allow then becomes
+// `#[cfg_attr(not(kani), allow(dead_code))]`.
+#[allow(dead_code)]
 #[path = "../../../src/boot/riscv.rs"]
 pub mod riscv;
 
