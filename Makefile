@@ -1359,7 +1359,9 @@ img-aarch64: kernel-aarch64 init-aarch64 manifest-aarch64 $(addsuffix $(SUFFIX_a
 	mmd -i $(IMG_AARCH64) ::/boot/limine
 	mcopy -i $(IMG_AARCH64) $(LIMINE_DIR)/BOOTAA64.EFI ::/EFI/BOOT/BOOTAA64.EFI
 	mcopy -i $(IMG_AARCH64) $(KERNEL_AARCH64) ::/boot/cambios_microkernel
-	# Copy + sign AArch64 boot modules (must match limine.conf module order)
+	# Copy + sign AArch64 boot modules (the set must cover
+	# limine-aarch64.conf's module_path lines; order is not load-bearing
+	# since ADR-018 step 9).
 	rm -rf $(STAGE_DIR)/aarch64
 	mkdir -p $(STAGE_DIR)/aarch64
 	$(foreach c,$(STAGE_aarch64),cp $(ELF_$(c)_aarch64) $(STAGE_DIR)/aarch64/$(c)-signed.elf$(NL))
@@ -1441,22 +1443,11 @@ kernel-riscv64: bootstrap-key
 # /chosen walker). Produces $(INITRD_RISCV64) in the repo root; QEMU
 # passes this via `-initrd`.
 #
-# Deferred: terminal-window (the GUI shell host) is intentionally NOT in
-# the riscv64 initrd. It calls `GuiBackend::open()` before
-# `sys::module_ready()`, which would block indefinitely on RISC-V because
-# the riscv64 initrd ships no compositor / scanout-virtio-gpu /
-# virtio-input — the boot-module release chain would stall and `shell`
-# (downstream) would never start. The crate itself builds cleanly via
-# `terminal-window-riscv64` so `make check-all` stays green.
-# Why: HN demo target is x86_64 + aarch64 only (per plan
-# `~/.claude/plans/hi-let-s-talk-about-scalable-sketch.md` § Verification:
-# "RISC-V GUI parity is post-HN").
-# Revisit when: compositor + scanout-virtio-gpu + virtio-input are
-# shipping in the riscv64 initrd (i.e., when GUI parity for riscv64
-# becomes a goal). At that point: add terminal-window-riscv64 to the
-# img-riscv64 deps, copy + sign + --module here, and pick the right
-# slot in BOOT_MODULE_ORDER (between compositor's last GUI dep and
-# shell, mirroring x86_64).
+# The display stack and the apps that need it (terminal-window among them)
+# build for riscv64 but are not in this initrd: UNSTAGED_riscv64, near the
+# top of this file, gives the reason and the trigger. Staging them means
+# moving them to STAGE_riscv64 and adding riscv64 to their manifest.toml
+# rows.
 img-riscv64: init-riscv64 manifest-riscv64 $(addsuffix $(SUFFIX_riscv64),$(STAGE_riscv64)) sign-tool mkinitrd
 	@echo "=== Building RISC-V initrd (signing mode: $(SIGN_MODE)) ==="
 	rm -rf initrd_root_riscv64
@@ -1469,10 +1460,8 @@ img-riscv64: init-riscv64 manifest-riscv64 $(addsuffix $(SUFFIX_riscv64),$(STAGE
 	$(foreach c,$(STAGE_riscv64),cp $(ELF_$(c)_riscv64) initrd_root_riscv64/$(c).elf$(NL))
 	$(SIGN_ELF) $(SIGN_FLAGS) initrd_root_riscv64/init.elf
 	$(foreach c,$(STAGE_riscv64),$(SIGN_ELF) $(SIGN_FLAGS) initrd_root_riscv64/$(c).elf$(NL))
-	# Module order matches limine.conf on x86_64/aarch64 — the kernel's
-	# BOOT_MODULE_ORDER release chain is positional, so the service
-	# roster must be identical across arches (future ADR-018 manifest
-	# will make this explicit).
+	# Order is not load-bearing since ADR-018 step 9: init spawns what
+	# the manifest names, and the kernel finds each module by name.
 	$(MKINITRD) --out $(INITRD_RISCV64) \
 		--module manifest.bin=manifest-riscv64.bin \
 		--module init=initrd_root_riscv64/init.elf \
