@@ -14,24 +14,14 @@ pub const VIRTIO_BLK_DEVICE_ID_LEGACY: u16 = 0x1001;
 /// Virtio-blk modern device ID (virtio 1.0+).
 pub const VIRTIO_BLK_DEVICE_ID_MODERN: u16 = 0x1042;
 
-/// Parsed PCI device info from the `DeviceInfo` syscall. The `class` /
-/// `subclass` / `bus` / `device` / `function` fields are kept for diagnostic
-/// logging even when not read by the current code path.
-#[allow(dead_code)]
+/// The parts of the `DeviceInfo` syscall's descriptor this driver uses.
 pub struct PciDeviceInfo {
     pub vendor_id: u16,
     pub device_id: u16,
-    pub class: u8,
-    pub subclass: u8,
-    pub bus: u8,
-    pub device: u8,
-    pub function: u8,
     pub bars: [BarInfo; 6],
 }
 
-/// A single BAR entry. `size` and `is_io` are retained for future-use
-/// diagnostics (MMIO sizing, BAR classification).
-#[allow(dead_code)]
+/// A single BAR entry, as the `DeviceInfo` descriptor reports it.
 #[derive(Clone, Copy, Default)]
 pub struct BarInfo {
     pub addr: u64,
@@ -69,11 +59,6 @@ impl PciDeviceInfo {
         Some(PciDeviceInfo {
             vendor_id,
             device_id,
-            class: buf[4],
-            subclass: buf[5],
-            bus: buf[6],
-            device: buf[7],
-            function: buf[8],
             bars,
         })
     }

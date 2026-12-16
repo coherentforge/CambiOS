@@ -45,6 +45,7 @@ const CC_DEVICE_FEATURE_SELECT: usize = 0x00;
 const CC_DEVICE_FEATURE: usize = 0x04;
 const CC_DRIVER_FEATURE_SELECT: usize = 0x08;
 const CC_DRIVER_FEATURE: usize = 0x0C;
+#[allow(dead_code)]
 const CC_NUM_QUEUES: usize = 0x12;
 const CC_DEVICE_STATUS: usize = 0x14;
 const CC_QUEUE_SELECT: usize = 0x16;
@@ -170,8 +171,6 @@ impl ModernPciTransport {
         self.write32(CC_DRIVER_FEATURE, (f >> 32) as u32);
     }
 
-    #[allow(dead_code)]
-    pub fn num_queues(&self) -> u16 { self.read16(CC_NUM_QUEUES) }
     pub fn select_queue(&self, q: u16) { self.write16(CC_QUEUE_SELECT, q); }
     pub fn queue_size(&self) -> u16 { self.read16(CC_QUEUE_SIZE) }
     pub fn set_queue_size(&self, size: u16) { self.write16(CC_QUEUE_SIZE, size); }
