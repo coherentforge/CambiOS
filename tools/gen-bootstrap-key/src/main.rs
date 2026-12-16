@@ -16,9 +16,9 @@
 //!    when key-store-service is built with `--features dev-piv`.
 //!
 //! Both outputs are gitignored. The seed at
-//! `tools/gen-dev-piv-keys/.dev-seed.bin` is also gitignored. The tool is
+//! `tools/gen-bootstrap-key/.dev-seed.bin` is also gitignored. The tool is
 //! idempotent: same seed → byte-identical derived files. Fresh-clone
-//! developers run `make gen-dev-piv-keys` once before `make iso`-ish flows
+//! developers run `make gen-bootstrap-key` once before `make iso`-ish flows
 //! that need `--features dev-piv`.
 //!
 //! ## DPIV v1 secret file format (168 bytes)
@@ -96,7 +96,7 @@ fn print_usage(prog: &str) {
 }
 
 fn workspace_root() -> PathBuf {
-    // The tool lives at <workspace>/tools/gen-dev-piv-keys/. CARGO_MANIFEST_DIR
+    // The tool lives at <workspace>/tools/gen-bootstrap-key/. CARGO_MANIFEST_DIR
     // at build time would point there. At runtime (especially when invoked via
     // `cargo run`), env vars are not guaranteed — use CWD-walk as the
     // authoritative method. Walks up looking for `Cargo.lock` + `tools/`.
@@ -251,7 +251,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 fn main() {
     let argv: Vec<String> = env::args().collect();
-    let prog = argv.first().cloned().unwrap_or_else(|| "gen-dev-piv-keys".to_string());
+    let prog = argv.first().cloned().unwrap_or_else(|| "gen-bootstrap-key".to_string());
 
     let mut force = false;
     let mut print_only = false;
@@ -284,7 +284,7 @@ fn main() {
     let workspace = workspace_override.unwrap_or_else(workspace_root);
     let seed_path = workspace
         .join("tools")
-        .join("gen-dev-piv-keys")
+        .join("gen-bootstrap-key")
         .join(SEED_FILE);
     let pubkey_path = workspace.join(DEV_BOOTSTRAP_PUBKEY_FILE);
     let secret_path = workspace.join(KEY_STORE_SERVICE_DIR).join(DEV_PIV_SECRET_FILE);

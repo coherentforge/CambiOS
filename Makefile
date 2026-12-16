@@ -169,7 +169,7 @@ USER_LD  := user/user.ld
 # Host triples: detected, not assumed.
 #
 # HOST_TARGET: the triple the host tools (sign-elf, build-manifest,
-# mkinitrd, gen-dev-piv-keys, format-volume, bake-font) are built for.
+# mkinitrd, gen-bootstrap-key, format-volume, bake-font) are built for.
 # They are native binaries. Each tool crate's .cargo/config.toml replaces
 # the parent's bare-metal default with `host-tuple`, and the rules below
 # pass the triple explicitly so the output path is known. It is read from
@@ -227,14 +227,14 @@ BUILD_MANIFEST = $(BUILD_MANIFEST_DIR)/target/$(HOST_TARGET)/release/build-manif
 # persistent per-developer seed; writes dev_bootstrap_pubkey.bin (consumed by
 # the kernel under --features dev-piv) and user/key-store-service/
 # dev_piv_secret.bin (consumed by SwPivBackend under --features dev-piv).
-GEN_DEV_PIV_DIR := tools/gen-dev-piv-keys
-GEN_DEV_PIV = $(GEN_DEV_PIV_DIR)/target/$(HOST_TARGET)/release/gen-dev-piv-keys
+GEN_BOOTSTRAP_KEY_DIR := tools/gen-bootstrap-key
+GEN_BOOTSTRAP_KEY = $(GEN_BOOTSTRAP_KEY_DIR)/target/$(HOST_TARGET)/release/gen-bootstrap-key
 DEV_BOOTSTRAP_PUBKEY := dev_bootstrap_pubkey.bin
 DEV_PIV_SECRET := user/key-store-service/dev_piv_secret.bin
 
 # Format-volume host tool (stream A A-v.e). Writes a fresh signed
 # ADR-032 § 4 volume header to a raw disk image file using the
-# DPIV bundle gen-dev-piv-keys produced. Sibling to sign-elf.
+# DPIV bundle gen-bootstrap-key produced. Sibling to sign-elf.
 FORMAT_VOLUME_DIR := tools/format-volume
 FORMAT_VOLUME = $(FORMAT_VOLUME_DIR)/target/$(HOST_TARGET)/release/format-volume
 
@@ -250,7 +250,7 @@ ifeq ($(SIGN_MODE),seed)
 else ifeq ($(SIGN_MODE),dev-piv)
   # Sign ELFs with the dev-PIV slot-9C Ed25519 seed (matches the
   # bootstrap pubkey baked into a kernel built with `--features
-  # dev-piv`). Requires `make gen-dev-piv-keys` to have produced
+  # dev-piv`). Requires `make gen-bootstrap-key` to have produced
   # dev_slot_9c_seed.bin. NOTE: this is the *derived* slot-9C
   # seed (blake3(.dev-seed.bin || "cambios-dev-piv:slot-9c-
   # ed25519")), not .dev-seed.bin itself — the bootstrap pubkey
@@ -263,7 +263,7 @@ else
   SIGN_FLAGS :=
 endif
 
-.PHONY: manifest-profile all kernel iso run run-gui run-uefi test clean symbols img-x86 run-img-x86 img-usb run-img-usb usb verify-usb disk-img kernel-aarch64 img-aarch64 run-aarch64 run-aarch64-gui kernel-riscv64 img-riscv64 run-riscv64 check-all check-stable check-x86 check-clippy check-clippy-x86 check-adrs new-adr check-doc-refs update-doc-refs-baseline check-lists check-env check-elf-link check-dco install-hooks audit-taxonomy check-audit-taxonomy check-index-isolation check-deferrals update-deferrals-baseline check-fail-open update-fail-open-baseline check-sched-entries claude-preflight claude-rm sync-site sync-site-check user-elf user-elf-aarch64 sign-tool manifest manifest-headless manifest-aarch64 manifest-riscv64 mkinitrd gen-dev-piv-keys format-volume bake-font export-pubkey kernel-dev-piv key-store-service-dev-piv iso-dev-piv run-quiet-dev-piv run-regress
+.PHONY: manifest-profile all kernel iso run run-gui run-uefi test clean symbols img-x86 run-img-x86 img-usb run-img-usb usb verify-usb disk-img kernel-aarch64 img-aarch64 run-aarch64 run-aarch64-gui kernel-riscv64 img-riscv64 run-riscv64 check-all check-stable check-x86 check-clippy check-clippy-x86 check-adrs new-adr check-doc-refs update-doc-refs-baseline check-lists check-env check-elf-link check-dco install-hooks audit-taxonomy check-audit-taxonomy check-index-isolation check-deferrals update-deferrals-baseline check-fail-open update-fail-open-baseline check-sched-entries claude-preflight claude-rm sync-site sync-site-check user-elf user-elf-aarch64 sign-tool manifest manifest-headless manifest-aarch64 manifest-riscv64 mkinitrd gen-bootstrap-key format-volume bake-font export-pubkey kernel-dev-piv key-store-service-dev-piv iso-dev-piv run-quiet-dev-piv run-regress
 
 all: iso
 
@@ -279,7 +279,7 @@ kernel:
 
 # Kernel built with `--features dev-piv` — replaces the committed
 # bootstrap pubkey with the per-developer dev one from
-# tools/gen-dev-piv-keys/.dev-seed.bin. Used end-to-end by
+# tools/gen-bootstrap-key/.dev-seed.bin. Used end-to-end by
 # `run-dev-piv` for the stream A FDE unlock smoke test.
 kernel-dev-piv:
 	cargo build --target x86_64-unknown-none --release --features dev-piv
@@ -449,20 +449,20 @@ mkinitrd:
 	cd $(MKINITRD_DIR) && cargo build --release --target $(HOST_TARGET)
 	@echo "=== mkinitrd ready ==="
 
-# Builds the gen-dev-piv-keys tool (idempotent; rebuilds only on source
+# Builds the gen-bootstrap-key tool (idempotent; rebuilds only on source
 # change) and runs it. Idempotent at the file-output level: same seed →
 # byte-identical dev_bootstrap_pubkey.bin and dev_piv_secret.bin.
 # Required before any build with `--features dev-piv` enabled.
-gen-dev-piv-keys:
+gen-bootstrap-key:
 	@echo "=== Building dev-PIV keypair generator ==="
-	cd $(GEN_DEV_PIV_DIR) && cargo build --release --target $(HOST_TARGET)
+	cd $(GEN_BOOTSTRAP_KEY_DIR) && cargo build --release --target $(HOST_TARGET)
 	@echo "=== Generating dev-PIV keypair files ==="
-	$(GEN_DEV_PIV)
+	$(GEN_BOOTSTRAP_KEY)
 	@echo "=== dev-PIV keypair files ready ==="
 
 # Builds the format-volume host tool. Doesn't run it — invoke
 # directly with a disk image path (e.g.,
-# `$(FORMAT_VOLUME) disk.img`). Requires gen-dev-piv-keys to have
+# `$(FORMAT_VOLUME) disk.img`). Requires gen-bootstrap-key to have
 # run at least once (consumes user/key-store-service/dev_piv_secret.bin).
 format-volume:
 	@echo "=== Building format-volume host tool ==="
@@ -522,7 +522,7 @@ limine: $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/limine
 # (stream A FDE end-to-end). Approach: build the dev-piv variants
 # first, then re-invoke `iso` with `--assume-old` so make doesn't
 # clobber them with the default (non-dev-piv) cargo build.
-iso-dev-piv: kernel-dev-piv key-store-service-dev-piv gen-dev-piv-keys format-volume fde-mount sign-tool
+iso-dev-piv: kernel-dev-piv key-store-service-dev-piv gen-bootstrap-key format-volume fde-mount sign-tool
 	@echo "=== Re-assembling ISO with --features dev-piv binaries ==="
 	$(MAKE) --assume-old=kernel --assume-old=key-store-service SIGN_MODE=dev-piv iso
 

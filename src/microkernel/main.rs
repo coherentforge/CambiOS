@@ -2151,7 +2151,7 @@ fn bootstrap_identity_init() {
     //
     //  - --features dev-piv (dev / CI / SwPivBackend integration):
     //    dev_bootstrap_pubkey.bin — per-developer pubkey derived from a
-    //    persistent seed by `make gen-dev-piv-keys`. Pairs with
+    //    persistent seed by `make gen-bootstrap-key`. Pairs with
     //    `--features dev-piv` on `cambios-key-store-service` so the kernel's
     //    verification path agrees with `SwPivBackend`'s signing key. ADR-032
     //    Migration Path step 2; see notes/yubikey-stream-a-handoff.md.

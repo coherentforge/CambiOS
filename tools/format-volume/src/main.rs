@@ -3,7 +3,7 @@
 
 //! CambiOS FDE volume header formatter (host-side).
 //!
-//! Sibling to `tools/sign-elf/` and `tools/gen-dev-piv-keys/`.
+//! Sibling to `tools/sign-elf/` and `tools/gen-bootstrap-key/`.
 //! Writes a fresh, signed volume header to a raw disk image file
 //! per ADR-032 § 4. Stream A substage A-v.e — produces the on-disk
 //! artifact `fde-mount` (A-v.a) reads at boot.
@@ -13,7 +13,7 @@
 //! - `<disk-image>` (positional, required): path to the raw image
 //!   file to overwrite at offset 0..16384.
 //! - `--dpiv-secret <path>`: path to the 168-byte DPIV v1 bundle
-//!   produced by `gen-dev-piv-keys`. Default:
+//!   produced by `gen-bootstrap-key`. Default:
 //!   `<workspace>/user/key-store-service/dev_piv_secret.bin`.
 //! - `--master-key-hex <128hex>`: optional override for the
 //!   XTS-AES-256 master key (the concatenated `K1 || K2` per NIST
@@ -65,7 +65,7 @@ use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 
 // ============================================================================
-// DPIV v1 bundle layout (mirrors tools/gen-dev-piv-keys/src/main.rs)
+// DPIV v1 bundle layout (mirrors tools/gen-bootstrap-key/src/main.rs)
 // ============================================================================
 
 const DPIV_MAGIC: &[u8; 4] = b"DPIV";
@@ -252,7 +252,7 @@ struct DpivKeys {
 fn load_dpiv_bundle(path: &Path) -> DpivKeys {
     let bytes = fs::read(path).unwrap_or_else(|e| {
         eprintln!("error: failed to read DPIV bundle at {}: {}", path.display(), e);
-        eprintln!("hint: run `make gen-dev-piv-keys` first.");
+        eprintln!("hint: run `make gen-bootstrap-key` first.");
         process::exit(1);
     });
     if bytes.len() != DPIV_V1_SIZE {
@@ -312,7 +312,7 @@ fn build_signed_header(keys: &DpivKeys, master_key: &[u8; FDE_MASTER_KEY_LEN]) -
     // ----------------------------------------------------------------
 
     // 1. Generate ephemeral X25519 keypair via Ed25519→X25519
-    //    conversion (matches the gen-dev-piv-keys pattern).
+    //    conversion (matches the gen-bootstrap-key pattern).
     let eph_ed_seed_bytes = random_32();
     let eph_ed_keypair = ed25519_compact::KeyPair::from_seed(
         ed25519_compact::Seed::new(eph_ed_seed_bytes),

@@ -360,7 +360,7 @@ Reference that matters only inside one part of the tree is in `.claude/rules/`. 
 | [x86_64.md](.claude/rules/x86_64.md) | `src/arch/x86_64/` | Convention 6, the GDT layout, SYSCALL/SYSRET register values, the kernel stack switch |
 | [userspace.md](.claude/rules/userspace.md) | `user/`, `manifest.toml`, `cambios-manifest/`, `cambios-blk-proto/`, the two kernel files that handle the block driver's endpoints | Service endpoints whose handling does not read off the `manifest.toml` header |
 | [gui.md](.claude/rules/gui.md) | the compositor, scanout, libgui, libgui-proto, hello-window, terminal-window, libinput-proto and virtio-input crates | graphics, GUI client library and input: protocol sources, the rules that bind changes there |
-| [tools.md](.claude/rules/tools.md) | `tools/sign-elf/`, `tools/build-manifest/`, `tools/gen-dev-piv-keys/`, `tools/format-volume/`, `.githooks/`, `user/key-store-service/`, `user/fde-mount/`, `user/libsys/src/vault.rs`, `manifest.toml` | hook mechanics (what they require of a commit: Commit Cadence), standalone and dev-PIV builds, ELF signing |
+| [tools.md](.claude/rules/tools.md) | `tools/sign-elf/`, `tools/build-manifest/`, `tools/gen-bootstrap-key/`, `tools/format-volume/`, `.githooks/`, `user/key-store-service/`, `user/fde-mount/`, `user/libsys/src/vault.rs`, `manifest.toml` | hook mechanics (what they require of a commit: Commit Cadence), standalone and dev-PIV builds, ELF signing |
 | [sandbox.md](.claude/rules/sandbox.md) | `tools/sandbox/` | the `make sandbox-*` targets |
 
 ### Lock Ordering
