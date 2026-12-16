@@ -172,14 +172,11 @@ pub fn wake_task_on_cpu(task_id: TaskId) -> bool {
     let mut guard = PER_CPU_SCHEDULER[cpu].lock();  // Acquire correct CPU
     guard.as_mut()?.wake_task(task_id).is_ok()
 }
-
-pub fn block_local_task(task_id: TaskId, reason: BlockReason) -> bool {
-    let mut guard = local_scheduler().lock();  // Always the calling CPU
-    guard.as_mut()?.block_task(task_id, reason).is_ok()
-}
 ```
 
-All IPC helpers, ISR dispatch, and diagnostics use these instead of hardcoded `PER_CPU_SCHEDULER[0]`. This is what makes task migration transparent to the rest of the kernel: wake a task by ID and the infrastructure finds it.
+Wakes find the task's CPU through `TASK_CPU_MAP` instead of a hardcoded `PER_CPU_SCHEDULER[0]`. This is what makes task migration transparent to the rest of the kernel: wake a task by ID and the infrastructure finds it.
+
+Blocking needs no lookup and has no helper. A task blocks only itself, so the blocking site takes the calling CPU's scheduler lock (`local_scheduler()`) and calls `Scheduler::block_task` under it. A site whose wake can arrive before the block re-checks the condition it waits for while it holds that lock: `SYS_RECV_MSG` its endpoint's queue, `SYS_WAIT_TASK` the exit ring, the policy upcall its decision slot. A signal published before the check is seen by it; one published after finds the task blocked and wakes it. A helper that took and released the lock itself would leave its caller no way to make that re-check.
 
 ### IPC send: cross-CPU receiver wake
 
@@ -543,3 +540,11 @@ The ADR's examples (GS base, `IA32_GS_BASE`, TSS.RSP0, APIC timer, naked-ASM `ir
 **Unchanged.** One scheduler lock at a time, never two.
 
 **Prior wording (for the record).** § IPC helper functions: "IPC helpers (`ipc_send_and_notify`, `sync_ipc_send/recv/call/reply`, `dispatch_interrupt`) need to wake or block tasks that may reside on any CPU. Rather than scanning all schedulers or hardcoding CPU 0, these use a lock-free task→CPU lookup (see "Cross-CPU Task Wake" below) to acquire the correct CPU's scheduler directly." § IPC send: cross-CPU receiver search: "`ipc_send_and_notify()` is a special case — it must find the highest-priority receiver blocked on an endpoint, across all CPUs. This requires scanning all schedulers:", then a loop over `0..MAX_CPUS` taking each `PER_CPU_SCHEDULER[cpu].try_lock()` and calling `sched.find_highest_priority_receiver(endpoint)`, then "Each lock is acquired and released independently (never two held simultaneously). If a lock is contended, that CPU is skipped — the message stays queued and will be picked up by the next recv."
+
+### 2026-12-15 — `block_local_task` removed; a blocking site holds the scheduler lock across its re-check (with the code change)
+
+**What changed.** `block_local_task` is removed from `src/lib.rs`, and the code sample in § Wake and block primitives no longer shows it. It took the calling CPU's scheduler lock, blocked the task and released the lock, so its caller could not re-check the condition it was waiting for under that lock: a wake published between the caller's check and the block was lost. Its last caller, the policy upcall, became a block under the held lock with its decision slot re-checked first in commit 3badd89 (2026-10-27). § Wake and block primitives now says why blocking has no helper and names the sites that re-check.
+
+**Unchanged.** A task blocks only itself, on its own CPU's scheduler. `wake_task_on_cpu` and `TASK_CPU_MAP`.
+
+**Prior wording (for the record).** § Wake and block primitives, after `wake_task_on_cpu` in the code sample: `pub fn block_local_task(task_id: TaskId, reason: BlockReason) -> bool { let mut guard = local_scheduler().lock();  // Always the calling CPU` / `guard.as_mut()?.block_task(task_id, reason).is_ok() }`, then "All IPC helpers, ISR dispatch, and diagnostics use these instead of hardcoded `PER_CPU_SCHEDULER[0]`. This is what makes task migration transparent to the rest of the kernel: wake a task by ID and the infrastructure finds it."

@@ -89,9 +89,9 @@ src/boot/riscv.rs:750:deferred
 src/fs/block.rs:174:eventually
 src/ipc/capability.rs:1332:deferred
 src/ipc/capability.rs:1391:TODO
-src/lib.rs:1336:deferred
-src/lib.rs:1344:deferred
-src/lib.rs:1352:deferred
+src/lib.rs:1319:deferred
+src/lib.rs:1327:deferred
+src/lib.rs:1335:deferred
 src/microkernel/main.rs:1067:for-now
 src/microkernel/main.rs:1173:for-now
 src/microkernel/main.rs:2247:deferred

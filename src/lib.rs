@@ -798,23 +798,6 @@ pub fn wake_child_waiter(parent_id: scheduler::TaskId, child_slot: u32) -> bool 
     woken
 }
 
-/// Block a task on the current CPU's scheduler.
-///
-/// The task must be running on the current CPU (which is always true for
-/// the calling task in a syscall or IPC helper).
-#[cfg(not(test))]
-pub fn block_local_task(
-    task_id: scheduler::TaskId,
-    reason: scheduler::BlockReason,
-) -> bool {
-    let mut guard = local_scheduler().lock();
-    if let Some(sched) = guard.as_mut() {
-        sched.block_task(task_id, reason).is_ok()
-    } else {
-        false
-    }
-}
-
 /// The current task on this CPU and the process it belongs to.
 ///
 /// The fault handlers' one question before handing a user-mode fault to

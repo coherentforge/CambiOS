@@ -192,9 +192,25 @@ unsafe { core::arch::asm!("cli"); }    // x86_64
 // or: msr daifset, #2                  // AArch64
 // or: csrci sstatus, 2                 // RISC-V (clear SIE)
 
-// Mark the task Blocked
-local_scheduler().lock().as_mut().unwrap()
-    .block_task(my_task_id, BlockReason::MessageWait(endpoint))?;
+// Mark the task Blocked, re-checking the condition while the scheduler
+// lock is held (handle_recv_msg also holds IPC_MANAGER, under which the
+// sender enqueues): a message that arrived before the check is seen; one
+// that arrives after finds the task Blocked and wakes it (ADR-001 § Wake
+// and block primitives).
+let blocked = {
+    let mut sched_guard = local_scheduler().lock();
+    if queue_is_empty(endpoint) {
+        sched_guard.as_mut().map_or(false, |sched| {
+            sched.block_task(my_task_id, BlockReason::MessageWait(endpoint)).is_ok()
+        })
+    } else {
+        false
+    }
+};
+if !blocked {
+    // Re-enable interrupts and re-run the receive.
+    continue;
+}
 
 // Yield — saves context, schedules next task
 unsafe { yield_save_and_switch(); }
@@ -219,7 +235,6 @@ Cross-CPU wake is mediated through `lib.rs` helpers:
 
 - `wake_task_on_cpu(task_id)` — looks up the task's home CPU in the lock-free `TASK_CPU_MAP`, acquires that CPU's scheduler, wakes the task, **drops the lock, then kicks that CPU** (`arch::kick_cpu`) if it was last seen idle
 - `wake_message_waiters_all_cpus(endpoint)` / `wake_child_waiter(..)` — same shape: wake under that CPU's lock, release, kick if idle
-- `block_local_task(task_id, reason)` — always operates on the calling CPU's scheduler
 
 **Spawn-time placement.** `SYS_SPAWN` creates the task directly on the scheduler of the online CPU with the fewest homed tasks (`tasks_per_cpu` over `TASK_CPU_MAP`). The load is three steps, each under the locks it needs and no others (the `loader` module comment): `verify_image` checks the hash and signature with no lock held; `build_process` builds the address space and the kernel stack under PROCESS_TABLE → FRAME_ALLOCATOR; then, with both released, `SYS_SPAWN` picks the CPU and `place_task` takes that one scheduler lock alone to claim a slot and insert the task. The pick is made with no lock held and as late as it can be, so its counts include every placement that finished before it. The task is `Created` there; once the process has its identity, `SYS_SPAWN` retakes that scheduler lock to admit it and kicks the target if idle (§ Creation and admission). No hierarchy lock is taken under a scheduler lock on this path, and no scheduler lock is held, interrupts masked, across the signature check or the frame mapping. (The first version created the task locally and migrated it under a second scheduler lock while PROCESS_TABLE and FRAME_ALLOCATOR were held; that is a level-1 lock taken under level-7/8 locks and it deadlocked against a concurrent exit the moment tasks lived on more than one core. The second, until 2026-12-09, took the home scheduler lock first and held it across the whole load: the right order, and that CPU's interrupts masked for a hash over the binary, a signature verification and every frame mapping.) Before this, every service init spawned lived on CPU 0 forever: the push balancer's load metric counts only Ready tasks, services are blocked most of the time, and the imbalance it looks for never appeared — QEMU showed `tasks/cpu [17, 0]`, the Dell 3630 one kick in twenty seconds on twelve threads. The balancer is unchanged; placement is what spreads the system.
 
