@@ -59,12 +59,6 @@
 #![no_std]
 #![no_main]
 #![deny(unsafe_code)]
-// 4.b consumes a subset of the transport + gpu surface — e.g.,
-// `device_cfg_vaddr` stays on `ModernTransport` for 4.c cursor-cmd
-// code; `VIRTIO_GPU_CMD_RESOURCE_UNREF` / `GpuError::DmaAlloc` exist
-// for teardown paths that land later. Crate-level `allow(dead_code)`
-// keeps the API shape intact without per-item noise.
-#![allow(dead_code)]
 
 #[allow(unsafe_code)]
 mod gpu;
@@ -144,6 +138,10 @@ struct DisplayBinding {
     /// process's address space.
     backing: DmaBuffer,
     /// Shared-memory channel with the compositor.
+    // Read by the teardown that closes the channel once the compositor
+    // detaches (ADR-014 § Hotplug + mode change events), not built.
+    // Revisit when: Scanout-4.c hotplug lands.
+    #[allow(dead_code)]
     channel_id: u64,
     /// Driver-side mapping of the channel (compositor writes here,
     /// driver reads from here on FrameReady).
@@ -710,7 +708,6 @@ fn print_gpu_err(cmd: &[u8], e: gpu::GpuError) {
             print_hex_raw(resp_type as u64);
             sys::print(b"\r\n");
         }
-        gpu::GpuError::DmaAlloc => sys::print(b"dma alloc\r\n"),
     }
 }
 

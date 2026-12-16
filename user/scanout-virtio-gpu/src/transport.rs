@@ -71,6 +71,8 @@ pub struct ModernTransport {
     /// Notify-off multiplier (spec §4.1.4.4).
     notify_off_multiplier: u32,
     /// Offset within BAR of the device-specific config structure.
+    // Read only by `device_cfg_vaddr`, below.
+    #[allow(dead_code)]
     device_cfg_off: u32,
 }
 
@@ -149,7 +151,11 @@ impl ModernTransport {
     }
 
     /// Virtual address of the device-specific config structure.
-    /// virtio-gpu's config region lives here (virtio spec §5.7.4).
+    /// virtio-gpu's config region lives here (virtio spec §5.7.4): the
+    /// `events_read` / `events_clear` pair a display change is reported
+    /// through, which ADR-014's hotplug events would read.
+    // Revisit when: Scanout-4.c hotplug lands.
+    #[allow(dead_code)]
     pub fn device_cfg_vaddr(&self) -> u64 {
         self.bar_vaddr + self.device_cfg_off as u64
     }

@@ -33,6 +33,10 @@ pub const CTRL_HDR_SIZE: usize = 24;
 
 pub const VIRTIO_GPU_CMD_GET_DISPLAY_INFO: u32 = 0x0100;
 pub const VIRTIO_GPU_CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
+// Frees a resource; for the teardown ADR-014's DisplayDisconnected and
+// DisplayModeChanged need, not built. Revisit when: Scanout-4.c hotplug
+// or mode change lands.
+#[allow(dead_code)]
 pub const VIRTIO_GPU_CMD_RESOURCE_UNREF: u32 = 0x0102;
 pub const VIRTIO_GPU_CMD_SET_SCANOUT: u32 = 0x0103;
 pub const VIRTIO_GPU_CMD_RESOURCE_FLUSH: u32 = 0x0104;
@@ -193,8 +197,6 @@ pub enum GpuError {
     /// Response type was in the error range (0x1200..) or otherwise
     /// not the expected success type.
     DeviceError { resp_type: u32 },
-    /// DMA buffer alloc failed.
-    DmaAlloc,
 }
 
 pub const VGPU_CONTROLQ: u16 = 0;
