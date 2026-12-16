@@ -38,3 +38,12 @@ user/dhcp-client
 # tools/check-env.py (`make check-env`), which reads the lists from the
 # Makefile and reports for macOS and Linux hosts.
 tools/check-demo-readiness.sh
+
+# src/syscalls/userspace.rs: ten `sys_*` stub wrappers from the first
+# commit (6a6d512). Each returned a constant without making a syscall
+# (sys_exit spun). Nothing called them; the real wrappers are
+# user/libsys. The file was compiled into the kernel library and held 17
+# entries of the deferrals baseline for its bare TODOs. Flagged by the
+# 2026-11-21 syscall review
+# (docs/dev-notes/review-syscalls-ipc-2026-11-21.md, which counts eleven).
+src/syscalls/userspace.rs
