@@ -14,12 +14,14 @@
 //! - `HeadlessBackend` — the no-display state: what the compositor
 //!   runs on before a display connects, and for good when none ever
 //!   does (no driver paired, or a driver with nothing to drive).
+//! - `LimineFbBackend` — a thin IPC client over `cambios-libscanout`'s
+//!   wire encoders. Both drivers speak that protocol, so it serves
+//!   whichever one paired (scanout-virtio-gpu or scanout-limine).
 //!
-//! Per ADR-014, future implementors (`VirtioGpuBackend`, `IntelGpuBackend`,
-//! `LimineFbBackend`) live alongside but each is a thin IPC client over
-//! `cambios-libscanout`'s wire encoders. Compositor uses `Box<dyn
-//! ScanoutBackend>` chosen at startup probe — userspace dyn dispatch
-//! explicitly allowed (verification scope is the kernel, not userspace).
+//! The compositor picks between the two through the [`Backend`] enum.
+//! ADR-014's `Box<dyn ScanoutBackend>`, chosen at a startup probe, is
+//! the shape for when per-hardware clients land; `Backend`'s doc says
+//! what that waits on.
 
 // Re-export everything compositor consumers need so they can import from
 // a single place. Keeps the `use scanout::Foo` surface stable as
@@ -90,11 +92,11 @@ pub struct ScanoutBuffer {
 
 /// What the compositor can ask of any scanout-driver.
 ///
-/// Implemented by `HeadlessBackend` (no-display fallback) and, in
-/// future, per-backend IPC client structs (`VirtioGpuBackend`,
-/// `IntelGpuBackend`, `LimineFbBackend`). The compositor uses
-/// `Box<dyn ScanoutBackend>` — see ADR-014 § "Trait abstraction in the
-/// compositor (userspace dyn dispatch)".
+/// Implemented by `HeadlessBackend` (no-display fallback),
+/// `LimineFbBackend` (the IPC client) and the [`Backend`] enum that
+/// dispatches between them. ADR-014 § "Trait abstraction in the
+/// compositor (userspace dyn dispatch)" specifies the trait; per-hardware
+/// clients (`VirtioGpuBackend`, `IntelGpuBackend`) are not built.
 pub trait ScanoutBackend {
     /// All currently-connected displays this backend knows about.
     // ADR-014 § Trait abstraction; the single-display compositor calls
@@ -200,7 +202,8 @@ use cambios_libscanout::{
 };
 use cambios_libsys as sys;
 
-/// IPC client for `user/scanout-limine`.
+/// IPC client for the paired scanout-driver, `user/scanout-virtio-gpu`
+/// or `user/scanout-limine`.
 ///
 /// Holds the display the driver announced and the scanout buffer the
 /// compositor writes pixels into. `submit_frame` encodes a

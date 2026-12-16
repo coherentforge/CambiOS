@@ -670,10 +670,9 @@ fn apply_bitmap_mutations(
 // distinguishes versions by the leading 8-byte magic — `ARCOREC1` for
 // v1, `ARCOREC2` for v2; anything else reads as a free slot.
 //
-// 5D-i lands the pure-function codec. The mount-side dispatch in
-// `decode_record_header` that recognizes `ARCOREC2` lands in 5D-iii
-// alongside the v2-aware get/put path; until then, decode_record_header
-// continues to treat v2 magic as a free slot.
+// `decode_record_header_any` dispatches on the magic, at mount and on
+// every read; `decode_record_header` decodes v1 only and reads a v2
+// magic as a free slot.
 
 /// Decoded v2 record header. Mirrors `HeaderDecoded` (v1) plus the
 /// extent array. `extents` carries the on-disk extents packed
