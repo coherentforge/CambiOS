@@ -33,10 +33,6 @@ pub mod pit;
 
 pub use routing::{InterruptRoutingTable, InterruptRoute, IrqNumber, InterruptContext, InterruptRoutingError};
 
-/// Tracks whether the IDT has been loaded (set once during `init()`).
-#[cfg(target_arch = "x86_64")]
-static IDT_LOADED: AtomicBool = AtomicBool::new(false);
-
 /// Set once the I/O APIC is initialized and the device vectors (33-56)
 /// mean device interrupts. Until then those vectors are unassigned.
 #[cfg(target_arch = "x86_64")]
@@ -578,7 +574,6 @@ pub unsafe fn init() {
     // SAFETY: single-threaded boot, interrupts disabled (caller); no other
     // CPU has loaded the IDT.
     unsafe { crate::arch::x86_64::trap::init_idt() };
-    IDT_LOADED.store(true, Ordering::Release);
 }
 
 /// Initialize hardware interrupts (APIC timer, I/O APIC, device IRQs).
@@ -711,29 +706,6 @@ pub unsafe fn init_hardware_interrupts(
     Ok(())
 }
 
-/// Request interrupt with verification contract
-pub fn request_interrupt(irq: u8) -> Result<(), InterruptError> {
-    if irq < 16 {
-        Ok(())
-    } else {
-        Err(InterruptError::InvalidIrq(irq))
-    }
-}
-
-/// Interrupt subsystem errors
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InterruptError {
-    InvalidIrq(u8),
-    AlreadyRegistered,
-    NotInitialized,
-}
-
-/// Returns true if the IDT has been loaded via `init()`.
-#[cfg(target_arch = "x86_64")]
-pub fn idt_loaded() -> bool {
-    IDT_LOADED.load(Ordering::Acquire)
-}
-
 /// Load the shared IDT on an Application Processor.
 ///
 /// The IDT is built once by the BSP in `init()` (its IST gates in
@@ -744,8 +716,8 @@ pub fn idt_loaded() -> bool {
 /// Must be called with interrupts disabled.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn load_idt_ap() {
-    // SAFETY: the BSP built the IDT in init() (IDT_LOADED is true) and set
-    // its IST gates; this AP allocated its emergency stacks first
-    // (ap_entry); interrupts are disabled (caller).
+    // SAFETY: the BSP built the IDT in init() and set its IST gates, and
+    // kmain starts APs only after both; this AP allocated its emergency
+    // stacks first (ap_entry); interrupts are disabled (caller).
     unsafe { crate::arch::x86_64::trap::load_idt() };
 }

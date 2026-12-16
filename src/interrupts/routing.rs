@@ -16,14 +16,8 @@ pub struct IrqNumber(pub u8);
 impl IrqNumber {
     /// Timer interrupt (usually IRQ 0 on PIT, or vector 32+ on APIC)
     pub const TIMER: Self = IrqNumber(0);
-    /// Keyboard interrupt
-    pub const KEYBOARD: Self = IrqNumber(1);
     /// Serial port 1
     pub const SERIAL1: Self = IrqNumber(4);
-    /// Network card (typically)
-    pub const NETWORK: Self = IrqNumber(11);
-    /// Disk/storage device
-    pub const DISK: Self = IrqNumber(14);
 
     /// Check if IRQ is valid for x86-64 legacy PIC
     pub fn is_valid_legacy_pic(self) -> bool {
@@ -210,16 +204,6 @@ impl InterruptContext {
             timestamp_ticks,
             cpu_id,
             error_code: 0,
-        }
-    }
-
-    /// Create with error code (for exceptions)
-    pub const fn with_error_code(irq: IrqNumber, timestamp_ticks: u64, cpu_id: u32, error_code: u64) -> Self {
-        InterruptContext {
-            irq,
-            timestamp_ticks,
-            cpu_id,
-            error_code,
         }
     }
 }

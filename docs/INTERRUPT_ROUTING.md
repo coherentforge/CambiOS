@@ -215,9 +215,7 @@ Properties:
 
 ```rust
 pub const TIMER: IrqNumber = IrqNumber(0);
-pub const KEYBOARD: IrqNumber = IrqNumber(1);
 pub const SERIAL1: IrqNumber = IrqNumber(4);
-pub const NETWORK: IrqNumber = IrqNumber(11);
 ```
 
 ### InterruptContext
