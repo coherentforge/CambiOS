@@ -1180,17 +1180,6 @@ pub fn is_range_in_pci_mem_bar(phys: u64, len: u64) -> bool {
     })
 }
 
-/// Find a device by vendor and device ID.
-///
-/// Returns the first match, or `None` if no matching device was found.
-pub fn find_by_vendor_device(vendor: u16, device: u16) -> Option<&'static PciDevice> {
-    let count = device_count();
-    // SAFETY: count <= MAX_PCI_DEVICES, elements 0..count are initialized
-    // by scan_bus. Shared reference only.
-    let devices = unsafe { &DEVICES[..count] };
-    devices.iter().find(|dev| dev.vendor_id == vendor && dev.device_id == device)
-}
-
 // ---------------------------------------------------------------------------
 // Synthetic device registration (non-PCI carriers surfaced through the
 // same syscall shape — currently riscv64 virtio-mmio, see ADR-013 / R-6)
@@ -1214,8 +1203,8 @@ const VIRTIO_MMIO_DEVICE_ID_OFFSET: usize = 0x008;
 /// a synthesized [`PciDevice`] into the global table. The synthesized
 /// entry uses the virtio-over-PCI vendor/device ID convention
 /// (vendor = 0x1AF4, device = 0x1000 + virtio_id - 1), which is what
-/// existing user-space drivers already look up via
-/// [`find_by_vendor_device`] / the `SYS_DEVICE_INFO` syscall.
+/// existing user-space drivers already look for through the
+/// `SYS_DEVICE_INFO` syscall.
 ///
 /// BAR 0 is populated with the MMIO region as a memory-mapped BAR so
 /// the driver's `sys::map_mmio` + transport-selection path fires the
