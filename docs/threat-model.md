@@ -37,7 +37,7 @@ Each entry carries a `Revisit when:` line naming an **observable trigger** (per 
 
 **Threat.** A poisoned Cargo dependency (direct or transitive) runs arbitrary code in `build.rs` or a proc macro on the developer host during `cargo build --target x86_64-unknown-none`. The compromised kernel image is then handed to `sign-elf`, which signs whatever bytes it receives. ARCSIG verification in the kernel passes because the signature is over the compromised bytes.
 
-**Why it matters for CambiOS.** The verification story ends at the Rust source. Build scripts are not sandboxed by the kernel target triple — they run as the developer's user on the developer's macOS host, with full FS access. The YubiKey signs hashes, not intent; the signed-ELF chain of trust is only as strong as the host that produced the hash.
+**Why it matters for CambiOS.** The verification story ends at the Rust source. Build scripts are not sandboxed by the kernel target triple — they run as the developer's user on the developer's macOS host, with full FS access. The signing key signs hashes, not intent; the signed-ELF chain of trust is only as strong as the host that produced the hash. Under the default `SIGN_MODE=software` the signing secret is a file in the checkout (`bootstrap_signing_seed.bin`, readable only by its owner), so a compromise of the build host's user takes the key as well as the hash; `SIGN_MODE=yubikey` keeps the key off the host, not the hash.
 
 **Current mitigation.** Solo author with an auditable tree. No known poisoned deps. Formal verification (future) would not catch this — it verifies the written source, not the built artifact. **2026-04-25:** added `tools/check-lockfile-additions.py` + `.githooks/pre-commit` invocation + `make check-lockfile` (advisory, exit 0 always). Every commit that stages `Cargo.lock` prints added/removed `(crate, version)` pairs to stderr so the committer sees the supply-chain delta at the moment it enters the tree. This is *visibility*, not enforcement — legitimate `cargo update` and intentional new deps still flow.
 
@@ -53,7 +53,7 @@ Each entry carries a `Revisit when:` line naming an **observable trigger** (per 
 
 **Threat.** An adversary with brief physical access to a bare-metal CambiOS install (evil maid), or with pre-boot malware persistence, modifies the Limine config or the kernel ELF on the boot partition. The modified kernel boots, ARCSIG verification is irrelevant because *the verifier is the kernel itself* and no measurement exists below the kernel.
 
-**Why it matters for CambiOS.** The project's identity model anchors at the bootstrap Principal, which is generated inside the already-booted kernel. Nothing in firmware measures the kernel before it runs. On QEMU this is abstract. On real hardware it's physical reality.
+**Why it matters for CambiOS.** The project's identity model anchors at the bootstrap Principal, whose public key is compiled into the very kernel it is meant to vouch for. Nothing in firmware measures the kernel before it runs. On QEMU this is abstract. On real hardware it's physical reality.
 
 **Current mitigation.** None on bare metal. UEFI image validates in QEMU; bare-metal boot pending.
 

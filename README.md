@@ -62,8 +62,8 @@ make run-riscv64
 # Derived counts (syscalls, tests, LOC)
 make stats
 
-# Sign a boot module (YubiKey-backed; --seed <hex> for CI without hardware)
-./tools/sign-elf/target/aarch64-apple-darwin/release/sign-elf <elf-file>
+# Sign a boot module with this checkout's bootstrap key (every build generates it; see CONTRIBUTING.md)
+$(make -s print-SIGN_ELF) --seed-file bootstrap_signing_seed.bin <elf-file>
 ```
 
 The full build / test / lint commands and their rationale live in [CLAUDE.md](CLAUDE.md#quick-reference). If a command above drifts, CLAUDE.md is authoritative.
@@ -95,7 +95,7 @@ The three interceptor hooks collapse into one interceptor (an enum, not a trait 
 
 Every process is bound to a **Principal**: a 32-byte Ed25519 public key. The kernel stamps the sender's Principal onto every IPC message. It cannot be forged — user-space code never has the opportunity to write that field. Receivers enforce ownership, access control, and audit on the stamped identity rather than on sender claims.
 
-The bootstrap Principal derives from a compiled-in YubiKey public key. No private key ever lives in kernel memory. Quantum-resistant signatures are planned.
+The bootstrap key, which identifies whoever built the system rather than any user, is compiled in. Each checkout that builds a kernel generates its own key pair: the kernel holds only the public half, and loads only modules signed with the secret half. Quantum-resistant signatures are planned.
 
 Full model: [docs/identity.md](docs/identity.md), [ADR-003](docs/adr/003-content-addressed-storage-and-identity.md).
 
@@ -122,7 +122,7 @@ All three architectures share the same high-level sequence:
 2. Early MMU and exception-vector setup, heap and frame allocator initialization.
 3. Interrupt controller + timer + per-CPU data structures.
 4. IPC manager, capability manager, zero-trust interceptor.
-5. Bootstrap Principal built from the compiled-in YubiKey public key.
+5. Bootstrap Principal built from the compiled-in public key of the checkout that built the kernel.
 6. Kernel object tables sized from detected memory and the active tier policy ([ADR-008](docs/adr/008-boot-time-sized-object-tables.md)).
 7. The signed boot manifest is verified and transcribed; `init` (PID 1) is created from it.
 8. AP cores come online with per-CPU scheduler state.
@@ -214,7 +214,7 @@ Narrative walkthroughs that follow a concrete thing through the system, useful i
 
 - [01 — Waking Up](docs/manuals/01-waking-up.md): the boot sequence as a story
 - [02 — The Life of a Message](docs/manuals/02-life-of-a-message.md): an IPC message from syscall to delivery
-- [03 — The Signature Chain](docs/manuals/03-signature-chain.md): YubiKey to boot verification
+- [03 — The Signature Chain](docs/manuals/03-signature-chain.md): build-time signing to boot verification
 - [04 — Why a Buggy Driver Can't Kill You](docs/manuals/04-driver-isolation.md): microkernel isolation told through consequences
 - [05 — From NTP Query to UTC Clock](docs/manuals/05-ntp-query.md): a UDP packet end-to-end through the network stack
 

@@ -8,7 +8,7 @@ Each manual is self-contained. Read whichever one interests you.
 
 2. **[The Life of a Message](02-life-of-a-message.md)** — Follow an IPC message from a user-space `write()` syscall through capability checks, identity stamping, and endpoint delivery. A story about trust: at every checkpoint, someone asks "who are you and what do you want?"
 
-3. **[The Signature Chain](03-signature-chain.md)** — How CambiOS knows the code it runs is the code that was built. A YubiKey, a hash, a trailer, and a kernel that refuses to allocate a single byte of memory for code it can't verify.
+3. **[The Signature Chain](03-signature-chain.md)** — How CambiOS knows the code it runs is the code that was built. A key made where the system is built, a hash, a trailer, and a kernel that refuses to allocate a single byte of memory for code it can't verify.
 
 4. **[Why a Buggy Driver Can't Kill You](04-driver-isolation.md)** — What happens when a device driver misbehaves in CambiOS versus a monolithic kernel. The microkernel isolation story told through consequences.
 

@@ -34,4 +34,4 @@ There is no bounty. The project has no money to offer; what it offers is credit,
 
 ## Keys and signing
 
-Boot modules are signed. The default build signs with a development seed published in the Makefile, so a default build proves nothing about who built it; the maintainer's canonical builds sign with a hardware key. Neither key is a secret you can report a leak of: the development seed is public by design, and the hardware key never leaves the device.
+Boot modules are signed. No signing key is in the repository: each checkout that builds a kernel generates its own key pair, compiles in the public half, and signs with the secret half, which stays in that checkout. So a kernel loads only modules signed by whoever built it. The maintainer can sign with a hardware key instead (`SIGN_MODE=yubikey`), whose private half never leaves the device. A key file committed to the tree is worth reporting; `make check-tracked-keys` is there to stop one.

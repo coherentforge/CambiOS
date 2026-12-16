@@ -102,7 +102,7 @@ Tracked files do not cite a path that exists on one machine only: a home directo
 
 ## Boot-module signing during development
 
-Every boot module is signed, and the kernel verifies the signature before it loads one. The default build signs with a development seed that is published in the Makefile (`SIGN_MODE=seed`), and the committed `bootstrap_pubkey.bin` is the public key derived from that seed. This lets anyone build and boot without hardware. It also means a default build's signatures prove nothing about who built it. Signing with a hardware key is a separate mode (`SIGN_MODE=yubikey`) that the maintainer uses.
+Every boot module is signed, and the kernel verifies the signature before it loads one. No signing key is committed. The first build in a checkout generates one (`make gen-bootstrap-key`, which every kernel build runs): the kernel compiles in the public half, and the build signs every module with the secret half, which stays in the checkout, readable only by you. So a kernel you build loads only modules you signed. A bare `cargo build` of the kernel needs the key first; `build.rs` says so when it is missing. `make check-tracked-keys` (CI and the pre-commit hook) refuses a commit that tracks a key file. To sign with a YubiKey instead, build with `SIGN_MODE=yubikey`: the kernel then trusts the YubiKey's signing key.
 
 ## License and copyright
 

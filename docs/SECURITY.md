@@ -228,7 +228,7 @@ A `Principal` is a 32-byte Ed25519 public key bound to a process by the kernel. 
 - A process can be bound at most once. Double-bind attempts are rejected.
 - Kernel processes 0–2 are bound to the bootstrap Principal at boot.
 
-The bootstrap Principal's public key is compiled into the kernel from `bootstrap_pubkey.bin`, extracted from the signing YubiKey. The private key lives exclusively on the hardware YubiKey — it never enters kernel memory. Boot modules are signed at build time by the YubiKey via the `sign-elf` tool's OpenPGP smart card interface.
+The bootstrap Principal's public key is compiled into the kernel from `bootstrap_pubkey.bin`, which each checkout that builds a kernel generates (`make gen-bootstrap-key`); no commit carries it or its private key. The private key never enters kernel memory: the build signs boot modules with it on the build host, or, under `SIGN_MODE=yubikey`, inside a YubiKey through the `sign-elf` tool's OpenPGP smart card interface.
 
 ### IPC Sender Identity (Unforgeable)
 
@@ -386,7 +386,7 @@ The gaps below are organized by whether they have a design (ADR drafted) or are 
 
 ### Done (Historical)
 
-- ~~**Bootstrap Principal hardening**~~ — Hardware-backed YubiKey root of trust. Secret key never enters kernel memory. Boot modules signed at build time, verified at load time.
+- ~~**Bootstrap Principal hardening**~~ — Secret key never enters kernel memory. Boot modules signed at build time, verified at load time. Since 2026-12-16 each building checkout generates the key; before then the default build trusted the public key of a seed published in the Makefile. A hardware-held bootstrap key by default is identity.md's v1+ target.
 - ~~**ELF signature verification**~~ — `SignedBinaryVerifier` enforces Ed25519 signatures (ARCSIG trailer) on all boot modules.
 - ~~**IPC sender_principal stamping**~~ — Kernel stamps unforgeable identity on every control-IPC message.
 - ~~**Capability revocation primitive**~~ — `SYS_REVOKE_CAPABILITY` lives at `syscalls/dispatcher.rs`; backed by `CapabilityManager::revoke` with audit emission. Authority is the `revoke` right on the endpoint (grantor + policy-service paths queued — see Gap Analysis above).
