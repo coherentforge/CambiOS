@@ -8,6 +8,7 @@ paths:
   - "tools/check-preflight-discipline.py"
   - "tools/log-claude-edit.py"
   - "tools/check-edit-window.py"
+  - "tools/claude-rm.py"
   - ".githooks/**"
   - "user/key-store-service/**"
   - "user/fde-mount/**"
@@ -74,7 +75,15 @@ What the hooks require of a commit is stated in the root [CLAUDE.md](../../CLAUD
 #    commit and is in the edit log, and only path-package lines changed.
 #    A `source =` / `checksum =` line (registry or git dependency) is
 #    still refused. Each acceptance prints a NOTICE. Tests: make test-tools.
-#    Scripts: tools/log-claude-edit.py + tools/check-edit-window.py.
+#    Deleting a file (2026-12-15): Edit and Write cannot delete, so a
+#    session deletes with `make claude-rm FILE=<path>` (a file, or a
+#    directory of tracked files), which runs `git rm` and writes a
+#    `deleted` record to the same log. That record passes the path only
+#    in a commit that deletes it; a commit that changes the path, or
+#    writes it back, still needs an edit. A deletion made with `git rm`
+#    alone is refused unless some session once edited the file.
+#    Scripts: tools/log-claude-edit.py + tools/claude-rm.py +
+#    tools/check-edit-window.py.
 # All run automatically when installed via `make install-hooks`.
 ```
 

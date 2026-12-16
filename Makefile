@@ -263,7 +263,7 @@ else
   SIGN_FLAGS :=
 endif
 
-.PHONY: manifest-profile all kernel iso run run-gui run-uefi test clean symbols img-x86 run-img-x86 img-usb run-img-usb usb verify-usb disk-img kernel-aarch64 img-aarch64 run-aarch64 run-aarch64-gui kernel-riscv64 img-riscv64 run-riscv64 check-all check-stable check-x86 check-clippy check-clippy-x86 check-adrs new-adr check-doc-refs update-doc-refs-baseline check-lists check-env check-elf-link check-dco install-hooks audit-taxonomy check-audit-taxonomy check-index-isolation check-deferrals update-deferrals-baseline check-fail-open update-fail-open-baseline check-sched-entries claude-preflight sync-site sync-site-check user-elf user-elf-aarch64 sign-tool manifest manifest-headless manifest-aarch64 manifest-riscv64 mkinitrd gen-dev-piv-keys format-volume bake-font export-pubkey kernel-dev-piv key-store-service-dev-piv iso-dev-piv run-quiet-dev-piv run-regress
+.PHONY: manifest-profile all kernel iso run run-gui run-uefi test clean symbols img-x86 run-img-x86 img-usb run-img-usb usb verify-usb disk-img kernel-aarch64 img-aarch64 run-aarch64 run-aarch64-gui kernel-riscv64 img-riscv64 run-riscv64 check-all check-stable check-x86 check-clippy check-clippy-x86 check-adrs new-adr check-doc-refs update-doc-refs-baseline check-lists check-env check-elf-link check-dco install-hooks audit-taxonomy check-audit-taxonomy check-index-isolation check-deferrals update-deferrals-baseline check-fail-open update-fail-open-baseline check-sched-entries claude-preflight claude-rm sync-site sync-site-check user-elf user-elf-aarch64 sign-tool manifest manifest-headless manifest-aarch64 manifest-riscv64 mkinitrd gen-dev-piv-keys format-volume bake-font export-pubkey kernel-dev-piv key-store-service-dev-piv iso-dev-piv run-quiet-dev-piv run-regress
 
 all: iso
 
@@ -1185,6 +1185,17 @@ check-status-freshness:
 claude-preflight:
 	@test -n "$(FILE)" || { echo "usage: make claude-preflight FILE=<path>" >&2; exit 1; }
 	@python3 tools/claude-preflight.py "$(FILE)"
+
+# Delete a tracked file, or a directory of them, in a Claude session:
+# `git rm`, plus a deletion record in the conversation's edit log. The
+# pre-push edit-window gate reads that record; a deletion made with
+# `git rm` alone has none, and the gate refuses the commit's push when
+# no session ever edited the file. FILE is relative to this checkout,
+# or absolute for a file in another worktree. See tools/claude-rm.py.
+# Usage: make claude-rm FILE=<path>
+claude-rm:
+	@test -n "$(FILE)" || { echo "usage: make claude-rm FILE=<path>" >&2; exit 1; }
+	@python3 tools/claude-rm.py "$(FILE)"
 
 # Install the tracked pre-commit hook by pointing core.hooksPath at
 # .githooks/. Run once per clone. Future hook changes propagate via

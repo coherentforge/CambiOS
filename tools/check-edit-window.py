@@ -30,10 +30,32 @@ range, this script:
         a file, so a log path built from the checkout root found no
         log there and the gate passed every push from a worktree.
      c. Rejects if any committed file is not in the union and is
-        not accepted below (a derived lockfile, a published change).
+        not accepted below (a recorded deletion, a derived lockfile,
+        a published change).
         That file was never observed being edited by Claude in any
         session, so the commit is most likely sweeping a parallel
         session's hunks.
+
+# Deletions
+
+A file the commit deletes is a changed path like any other, and
+Edit, Write and NotebookEdit cannot delete, so a file no session
+ever edited had no way into the log: the removal of
+`src/syscalls/userspace.rs` was refused for it (2026-12-15).
+`tools/claude-rm.py` (`make claude-rm FILE=<path>`) is the deletion
+the log sees. It runs `git rm` and writes a `deleted` record for
+each file, beside the hook's `file` records.
+
+A `deleted` record covers a deletion only (`logged_deletion`): the
+path passes when the commit deletes it (`git diff-tree
+--diff-filter=D`, no rename detection) and some session recorded
+deleting it. A commit that changes the path, or deletes it and
+writes it back, still needs a `file` record. A `file` record covers
+any change, a deletion included, as it did before.
+
+A deletion made with `git rm` has no record and is refused. That
+includes one a session swept in from the maintainer's own working
+tree, which is the case the rule is strict for.
 
 # Derived lockfiles
 
@@ -300,14 +322,19 @@ def edit_log_dir() -> Path:
     return Path(common) / "claude-edit-log"
 
 
-def load_edit_log_union(log_dir: Path) -> set[str]:
-    """Return the set of repo-relative paths recorded across ALL
-    `<log_dir>/*.jsonl` files. Robust against malformed lines (skip
-    and continue)."""
+def load_edit_log(log_dir: Path) -> tuple[set[str], set[str]]:
+    """The repo-relative paths recorded across ALL `<log_dir>/*.jsonl`
+    files, as two sets: paths a session edited (`file` records, from
+    tools/log-claude-edit.py) and paths a session deleted (`deleted`
+    records, from tools/claude-rm.py). A record is one or the other;
+    the sets are kept apart because a deletion record does not cover
+    an edit (see "Deletions" above). Robust against malformed lines
+    (skip and continue)."""
     if not log_dir.is_dir():
-        return set()
+        return set(), set()
 
     union: set[str] = set()
+    deleted: set[str] = set()
     for path in log_dir.glob("*.jsonl"):
         try:
             with path.open("r", encoding="utf-8") as f:
@@ -319,12 +346,36 @@ def load_edit_log_union(log_dir: Path) -> set[str]:
                         rec = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(rec, dict):
+                        continue
                     file_path = rec.get("file")
                     if isinstance(file_path, str):
                         union.add(file_path)
+                    deleted_path = rec.get("deleted")
+                    if isinstance(deleted_path, str):
+                        deleted.add(deleted_path)
         except OSError:
             continue
-    return union
+    return union, deleted
+
+
+def logged_deletion(path: str, commit_deleted: set[str], deleted_union: set[str]) -> bool:
+    """Whether `path` is a deletion the log recorded: the commit
+    deletes it, and a session deleted it with tools/claude-rm.py.
+    Pure. A deletion record for a path the commit changes or re-creates
+    does not count (see "Deletions" above)."""
+    return path in commit_deleted and path in deleted_union
+
+
+def commit_deleted_files(commit: str) -> set[str]:
+    """The paths `commit` deletes. Rename detection is off, as it is
+    for `commit_files`: a renamed file's old path is a deletion."""
+    out = subprocess.check_output(
+        ["git", "diff-tree", "--no-commit-id", "--name-only", "-r",
+         "--no-renames", "--diff-filter=D", commit],
+        text=True,
+    ).strip()
+    return set(out.splitlines()) if out else set()
 
 
 def commit_is_claude(commit: str) -> bool:
@@ -387,7 +438,7 @@ def commits_in_range(local_oid: str, remote_oid: str, remotes: list[str]) -> lis
 
 def main() -> int:
     log_dir = edit_log_dir()
-    edit_union = load_edit_log_union(log_dir)
+    edit_union, deleted_union = load_edit_log(log_dir)
     # Git passes the pre-push hook the destination remote's name (or its
     # URL when the push names no remote, which matches no tracking ref).
     remote = sys.argv[1] if len(sys.argv) > 1 else None
@@ -400,6 +451,9 @@ def main() -> int:
     violations: list[tuple[str, str, list[str]]] = []
     derived: list[tuple[str, str]] = []
     published: list[tuple[str, str, str]] = []
+    # Refused (commit, path) pairs where the commit deletes the path,
+    # for the message's remedy.
+    unrecorded_deletions: set[tuple[str, str]] = set()
     saw_any_claude_commit = False
 
     for line in push_lines:
@@ -426,9 +480,15 @@ def main() -> int:
                 continue
 
             changed = set(files)
+            try:
+                deleted_here = commit_deleted_files(commit)
+            except subprocess.CalledProcessError:
+                deleted_here = set()  # no answer: no path passes as a deletion
             missing = []
             for f in files:
                 if f in edit_union:
+                    continue
+                if logged_deletion(f, deleted_here, deleted_union):
                     continue
                 if posixpath.basename(f) == "Cargo.lock":
                     try:
@@ -446,13 +506,15 @@ def main() -> int:
                     published.append((commit, f, source))
                     continue
                 missing.append(f)
+                if f in deleted_here:
+                    unrecorded_deletions.add((commit, f))
             if missing:
                 violations.append((commit, local_ref, missing))
 
     if not saw_any_claude_commit:
         return 0  # nothing Claude-authored in this push
 
-    if not edit_union:
+    if not edit_union and not deleted_union:
         # Claude commits being pushed but no edit log recorded — the
         # PostToolUse hook isn't installed yet, or no session id ever
         # reached it. Warn and pass.
@@ -526,7 +588,26 @@ def main() -> int:
         ).strip()
         print(f"  {subj} (on {local_ref})", file=sys.stderr)
         for f in missing:
-            print(f"      {f}", file=sys.stderr)
+            note = " (deleted)" if (commit, f) in unrecorded_deletions else ""
+            print(f"      {f}{note}", file=sys.stderr)
+        print("", file=sys.stderr)
+    if unrecorded_deletions:
+        print(
+            "  A file the commit deletes passes when a session deleted it",
+            file=sys.stderr,
+        )
+        print(
+            "  with `make claude-rm FILE=<path>` (tools/claude-rm.py), which",
+            file=sys.stderr,
+        )
+        print(
+            "  runs `git rm` and records the deletion. `git rm` alone records",
+            file=sys.stderr,
+        )
+        print(
+            "  nothing.",
+            file=sys.stderr,
+        )
         print("", file=sys.stderr)
     if any(posixpath.basename(f) == "Cargo.lock" for _, _, m in violations for f in m):
         print(

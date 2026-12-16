@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2024-2026 Jason Ricca and CambiOS contributors
 """Host tests for tools/check-edit-window.py (the pre-push edit-window
-gate): its derived-lockfile rule, and the edit log it shares with
-tools/log-claude-edit.py across linked worktrees.
+gate): its derived-lockfile rule, the edit log it shares with
+tools/log-claude-edit.py across linked worktrees, and the deletion
+records tools/claude-rm.py writes to that log.
 
 Run with `make test-tools` (or `python3 -m unittest discover -s tools
 -p 'test_*.py'`). Stdlib only.
@@ -19,6 +20,7 @@ from pathlib import Path
 _HERE = Path(__file__).resolve().parent
 GATE = _HERE / "check-edit-window.py"
 WRITER = _HERE / "log-claude-edit.py"
+RM = _HERE / "claude-rm.py"
 ZERO_OID = "0" * 40
 _spec = importlib.util.spec_from_file_location(
     "check_edit_window", GATE
@@ -402,6 +404,162 @@ class PublishedChange(unittest.TestCase):
         result = self.push()
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("b.bin", result.stderr)
+
+
+class LoggedDeletion(unittest.TestCase):
+    """The rule for a `deleted` record: it covers a deletion only."""
+
+    def test_a_recorded_deletion_the_commit_makes_counts(self):
+        self.assertTrue(cew.logged_deletion("old.rs", {"old.rs"}, {"old.rs"}))
+
+    def test_a_record_does_not_cover_a_change_to_the_path(self):
+        self.assertFalse(cew.logged_deletion("old.rs", set(), {"old.rs"}))
+
+    def test_an_unrecorded_deletion_does_not_count(self):
+        self.assertFalse(cew.logged_deletion("old.rs", {"old.rs"}, set()))
+
+    def test_another_paths_record_does_not_count(self):
+        self.assertFalse(cew.logged_deletion("old.rs", {"old.rs"}, {"other.rs"}))
+
+
+class EditLogRecords(unittest.TestCase):
+    """The two kinds of record in the log, read into two sets."""
+
+    def test_edit_and_deletion_records_are_kept_apart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "s1.jsonl").write_text(
+                '{"tool": "Edit", "file": "edited.rs"}\n'
+                '{"tool": "claude-rm", "deleted": "gone.rs"}\n'
+                "not json\n"
+                "[1, 2]\n"
+                '{"file": 7, "deleted": null}\n'
+            )
+            (Path(tmp) / "s2.jsonl").write_text('{"deleted": "gone-too.rs"}\n')
+            self.assertEqual(cew.load_edit_log(Path(tmp)),
+                             ({"edited.rs"}, {"gone.rs", "gone-too.rs"}))
+
+    def test_no_log_directory_is_two_empty_sets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(cew.load_edit_log(Path(tmp) / "absent"), (set(), set()))
+
+
+class RecordedDeletion(unittest.TestCase):
+    """A Claude-authored commit that deletes a file no session ever
+    edited. Edit, Write and NotebookEdit cannot delete, so until
+    tools/claude-rm.py such a commit could not pass: the removal of
+    src/syscalls/userspace.rs (2026-12-15) was refused for the one
+    path it deleted."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name).resolve() / "repo"
+        # Isolated from the developer's git config: no signing, no hooks.
+        self.env = dict(
+            os.environ,
+            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+            GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.invalid",
+            GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.invalid",
+        )
+        for var in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_PREFLIGHT_SESSION", "CLAUDE_PROJECT_DIR"):
+            self.env.pop(var, None)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.repo)],
+                       env=self.env, check=True)
+        (self.repo / "dir").mkdir()
+        for name in ("old.txt", "keep.txt", "dir/a.txt", "dir/b.txt"):
+            (self.repo / name).write_text(name + "\n")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "base")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env, text=True)
+
+    def log_record(self, record):
+        """A record some other session left, so the log exists."""
+        log = self.repo / ".git" / "claude-edit-log"
+        log.mkdir(exist_ok=True)
+        with (log / "s1.jsonl").open("a") as f:
+            f.write(json.dumps(record) + "\n")
+
+    def claude_rm(self, path):
+        subprocess.run([sys.executable, str(RM), path], cwd=self.repo,
+                       env=dict(self.env, CLAUDE_CODE_SESSION_ID="conv"),
+                       check=True, capture_output=True)
+
+    def claude_commit(self):
+        self.git("commit", "-q", "-m",
+                 "topic\n\nCo-Authored-By: Claude Test <noreply@example.invalid>")
+
+    def push(self):
+        """The pre-push hook for a new branch holding the commit."""
+        tip = self.git("rev-parse", "HEAD").strip()
+        line = f"refs/heads/main {tip} refs/heads/main {ZERO_OID}\n"
+        return subprocess.run([sys.executable, str(GATE)], cwd=self.repo, env=self.env,
+                              input=line, text=True, capture_output=True)
+
+    def test_a_deletion_made_with_claude_rm_passes(self):
+        # The edit record makes the gate enforce on its own account, so
+        # the pass is the deletion record's doing.
+        self.log_record({"file": "other.txt"})
+        self.claude_rm("old.txt")
+        self.claude_commit()
+        result = self.push()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_directory_deleted_with_claude_rm_passes(self):
+        self.log_record({"file": "other.txt"})
+        self.claude_rm("dir")
+        self.claude_commit()
+        result = self.push()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_deletion_made_with_git_rm_is_refused(self):
+        self.log_record({"file": "other.txt"})
+        self.git("rm", "-q", "old.txt")
+        self.claude_commit()
+        result = self.push()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("old.txt (deleted)", result.stderr)
+        self.assertIn("make claude-rm", result.stderr)
+
+    def test_a_deletion_record_does_not_cover_writing_the_file_back(self):
+        self.claude_rm("old.txt")
+        (self.repo / "old.txt").write_text("written back by a script\n")
+        self.git("add", "old.txt")
+        self.claude_commit()
+        result = self.push()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("old.txt", result.stderr)
+        self.assertNotIn("(deleted)", result.stderr)
+
+    def test_a_deletion_record_does_not_cover_another_file(self):
+        self.claude_rm("old.txt")
+        (self.repo / "keep.txt").write_text("changed by a script\n")
+        self.git("add", "keep.txt")
+        self.claude_commit()
+        result = self.push()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("keep.txt", result.stderr)
+        self.assertNotIn("old.txt", result.stderr)
+
+    def test_an_edit_record_still_covers_a_deletion(self):
+        # As before claude-rm: tools/check-demo-readiness.sh (ed97feb)
+        # was deleted on an edit record from seven months earlier.
+        self.log_record({"file": "old.txt"})
+        self.git("rm", "-q", "old.txt")
+        self.claude_commit()
+        result = self.push()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_log_holding_only_deletions_still_enforces(self):
+        # Not the no-log case, which warns and passes.
+        self.log_record({"deleted": "elsewhere.txt"})
+        (self.repo / "keep.txt").write_text("changed by a script\n")
+        self.git("add", "keep.txt")
+        self.claude_commit()
+        result = self.push()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("keep.txt", result.stderr)
 
 
 if __name__ == "__main__":
