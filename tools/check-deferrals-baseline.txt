@@ -93,8 +93,8 @@ src/lib.rs:102:TBD
 src/lib.rs:1336:deferred
 src/lib.rs:1344:deferred
 src/lib.rs:1352:deferred
-src/memory/mod.rs:750:placeholder
-src/memory/mod.rs:759:placeholder
+src/memory/mod.rs:734:placeholder
+src/memory/mod.rs:743:placeholder
 src/microkernel/main.rs:1069:for-now
 src/microkernel/main.rs:1175:for-now
 src/microkernel/main.rs:2249:deferred
