@@ -29,6 +29,14 @@ SHELL := /bin/bash
 
 KERNEL := target/x86_64-unknown-none/release/cambios_microkernel
 ISO := cambios.iso
+# Scratch files a recipe makes on the way to an image or a QEMU run: signed
+# copies of modules, a writable copy of the UEFI variable store, a USB
+# readback. The directory is inside the checkout and owned by whoever
+# builds, so no other local user can plant a symlink at one of its paths
+# the way one can at a fixed name in the shared /tmp, and two checkouts
+# building at once do not overwrite each other's files. It sits under
+# target/, so `make clean` removes it.
+STAGE_DIR := target/stage
 LIMINE_DIR := $(HOME)/.cache/cambios/limine
 # The upstream branch moves with every binary release; the commit is the
 # release this tree is built and booted against (v8.7.0). A fresh clone
@@ -763,12 +771,12 @@ run-gui: iso disk-img
 		-display $(QEMU_GUI_DISPLAY)
 
 run-uefi: iso
-	@cp $(EFI_VARS_X86) /tmp/cambios-efivars.fd
+	@mkdir -p $(STAGE_DIR) && cp $(EFI_VARS_X86) $(EFI_VARS_RUN_X86)
 	qemu-system-x86_64 \
 		-cpu $(QEMU_CPU_X86) \
 		-cdrom $(ISO) \
 		-drive if=pflash,format=raw,readonly=on,file=$(EFI_FW_X86) \
-		-drive if=pflash,format=raw,file=/tmp/cambios-efivars.fd \
+		-drive if=pflash,format=raw,file=$(EFI_VARS_RUN_X86) \
 		-serial mon:stdio \
 		-m 4G \
 		-no-reboot
@@ -798,9 +806,10 @@ img-x86: iso manifest-profile
 	# image. iso_root keeps the plain one so the ISO never carries it.
 	if [ "$(PROFILE)" = "headless" ]; then \
 		$(MAKE) shell SHELL_FEATURES=headless-input && \
-		cp $(ELF_shell_x86_64) /tmp/shell-headless-signed.elf && \
-		$(SIGN_ELF) $(SIGN_FLAGS) /tmp/shell-headless-signed.elf && \
-		mcopy -o -i $(IMG_X86) /tmp/shell-headless-signed.elf ::/boot/shell.elf; \
+		mkdir -p $(STAGE_DIR) && \
+		cp $(ELF_shell_x86_64) $(STAGE_DIR)/shell-headless-signed.elf && \
+		$(SIGN_ELF) $(SIGN_FLAGS) $(STAGE_DIR)/shell-headless-signed.elf && \
+		mcopy -o -i $(IMG_X86) $(STAGE_DIR)/shell-headless-signed.elf ::/boot/shell.elf; \
 	fi
 	@echo "=== $(IMG_X86) ready ($(PROFILE) manifest) ==="
 	@echo "To write to USB: make usb DEVICE=/dev/diskN  (or: sudo dd if=$(IMG_X86) of=/dev/diskN bs=1M)"
@@ -823,15 +832,18 @@ EFI_FW_DIRS := /opt/homebrew/Cellar/qemu /usr/local/Cellar/qemu /usr/local/share
 efi_fw = $(shell find $(EFI_FW_DIRS) -name '$(1)' 2>/dev/null | head -1)
 EFI_FW_X86 ?= $(call efi_fw,edk2-x86_64-code.fd)
 EFI_VARS_X86 ?= $(call efi_fw,edk2-i386-vars.fd)
+# The writable copy a UEFI run boots with, fresh for each run, so a run
+# starts from the firmware's shipped variables, not the last run's.
+EFI_VARS_RUN_X86 := $(STAGE_DIR)/efivars-x86_64.fd
 
 # Test x86_64 FAT image in QEMU UEFI (validates the image before writing to USB)
 run-img-x86: img-x86
-	@cp $(EFI_VARS_X86) /tmp/cambios-efivars.fd
+	@mkdir -p $(STAGE_DIR) && cp $(EFI_VARS_X86) $(EFI_VARS_RUN_X86)
 	qemu-system-x86_64 \
 		-cpu $(QEMU_CPU_X86) \
 		-drive file=$(IMG_X86),format=raw \
 		-drive if=pflash,format=raw,readonly=on,file=$(EFI_FW_X86) \
-		-drive if=pflash,format=raw,file=/tmp/cambios-efivars.fd \
+		-drive if=pflash,format=raw,file=$(EFI_VARS_RUN_X86) \
 		-serial mon:stdio \
 		-smp 2 \
 		-m 4G \
@@ -890,12 +902,12 @@ img-usb: img-x86
 
 # Test the GPT image in QEMU UEFI (validates before writing to USB)
 run-img-usb: img-usb disk-img
-	@cp $(EFI_VARS_X86) /tmp/cambios-efivars.fd
+	@mkdir -p $(STAGE_DIR) && cp $(EFI_VARS_X86) $(EFI_VARS_RUN_X86)
 	qemu-system-x86_64 \
 		-cpu $(QEMU_CPU_X86) \
 		-drive file=$(IMG_USB),format=raw \
 		-drive if=pflash,format=raw,readonly=on,file=$(EFI_FW_X86) \
-		-drive if=pflash,format=raw,file=/tmp/cambios-efivars.fd \
+		-drive if=pflash,format=raw,file=$(EFI_VARS_RUN_X86) \
 		-serial mon:stdio \
 		-smp 2 \
 		-m 4G \
@@ -970,17 +982,18 @@ verify-usb:
 	# Only the read of the raw device needs root; the readback file is
 	# written by an unprivileged dd on the far side of the pipe so the
 	# user owns it and the cleanup below can remove it.
+	mkdir -p $(STAGE_DIR)
 	sudo dd if=$(DEVICE) bs=1M skip=1 count=$(ESP_SIZE_MB) status=none \
-		| dd of=/tmp/cambios-usb-readback.img bs=1M status=none
-	dd if=$(IMG_USB) of=/tmp/cambios-usb-expected.img bs=1M skip=1 count=$(ESP_SIZE_MB) status=none
+		| dd of=$(STAGE_DIR)/usb-readback.img bs=1M status=none
+	dd if=$(IMG_USB) of=$(STAGE_DIR)/usb-expected.img bs=1M skip=1 count=$(ESP_SIZE_MB) status=none
 	sudo sgdisk -v $(DEVICE)
 	@echo "Comparing to $(IMG_USB)..."
-	@if cmp -s /tmp/cambios-usb-readback.img /tmp/cambios-usb-expected.img; then \
+	@if cmp -s $(STAGE_DIR)/usb-readback.img $(STAGE_DIR)/usb-expected.img; then \
 		echo "✓ USB ESP matches source image (verified $(ESP_SIZE_MB) MiB)"; \
-		rm -f /tmp/cambios-usb-readback.img /tmp/cambios-usb-expected.img; \
+		rm -f $(STAGE_DIR)/usb-readback.img $(STAGE_DIR)/usb-expected.img; \
 	else \
 		echo "✗ MISMATCH: USB does not match $(IMG_USB)"; \
-		echo "  Readback saved to /tmp/cambios-usb-readback.img for inspection"; \
+		echo "  Readback saved to $(STAGE_DIR)/usb-readback.img for inspection"; \
 		exit 1; \
 	fi
 
@@ -1347,19 +1360,20 @@ img-aarch64: kernel-aarch64 init-aarch64 manifest-aarch64 $(addsuffix $(SUFFIX_a
 	mcopy -i $(IMG_AARCH64) $(LIMINE_DIR)/BOOTAA64.EFI ::/EFI/BOOT/BOOTAA64.EFI
 	mcopy -i $(IMG_AARCH64) $(KERNEL_AARCH64) ::/boot/cambios_microkernel
 	# Copy + sign AArch64 boot modules (must match limine.conf module order)
-	$(foreach c,$(STAGE_aarch64),cp $(ELF_$(c)_aarch64) /tmp/$(c)-signed.elf$(NL))
-	$(foreach c,$(STAGE_aarch64),$(SIGN_ELF) $(SIGN_FLAGS) /tmp/$(c)-signed.elf$(NL))
-	$(foreach c,$(STAGE_aarch64),mcopy -i $(IMG_AARCH64) /tmp/$(c)-signed.elf ::/boot/$(c).elf$(NL))
+	rm -rf $(STAGE_DIR)/aarch64
+	mkdir -p $(STAGE_DIR)/aarch64
+	$(foreach c,$(STAGE_aarch64),cp $(ELF_$(c)_aarch64) $(STAGE_DIR)/aarch64/$(c)-signed.elf$(NL))
+	$(foreach c,$(STAGE_aarch64),$(SIGN_ELF) $(SIGN_FLAGS) $(STAGE_DIR)/aarch64/$(c)-signed.elf$(NL))
+	$(foreach c,$(STAGE_aarch64),mcopy -i $(IMG_AARCH64) $(STAGE_DIR)/aarch64/$(c)-signed.elf ::/boot/$(c).elf$(NL))
 	# ADR-018 step 8 (commit D): init + the signed manifest blob.
 	# manifest-aarch64.bin arrives signed by its prerequisite — do NOT
 	# re-sign (stacked ARCSIG trailers break verification). Staged as
 	# /boot/manifest.bin so the module name matches MANIFEST_MODULE_NAME.
-	cp $(ELF_init_aarch64) /tmp/init-signed.elf
-	$(SIGN_ELF) $(SIGN_FLAGS) /tmp/init-signed.elf
-	mcopy -i $(IMG_AARCH64) /tmp/init-signed.elf ::/boot/init.elf
-	rm -f /tmp/init-signed.elf
+	cp $(ELF_init_aarch64) $(STAGE_DIR)/aarch64/init-signed.elf
+	$(SIGN_ELF) $(SIGN_FLAGS) $(STAGE_DIR)/aarch64/init-signed.elf
+	mcopy -i $(IMG_AARCH64) $(STAGE_DIR)/aarch64/init-signed.elf ::/boot/init.elf
 	mcopy -i $(IMG_AARCH64) manifest-aarch64.bin ::/boot/manifest.bin
-	rm -f $(foreach c,$(STAGE_aarch64),/tmp/$(c)-signed.elf)
+	rm -rf $(STAGE_DIR)/aarch64
 	mcopy -i $(IMG_AARCH64) limine-aarch64.conf ::/limine.conf
 	mcopy -i $(IMG_AARCH64) limine-aarch64.conf ::/boot/limine/limine.conf
 	@echo "=== $(IMG_AARCH64) ready ==="
