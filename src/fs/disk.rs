@@ -130,6 +130,11 @@ const SB_OFF_CREATED_AT: usize = 76;
 const SB_LAST_FIELD_END: usize = 84;
 const SB_OFF_CHECKSUM: usize = 4088;
 const SB_CHECKSUM_COVER_END: usize = 4088;
+// The last fixed field (created_at, 8 bytes) ends at SB_LAST_FIELD_END,
+// and the fields stop short of the checksum; the encoder leaves the bytes
+// between them zero.
+const _: () = assert!(SB_OFF_CREATED_AT + 8 == SB_LAST_FIELD_END);
+const _: () = assert!(SB_LAST_FIELD_END <= SB_OFF_CHECKSUM);
 
 /// ARCHITECTURAL: journal region size in bytes. Matches POSIX backend's
 /// `JOURNAL_BYTES` per ADR-029 § Decision 5 — both backends use the
@@ -411,6 +416,11 @@ fn classify_superblock(buf: &Block) -> SuperblockState {
 // Record encoding / decoding
 // ============================================================================
 
+/// Encode a v1 (`ARCOREC1`) record header. Puts write v2
+/// (`encode_record_header_v2`); v1 is read, never written (ADR-010
+/// § Record), so this encoder exists to build v1 records for the
+/// decoder's tests.
+#[cfg(test)]
 fn encode_record_header(buf: &mut Block, obj: &CambiObject) -> Result<(), StoreError> {
     if obj.content.len() > MAX_CONTENT_BYTES_ON_DISK {
         return Err(StoreError::InvalidObject);
@@ -461,11 +471,6 @@ fn encode_record_header(buf: &mut Block, obj: &CambiObject) -> Result<(), StoreE
     Ok(())
 }
 
-fn encode_content_block(buf: &mut Block, content: &[u8]) {
-    buf.fill(0);
-    buf[..content.len()].copy_from_slice(content);
-}
-
 /// Parsed record-header. `None` means "slot is free" (not an error).
 struct HeaderDecoded {
     content_len: u32,
@@ -474,7 +479,6 @@ struct HeaderDecoded {
     owner: [u8; 32],
     sig_algo: SignatureAlgo,
     lineage: Option<[u8; 32]>,
-    cap_count: u16,
     created_at: u64,
     signature: SignatureBytes,
     capabilities: ObjectCapSet,
@@ -550,7 +554,6 @@ fn decode_record_header(buf: &Block) -> Result<Option<HeaderDecoded>, StoreError
         owner,
         sig_algo,
         lineage,
-        cap_count,
         created_at,
         signature,
         capabilities: caps,
@@ -684,7 +687,6 @@ struct HeaderDecodedV2 {
     owner: [u8; 32],
     sig_algo: SignatureAlgo,
     lineage: Option<[u8; 32]>,
-    cap_count: u16,
     created_at: u64,
     signature: SignatureBytes,
     capabilities: ObjectCapSet,
@@ -906,7 +908,6 @@ fn decode_record_header_v2(buf: &Block) -> Result<Option<HeaderDecodedV2>, Store
         owner,
         sig_algo,
         lineage,
-        cap_count,
         created_at,
         signature,
         capabilities: caps,
@@ -1891,7 +1892,7 @@ mod tests {
         assert_eq!(hdr.author, obj.author);
         assert_eq!(hdr.owner, obj.owner);
         assert_eq!(hdr.content_len, obj.content.len() as u32);
-        assert_eq!(hdr.cap_count, 0);
+        assert_eq!(hdr.capabilities.len(), 0);
         assert_eq!(hdr.lineage, None);
     }
 
