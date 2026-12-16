@@ -71,7 +71,9 @@ pub const POLICY_UPCALL_ATTEMPTS: u32 = 3;
 /// policy service was doing at that moment) before going quiet. Enough
 /// to see a pattern off a photo of the panel; bounded so a dead policy
 /// service cannot flood the console from the timer tick.
+#[cfg(not(test))]
 const EXPIRY_FORENSICS_MAX: u64 = 8;
+#[cfg(not(test))]
 static EXPIRY_FORENSICS_PRINTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// TUNING: ticks before a pending policy query expires and the blocked

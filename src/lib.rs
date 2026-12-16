@@ -955,9 +955,11 @@ pub fn online_cpu_count() -> usize {
 // See ADR-008 § Open Problem 9.
 
 /// Minimum tick interval between balance attempts (1 second at 100Hz).
+#[cfg(not(test))]
 const BALANCE_INTERVAL_TICKS: u64 = 100;
 
 /// Tick count at which the last balance attempt ran.
+#[cfg(not(test))]
 static LAST_BALANCE_TICK: AtomicU64 = AtomicU64::new(0);
 
 /// Attempt to rebalance tasks across CPUs.

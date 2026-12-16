@@ -75,7 +75,7 @@ src/arch/aarch64/mod.rs:218:placeholder
 src/arch/aarch64/mod.rs:220:placeholder
 src/arch/aarch64/mod.rs:222:placeholder
 src/arch/aarch64/mod.rs:391:placeholder
-src/arch/aarch64/mod.rs:1214:eventually
+src/arch/aarch64/mod.rs:1218:eventually
 src/arch/riscv64/mod.rs:119:placeholder
 src/arch/riscv64/mod.rs:121:placeholder
 src/arch/riscv64/mod.rs:123:placeholder
@@ -89,9 +89,9 @@ src/boot/riscv.rs:750:deferred
 src/fs/block.rs:174:eventually
 src/ipc/capability.rs:1332:deferred
 src/ipc/capability.rs:1391:TODO
-src/lib.rs:1319:deferred
-src/lib.rs:1327:deferred
-src/lib.rs:1335:deferred
+src/lib.rs:1321:deferred
+src/lib.rs:1329:deferred
+src/lib.rs:1337:deferred
 src/microkernel/main.rs:1067:for-now
 src/microkernel/main.rs:1173:for-now
 src/microkernel/main.rs:2247:deferred

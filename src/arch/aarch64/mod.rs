@@ -818,15 +818,19 @@ extern "C" fn fault_el1_inner(esr: u64, far: u64, elr: u64) {
 }
 
 // ============================================================================
-// SavedContext field indices (for pointer-offset access)
+// SavedContext field indices (for pointer-offset access), and the UART
+// base: debug builds only, for the context-switch log below.
 // ============================================================================
 
 /// Index of ELR_EL1 in SavedContext (gpr[0..31] then elr_el1 at index 31).
+#[cfg(debug_assertions)]
 const SAVED_CTX_ELR_INDEX: usize = 31;
 /// Index of SP_EL0 in SavedContext (index 33).
+#[cfg(debug_assertions)]
 const SAVED_CTX_SP_EL0_INDEX: usize = 33;
 
 /// PL011 UART physical base address (QEMU virt machine).
+#[cfg(debug_assertions)]
 const PL011_PHYS: u64 = 0x0900_0000;
 
 /// Debug diagnostic: log the first few context switches via raw PL011 UART.

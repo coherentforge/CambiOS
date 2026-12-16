@@ -1189,10 +1189,12 @@ pub fn is_range_in_pci_mem_bar(phys: u64, len: u64) -> bool {
 /// virtio device carries. Used here for synthetic virtio-mmio entries
 /// so user-space discovery code (e.g. `find_virtio_blk()`) recognizes
 /// them without special-casing the MMIO carrier.
+#[cfg(target_arch = "riscv64")]
 const SYNTHETIC_VIRTIO_VENDOR_ID: u16 = 0x1AF4;
 
 /// HARDWARE: virtio spec §4.2.2 — offset of the `DeviceID` register
 /// inside a virtio-mmio v1 register file.
+#[cfg(target_arch = "riscv64")]
 const VIRTIO_MMIO_DEVICE_ID_OFFSET: usize = 0x008;
 
 /// Register a virtio-mmio device discovered via the DTB.

@@ -149,6 +149,21 @@ pub fn on_timer_isr(
     // and before scheduler tick (no locks held at this point).
     #[cfg(all(not(test), target_arch = "x86_64"))]
     {
+        // The reschedule-kick diagnostic below is printed on x86_64
+        // only, so its tick and its printed flag live in this block.
+
+        /// TUNING: tick at which the BSP prints the one-shot
+        /// reschedule-kick diagnostic: 20 s at 100 Hz, past every boot
+        /// wave measured so far (QEMU ~18 s, Dell 3630 ~16 s) so the
+        /// counts cover the whole wave.
+        const RESCHED_DIAG_TICK: u64 = 2000;
+
+        /// Set once the diagnostic line found a console sink; until then
+        /// the BSP retries on every tick (a `try_print` under contention
+        /// drops).
+        static RESCHED_DIAG_PRINTED: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+
         // SAFETY: GS base initialized after boot; cpu_id is a pure read.
         let cpu_id = unsafe { crate::arch::x86_64::percpu::current_cpu_id() };
         if cpu_id == 0 {
@@ -325,16 +340,6 @@ fn switch_hint_for_current(sched: &Scheduler) -> Option<ContextSwitchHint> {
         }
     })
 }
-
-/// TUNING: tick at which the BSP prints the one-shot reschedule-kick
-/// diagnostic — 20 s at 100 Hz, past every boot wave measured so far
-/// (QEMU ~18 s, Dell 3630 ~16 s) so the counts cover the whole wave.
-const RESCHED_DIAG_TICK: u64 = 2000;
-
-/// Set once the diagnostic line found a console sink; until then the
-/// BSP retries on every tick (a `try_print` under contention drops).
-static RESCHED_DIAG_PRINTED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
 
 /// Reschedule-IPI handler, portable half. A CPU receives this interrupt
 /// when another CPU woke a task that lives on this CPU's scheduler

@@ -28,8 +28,8 @@ pub enum UserAccess {
 
 /// Shared 4-level / 4 KiB / 48-bit paging for AArch64 + RISC-V (Sv48).
 ///
-/// The walk logic, bootstrap frame pool, map/unmap/translate/reclaim
-/// operations, and `PageTableRef` are identical across both arches —
+/// The walk logic, map/unmap/translate/reclaim operations, and
+/// `PageTableRef` are identical across both arches —
 /// they only differ in how a PTE is interpreted and constructed. Those
 /// arch-specific pieces live in [`crate::arch::paging`] (one per arch,
 /// resolved at cfg time), and this module calls into them:
@@ -39,8 +39,12 @@ pub enum UserAccess {
 /// - `barrier_map` — post-mapping barrier sequence
 /// - `active_root` — read the current per-hart page-table root
 /// - `flags` submodule — permission constructors re-exported here
-/// - `early_map_mmio` — per-arch MMIO bring-up entry point, which calls
-///   back into this module's `early_map_mmio_arch` driver
+/// - `early_map_mmio` — per-arch MMIO bring-up entry point. On aarch64
+///   it calls back into this module's `early_map_mmio_arch` driver and
+///   its three-frame bootstrap pool, which are compiled for aarch64
+///   only. On riscv64 it maps nothing: the boot trampoline already
+///   covers device MMIO with 1 GiB HHDM pages (ADR-013 § Divergence,
+///   2026-04-18, "`early_map_mmio` gigapage fix").
 ///
 /// Split out from the original "AArch64-implementation gated with
 /// `#[cfg(not(target_arch = "x86_64"))]`" shape so RISC-V Sv48 can
@@ -57,8 +61,9 @@ pub mod paging {
     /// bits per arch.
     pub use ap::flags;
 
-    /// Re-export the active arch's early-boot MMIO entry point. Calls
-    /// back into `early_map_mmio_arch` below with arch-specific closures.
+    /// Re-export the active arch's early-boot MMIO entry point. On
+    /// aarch64 it calls back into `early_map_mmio_arch` below with
+    /// arch-specific closures.
     pub use ap::early_map_mmio;
 
     // ========================================================================
@@ -598,18 +603,22 @@ pub mod paging {
     ///
     /// On AArch64, Limine's HHDM does not cover device MMIO, so PL011
     /// and the GIC must be mapped into TTBR1 before serial output works.
-    /// On RISC-V, PLIC MMIO similarly must be mapped.
+    /// RISC-V needs none of this (module doc), so the pool and the
+    /// driver below are compiled for aarch64 only.
     ///
     /// 3 frames is the worst case for one new MMIO page: one each for
     /// a missing L1, L2, and L3 table. (The L0 is always present — it
     /// is the root.)
+    #[cfg(target_arch = "aarch64")]
     #[repr(C, align(4096))]
     struct BootstrapFrame([u8; 4096]);
+    #[cfg(target_arch = "aarch64")]
     static mut BOOTSTRAP_FRAMES: [BootstrapFrame; 3] = [
         BootstrapFrame([0; 4096]),
         BootstrapFrame([0; 4096]),
         BootstrapFrame([0; 4096]),
     ];
+    #[cfg(target_arch = "aarch64")]
     static BOOTSTRAP_NEXT: core::sync::atomic::AtomicUsize =
         core::sync::atomic::AtomicUsize::new(0);
 
@@ -618,8 +627,8 @@ pub mod paging {
     ///
     /// Kernel statics (`BOOTSTRAP_FRAMES`) live at kernel VAs that are
     /// *not* in the HHDM — they are part of the kernel's own mapping
-    /// (TTBR1 on AArch64, upper half of `satp` on RISC-V). We have to
-    /// walk the root to find their physical address.
+    /// (TTBR1). We have to walk the root to find their physical address.
+    #[cfg(target_arch = "aarch64")]
     unsafe fn kernel_virt_to_phys(root_phys: u64, va: u64) -> Option<u64> {
         // SAFETY: Caller guarantees root_phys is the kernel page-table root;
         // walk_to_l3_readonly walks valid HHDM-mapped tables.
@@ -638,6 +647,7 @@ pub mod paging {
     ///
     /// Uses kernel page-table walk to resolve the phys of the static
     /// frame, because the HHDM does not cover kernel static addresses.
+    #[cfg(target_arch = "aarch64")]
     unsafe fn bootstrap_alloc(root_phys: u64) -> Option<u64> {
         let idx = BOOTSTRAP_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if idx >= 3 {
@@ -650,17 +660,18 @@ pub mod paging {
         unsafe { kernel_virt_to_phys(root_phys, virt) }
     }
 
-    /// Shared driver for early MMIO bring-up. Each arch's
-    /// `early_map_mmio(pa)` calls here with its kernel root, a leaf-PTE
-    /// constructor closure (so the arch owns the exact descriptor/PTE
-    /// bits for Device memory), and a VA-targeted TLB flush closure (so
-    /// the arch owns its barrier + invalidation sequence).
+    /// Driver for early MMIO bring-up. aarch64's `early_map_mmio(pa)`
+    /// calls here with its kernel root, a leaf-PTE constructor closure
+    /// (so the arch owns the exact descriptor bits for Device memory),
+    /// and a VA-targeted TLB flush closure (so the arch owns its
+    /// barrier + invalidation sequence).
     ///
     /// # Safety
     /// - HHDM offset must already be set.
     /// - `pa` must be page-aligned and a valid MMIO physical address.
     /// - `root_phys` must be the kernel page-table root on this CPU.
     /// - Must only be called during single-core boot.
+    #[cfg(target_arch = "aarch64")]
     pub(crate) unsafe fn early_map_mmio_arch(
         pa: u64,
         root_phys: u64,
