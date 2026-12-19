@@ -1300,7 +1300,7 @@ impl Scheduler {
     }
 
     /// Combined lookup-and-arm: find the task owned by `process_id`
-    /// in this scheduler, then call [`arm_quiesce`] on it. Returns
+    /// in this scheduler, then call [`Self::arm_quiesce`] on it. Returns
     /// `None` if no task in this scheduler matches.
     ///
     /// Both the lookup and the arm happen under the caller's already-
@@ -1319,13 +1319,13 @@ impl Scheduler {
     /// Wake any task parked in `Blocked(ChannelQuiesceWait(channel_id_raw))`
     /// (ADR-027 Phase 1).
     ///
-    /// Companion to [`arm_quiesce`]: when a `complete_teardown` finishes
+    /// Companion to [`Self::arm_quiesce`]: when a `complete_teardown` finishes
     /// and the channel slot is gone, any peer that voluntarily acked via
     /// `SYS_CHANNEL_QUIESCE_ACK` (or that the scheduler hook parked at
     /// next ISR) must be moved back to `Ready` so its syscall can return.
     /// Tasks blocked on different channels are left untouched.
     ///
-    /// Mirror of [`wake_message_waiters`] — same scan, different match
+    /// Mirror of [`Self::wake_message_waiters`] — same scan, different match
     /// arm. Index-based and uncapped (see `wake_irq_waiters`); the prior
     /// 8-slot staging array would have silently dropped a 9th waiter once
     /// process↔task became 1:N.

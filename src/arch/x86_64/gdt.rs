@@ -20,8 +20,8 @@
 //! |  5-6  |   0x28   | TSS (16-byte descriptor)  |
 //!
 //! User data comes before user code because SYSRET computes:
-//!   SS = STAR[63:48] + 8 | 3      (0x10 + 8 = 0x18 | 3 = 0x1B)
-//!   CS = STAR[63:48] + 16 | 3     (0x10 + 16 = 0x20 | 3 = 0x23)
+//!   SS = `STAR[63:48]` + 8 | 3      (0x10 + 8 = 0x18 | 3 = 0x1B)
+//!   CS = `STAR[63:48]` + 16 | 3     (0x10 + 16 = 0x20 | 3 = 0x23)
 
 /// Kernel code segment selector
 pub const KERNEL_CS: u16 = 0x08;

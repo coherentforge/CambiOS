@@ -27,13 +27,13 @@
 //!      higher-half virtual address of [`kmain_riscv64`].
 //!
 //! ## Sv48 boot map (documented in linker-riscv64.ld too)
-//!
+//! ```text
 //!   L3[0]   -> L2_IDENTITY (identity 0..512 GiB via gigapage leaves)
 //!   L3[256] -> L2_IDENTITY (HHDM at 0xffff_8000_0000_0000, same table)
 //!   L3[511] -> L2_KERNEL   (L2_KERNEL[510] gigapage to physical
 //!                           0x8000_0000 — kernel at 0xffffffff80000000)
-//!
-//! The L2_IDENTITY table is shared between L3[0] and L3[256] — both
+//! ```
+//! The L2_IDENTITY table is shared between `L3[0]` and `L3[256]` — both
 //! map the same physical range, so one L2 table with 512 gigapages
 //! suffices. The kernel map uses a separate L2 table because it sits
 //! at a different L3 index and only one gigapage is populated.
@@ -43,7 +43,7 @@
 //! ## The long jump
 //!
 //! After `satp` is written, PC is still at a low physical address
-//! (0x802XXXXX) — execution continues correctly because L3[0] identity-
+//! (0x802XXXXX) — execution continues correctly because `L3[0]` identity-
 //! maps that range. But all of the kernel's *static* symbols are
 //! linked at their higher-half VMA. To reach them via sensible
 //! relative addressing, we must jump once to a higher-half PC.
@@ -138,11 +138,11 @@ impl PageTable {
 /// Sv48 root (L3) — 1 entry per 512 GiB of VA.
 static mut BOOT_L3: PageTable = PageTable::zero();
 
-/// L2 shared by identity map (L3[0]) and HHDM (L3[256]). Each of its
+/// L2 shared by identity map (`L3[0]`) and HHDM (`L3[256]`). Each of its
 /// 512 entries is a gigapage leaf covering 1 GiB of physical memory.
 static mut BOOT_L2_IDENTITY: PageTable = PageTable::zero();
 
-/// L2 for the higher-half kernel map (L3[511]). Only entry [510] is a
+/// L2 for the higher-half kernel map (`L3[511]`). Only entry `[510]` is a
 /// gigapage pointing at physical 0x8000_0000 (kernel VMA base).
 static mut BOOT_L2_KERNEL: PageTable = PageTable::zero();
 

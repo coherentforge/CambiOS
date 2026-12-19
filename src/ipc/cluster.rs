@@ -36,7 +36,7 @@ use crate::ipc::channel::ChannelId;
 /// SCAFFOLDING: maximum concurrent service clusters.
 /// Why: ADR-027 § Architecture — v1 endgame ~4–8 (rendering, storage,
 ///      audio, init coordinator), 4× headroom = 32. Memory cost
-///      (32 × Option<ClusterRecord>) is well under 64 KiB.
+///      (32 × `Option<ClusterRecord>`) is well under 64 KiB.
 /// Replace when: per-user-session clusters or hot-pluggable cluster
 ///      instantiation push past 32 live clusters. See
 ///      docs/ASSUMPTIONS.md.
@@ -722,7 +722,7 @@ impl ClusterManager {
     ///
     /// The slot stays held — `join`, `attach_channel`,
     /// `mark_member_departed` against the cluster all return
-    /// `InvalidState` until [`complete_revoke`] frees the slot.
+    /// `InvalidState` until [`Self::complete_revoke`] frees the slot.
     pub fn begin_revoke(
         &mut self,
         cluster_id: ClusterId,

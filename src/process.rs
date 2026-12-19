@@ -160,7 +160,7 @@ impl VmaTracker {
 
     /// Register a pre-determined virtual address region in the tracker.
     ///
-    /// Unlike [`allocate_region`] (which bumps `next_vaddr`), this
+    /// Unlike [`Self::allocate_region`] (which bumps `next_vaddr`), this
     /// accepts a caller-chosen `base_vaddr` — used by the ELF loader
     /// to record user segments (mapped at the ELF's `p_vaddr`) and
     /// the user stack (mapped at `DEFAULT_STACK_TOP - stack_size`).
@@ -213,7 +213,7 @@ impl VmaTracker {
     /// Allocate a virtual address region of `num_pages` pages and record
     /// `backing` for it. `SYS_ALLOC_DMA` is the caller that records a
     /// [`VmaBacking::DmaGrant`]; everything else goes through
-    /// [`allocate_region`].
+    /// [`Self::allocate_region`].
     ///
     /// Returns the base virtual address, or `None` if no slots remain.
     /// Does NOT map pages — the caller must do frame alloc + map_page.

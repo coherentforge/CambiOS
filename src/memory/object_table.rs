@@ -13,7 +13,7 @@
 //! - **Capability slots:** `[Option<ProcessCapabilities>; num_slots]`
 //!
 //! Both are sized at boot from `config::num_slots()`, which is itself
-//! derived from the active [`TableSizingPolicy`] and the bootloader's
+//! derived from the active [`crate::config::tier::TableSizingPolicy`] and the bootloader's
 //! memory map. The region is allocated directly from the
 //! [`FrameAllocator`] at init time, HHDM-mapped (using Limine's linear
 //! `phys + hhdm_offset` map), and held for the lifetime of the kernel —

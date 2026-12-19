@@ -108,12 +108,12 @@ use memory::frame_allocator::FrameAllocator;
 ///      Not a v1 concern. See docs/ASSUMPTIONS.md.
 pub const MAX_CPUS: usize = 256;
 
-/// Per-CPU scheduler instances. Each CPU owns PER_CPU_SCHEDULER[cpu_id].
+/// Per-CPU scheduler instances. Each CPU owns `PER_CPU_SCHEDULER[cpu_id]`.
 /// Indexed by logical CPU ID (0 = BSP, 1+ = APs).
 pub static PER_CPU_SCHEDULER: [IrqSpinlock<Option<Box<Scheduler>>>; MAX_CPUS] =
     [const { IrqSpinlock::new(None) }; MAX_CPUS];
 
-/// Per-CPU timer instances. Each CPU owns PER_CPU_TIMER[cpu_id].
+/// Per-CPU timer instances. Each CPU owns `PER_CPU_TIMER[cpu_id]`.
 pub static PER_CPU_TIMER: [IrqSpinlock<Option<Timer>>; MAX_CPUS] =
     [const { IrqSpinlock::new(None) }; MAX_CPUS];
 
@@ -126,7 +126,7 @@ pub static PER_CPU_TIMER: [IrqSpinlock<Option<Timer>>; MAX_CPUS] =
 pub static PER_CPU_TIMER_TICKS: [core::sync::atomic::AtomicU64; MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
 
-/// Per-CPU audit staging buffers. Each CPU writes to PER_CPU_AUDIT_BUFFER[cpu_id]
+/// Per-CPU audit staging buffers. Each CPU writes to `PER_CPU_AUDIT_BUFFER[cpu_id]`
 /// via `audit::emit()`. The BSP drain task reads from all buffers.
 /// Lock-free SPSC: no lock needed, no entry in the lock hierarchy.
 pub static PER_CPU_AUDIT_BUFFER: [audit::buffer::StagingBuffer; MAX_CPUS] =
@@ -212,7 +212,7 @@ pub const MAX_TASKS: usize = 256;
 /// Sentinel value meaning "task unassigned / no CPU".
 pub const TASK_CPU_NONE: u16 = u16::MAX;
 
-/// Global map: TASK_CPU_MAP[task_id] = logical CPU that owns the task.
+/// Global map: `TASK_CPU_MAP[task_id]` = logical CPU that owns the task.
 /// Updated during task creation, migration, and removal.
 /// Lock-free reads enable fast cross-CPU wake without scanning all schedulers.
 pub static TASK_CPU_MAP: [AtomicU16; MAX_TASKS] =

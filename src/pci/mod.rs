@@ -13,13 +13,13 @@
 //! - On **aarch64 + riscv64** the shim routes to ECAM — MMIO at
 //!   `ECAM_VIRT + (bus << 20) + (device << 15) + (function << 12) + off`
 //!   per PCIe r5.0 § 7.2.2. The caller installs the kernel VA of the
-//!   ECAM window by calling [`init_ecam`] during boot.
+//!   ECAM window by calling `init_ecam` during boot.
 //!
 //! [`scan`] walks every reachable bus — bus 0, then each bus a PCI-to-PCI
 //! bridge names as its secondary, breadth-first — devices 0..32 ×
 //! functions 0..8 through the
 //! shim, so the same scan code drives every architecture. riscv64 also
-//! has a parallel [`register_virtio_mmio`] path (see ADR-013 / R-6) that
+//! has a parallel `register_virtio_mmio` path (see ADR-013 / R-6) that
 //! synthesizes PCI-shaped entries for virtio-mmio carriers — those
 //! coexist with anything `scan` discovers via ECAM.
 //!
@@ -28,9 +28,9 @@
 //! [`scan`] is unsafe because it performs raw config-space I/O and
 //! temporarily writes all-ones to each BAR for size detection. It must
 //! be called exactly once during BSP boot, before any driver tries to
-//! claim a device. [`init_ecam`] has the same single-writer-at-boot
+//! claim a device. `init_ecam` has the same single-writer-at-boot
 //! invariant and must run first on arches that need it.
-//! [`register_virtio_mmio`] (riscv64) has the same shape.
+//! `register_virtio_mmio` (riscv64) has the same shape.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -948,7 +948,7 @@ unsafe fn walk_virtio_modern_caps(bus: u8, device: u8, function: u8) -> VirtioMo
 /// behind a PCIe root port on a bus a bus-0-only scan never reached
 /// (2026-10-30).
 ///
-/// On aarch64 / riscv64, [`init_ecam`] must run first so the MMIO window
+/// On aarch64 / riscv64, `init_ecam` must run first so the MMIO window
 /// that backs `config::read32` / `config::write32` is live; only buses
 /// inside the mapped window are visited (`config::max_bus`). A `scan()`
 /// call before ECAM init is safe but finds nothing (ECAM reads return

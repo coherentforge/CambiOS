@@ -81,7 +81,7 @@ pub struct PerCpu {
     /// Trap-entry scratch: on U→S entry the vector stashes
     /// the user's `sp` here (via `sd sp, 40(tp)`) before loading the
     /// kernel stack from `kernel_stack_top`, then immediately copies
-    /// it back into the SavedContext's gpr[2] slot once the trap
+    /// it back into the SavedContext's `gpr[2]` slot once the trap
     /// frame is allocated. Never accessed outside the trap vector.
     user_sp_scratch: u64,
     /// Trap-entry scratch for the user's `tp`: the vector moves it out of
