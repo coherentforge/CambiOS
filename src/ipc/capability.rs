@@ -975,6 +975,25 @@ impl CapabilityManager {
         self.install_registrant(process_id, endpoint)
     }
 
+    /// Proof entry to [`Self::registration_decision`], compiled only
+    /// under Kani, for the reason [`Self::install_registrant_for_proof`]
+    /// gives: the 32-byte AID comparison sets the loop bound for every
+    /// loop in a harness, and the effect half's scans of the capability
+    /// table and the process table, unwound to that bound, made the
+    /// whole call 26 million solver variables. The decision reads only
+    /// (`&self`), so a refusal changes nothing by its type, and the
+    /// effect half is not given the reservation, so what it does for an
+    /// admitted caller is what its own harnesses prove.
+    #[cfg(kani)]
+    pub fn registration_decision_for_proof(
+        &self,
+        process_id: ProcessId,
+        endpoint: EndpointId,
+        reserved_for: Option<[u8; 32]>,
+    ) -> Result<(), RegistrationError> {
+        self.registration_decision(process_id, endpoint, reserved_for)
+    }
+
     /// The registrant record of `endpoint`; `Free` for an id that is not
     /// below `MAX_ENDPOINTS`.
     pub fn endpoint_registrant(&self, endpoint: EndpointId) -> EndpointRegistrant {

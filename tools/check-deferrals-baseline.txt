@@ -87,8 +87,8 @@ src/boot/limine.rs:16:for-now
 src/boot/riscv.rs:24:deferred
 src/boot/riscv.rs:748:deferred
 src/fs/block.rs:174:eventually
-src/ipc/capability.rs:1332:deferred
-src/ipc/capability.rs:1391:TODO
+src/ipc/capability.rs:1351:deferred
+src/ipc/capability.rs:1410:TODO
 src/lib.rs:1320:deferred
 src/lib.rs:1328:deferred
 src/lib.rs:1336:deferred

@@ -335,6 +335,12 @@ mod proofs {
         assert!(caps.capability_count() as usize <= MAX_CAPS_PER_PROCESS);
     }
 
+    // The two harnesses that scan a whole capability table (P3.7, P3.11)
+    // carry `unwind(18)`, a literal the attribute requires. This fails
+    // the build when the table's `cfg(kani)` size moves and the literal
+    // has not.
+    const _: () = assert!(MAX_CAPS_PER_PROCESS + 2 == 18);
+
     /// P3.7 — When the table is full (`count == MAX_CAPS_PER_PROCESS`) and
     /// the endpoint is not already present, `grant` returns
     /// `Err(CapabilityFull)` without mutating state.
@@ -350,8 +356,10 @@ mod proofs {
     /// proof can no longer drift out of sync with the table capacity (the
     /// 32→64 bump previously left this harness asserting against 32 and it
     /// failed silently because the suite is not in any commit gate).
+    /// The unwind bound is that capacity under `cfg(kani)`, 16, plus the
+    /// loop exit and one spare; it was 66, sized for the kernel's 64.
     #[kani::proof]
-    #[kani::unwind(66)]
+    #[kani::unwind(18)]
     fn proof_grant_at_capacity_rejects_new_endpoint() {
         let mut caps = ProcessCapabilities::new(ProcessId::new(1, 0));
 
@@ -539,11 +547,15 @@ mod proofs {
     /// and every system-cap query returns `Ok(false)`.
     // Unwind covers the per-process capability-array scan inside
     // `revoke_all_for_process` / `verify_access`, which is
-    // `MAX_CAPS_PER_PROCESS` (64) slots wide. Sized as table + headroom,
-    // matching P3.7; the prior value (34) was correct for the 32-slot table
-    // and silently became insufficient after the 32→64 bump.
+    // `MAX_CAPS_PER_PROCESS` slots wide: 16 under `cfg(kani)`, so 18 with
+    // the loop exit and one spare (the `const` assertion above P3.7 ties
+    // the number to the constant). It was 66, sized for the kernel's 64-slot
+    // table, which this crate does not compile; every other loop in the
+    // harness was unwound 66 times with it, and the formula had reached
+    // 21.4 million solver variables (6.8 million at 18, 2026-12-18). An
+    // unwind bound that is too small fails the harness: Kani checks it.
     #[kani::proof]
-    #[kani::unwind(66)]
+    #[kani::unwind(18)]
     fn proof_revoke_all_clears_endpoints_and_system_caps() {
         let mut mgr = make_manager(3);
         let pid = ProcessId::new(1, 0);
@@ -764,18 +776,37 @@ mod proofs {
         assert!(mgr.endpoint_registrant(EndpointId(probe)) != EndpointRegistrant::Held(leaving));
         assert!(mgr.endpoint_registrant(EndpointId(a)) == EndpointRegistrant::Free);
         assert!(mgr.endpoint_registrant(EndpointId(c)) == EndpointRegistrant::Held(staying));
-        // Freed means first-come again.
-        assert!(mgr.register_endpoint(staying, EndpointId(a), None).is_ok());
+        // Freed means first-come again: the decision admits another
+        // process. (The decision half alone. A fourth whole registration
+        // here was a fifth of the harness's solver state, 16.7 million
+        // variables against 13.5 million, and what it would add is the
+        // effect, which other harnesses prove.)
+        assert!(mgr.registration_decision_for_proof(staying, EndpointId(a), None).is_ok());
     }
 
     /// C-20 — a reserved endpoint admits exactly the reservation's AID.
-    /// For a caller bound to one AID and every reservation AID:
-    /// registration succeeds if and only if the two are equal; when it
-    /// fails it is `Err(NotReservationOwner)`, the caller holds no right
-    /// on the endpoint and the record is `Free`. A caller with no
-    /// Principal bound is refused whatever the reservation. (The caller's
-    /// AID is one fixed value: with both sides symbolic the harness took
-    /// over five minutes to solve, and the comparison is symmetric.)
+    /// For every endpoint id, every AID a caller is bound to and every
+    /// reservation AID: the registration's decision admits the caller if
+    /// and only if the two AIDs are equal, and refuses with
+    /// `NotReservationOwner` otherwise. A caller with no Principal bound
+    /// is refused whatever the reservation, and so is one whose bind was
+    /// refused (C-19), so a reservation that names the all-zero AID or
+    /// the kernel origin admits no process.
+    ///
+    /// The harness enters at the decision half
+    /// (`registration_decision_for_proof`). Through `register_endpoint`
+    /// the 34-iteration bound the AID comparison needs applied to the
+    /// effect half's scans as well: 26.5 million solver variables and 140
+    /// million clauses, and from 2026-12-15 the CI job stopped inside
+    /// this harness with its runner shut down. On the decision alone it
+    /// is 1.75 million, and both AIDs can be symbolic; through the whole
+    /// call the caller's was one fixed value. What the whole call adds is by
+    /// type and by the effect's own harnesses: the decision takes
+    /// `&self`, so a refusal changes nothing; `register_endpoint` returns
+    /// a refusal before the effect; and the effect half is not given the
+    /// reservation, so for an admitted caller it is what
+    /// `proof_registration_confers_send_and_receive_only` and the
+    /// harnesses on a replaced registrant prove.
     ///
     /// Unwind covers: the 32-byte AID comparisons (`memcmp`, 32
     /// iterations) and the `make_manager` init loop (3 iterations).
@@ -788,25 +819,25 @@ mod proofs {
         mgr.register_process(caller).unwrap();
         mgr.register_process(unbound).unwrap();
 
-        let caller_aid = [0x5A_u8; 32];
-        assert!(mgr.bind_principal(caller, super::ipc::Principal::from_aid(caller_aid)).is_ok());
+        let caller_aid: [u8; 32] = kani::any();
+        let bound = mgr
+            .bind_principal(caller, super::ipc::Principal::from_aid(caller_aid))
+            .is_ok();
         let reserved_aid: [u8; 32] = kani::any();
-        let endpoint = EndpointId(5);
+        let id: u32 = kani::any();
+        kani::assume(id != 0 && (id as usize) < MAX_ENDPOINTS);
+        let endpoint = EndpointId(id);
 
         assert!(matches!(
-            mgr.register_endpoint(unbound, endpoint, Some(reserved_aid)),
+            mgr.registration_decision_for_proof(unbound, endpoint, Some(reserved_aid)),
             Err(RegistrationError::NotReservationOwner)
         ));
 
-        let result = mgr.register_endpoint(caller, endpoint, Some(reserved_aid));
-        if caller_aid == reserved_aid {
-            assert!(result.is_ok());
-            assert!(mgr.endpoint_registrant(endpoint) == EndpointRegistrant::Held(caller));
-            assert!(mgr.verify_access(caller, endpoint, SEND_AND_RECEIVE).is_ok());
+        let decision = mgr.registration_decision_for_proof(caller, endpoint, Some(reserved_aid));
+        if bound && caller_aid == reserved_aid {
+            assert!(decision.is_ok());
         } else {
-            assert!(matches!(result, Err(RegistrationError::NotReservationOwner)));
-            assert!(mgr.endpoint_registrant(endpoint) == EndpointRegistrant::Free);
-            assert!(mgr.verify_access(caller, endpoint, CapabilityRights::RECV_ONLY).is_err());
+            assert!(matches!(decision, Err(RegistrationError::NotReservationOwner)));
         }
     }
 
