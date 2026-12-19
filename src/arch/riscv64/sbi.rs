@@ -208,7 +208,7 @@ const SBI_IPI_SEND_IPI: u64 = 0;
 /// Must be called from S-mode. Targets will take a trap on the
 /// S-mode software interrupt vector (`scause` = `1 << 63 | 1`); the
 /// caller is responsible for ensuring those harts have
-/// [`sstatus.SIE`] + `sie.SSIE` enabled and a handler ready to
+/// `sstatus.SIE` + `sie.SSIE` enabled and a handler ready to
 /// consume the shootdown payload.
 #[inline]
 pub unsafe fn sbi_send_ipi(hart_mask: u64, hart_mask_base: u64) -> i64 {

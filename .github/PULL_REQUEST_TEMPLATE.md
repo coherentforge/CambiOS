@@ -8,7 +8,7 @@
 ## Verification
 
 <!-- What you ran and what it printed. The checks CONTRIBUTING.md names for your lane: -->
-<!-- kernel: make check-all, make test, make check-clippy; user crates: make check-user, make test-user -->
+<!-- kernel: make check-all, make test, make check-clippy, make check-rustdoc; user crates: make check-user, make test-user -->
 <!-- a boot-visible change: make run-quiet exit code, or the arch's run target -->
 
 ## Checklist

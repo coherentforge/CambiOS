@@ -4,7 +4,7 @@
 //! Interrupt handling subsystem
 //!
 //! On x86_64 every vector enters through one trap path ([ADR-040] § 3,
-//! `arch::x86_64::trap`) and lands in [`x86_trap`], which decides what the
+//! `arch::x86_64::trap`) and lands in `x86_trap`, which decides what the
 //! vector means:
 //!
 //! - 0-31: CPU exceptions. Every one has a decision ([ADR-040] § 4): from

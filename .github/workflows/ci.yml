@@ -9,6 +9,7 @@
 #   * tri-arch release build        — `make check-all` (x86_64 + aarch64 + riscv64)
 #   * host unit tests               — `make test`
 #   * unsafe discipline + warnings  — `make check-clippy`, library + kernel binary (Dev Convention 1)
+#   * kernel documentation          — `make check-rustdoc`, private items included, warnings denied
 #   * don't-grow-the-baseline lints — the pure-Python check-* gates
 #   * user crates                   — `make check-user` + `make test-user`
 #   * fuzz targets                  — `make fuzz-build` (they build; runs are manual)
@@ -133,6 +134,28 @@ jobs:
           key: clippy
       - name: make check-clippy (tri-arch)
         run: make check-clippy
+
+  # ---------------------------------------------------------------------------
+  # rustdoc — the kernel's documentation builds on all three backends with
+  # private items included and every rustdoc warning an error
+  # (`make check-rustdoc`). It fails on a doc comment that links to a name
+  # that is not there: a renamed or removed function, or bracketed prose
+  # rustdoc reads as a link. Tri-arch for the reason clippy is. The Makefile
+  # names the triples and rust-toolchain.toml installs them, so this job
+  # holds no copy of the list.
+  # ---------------------------------------------------------------------------
+  rustdoc:
+    name: rustdoc (kernel docs, tri-arch)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install pinned toolchain (rust-toolchain.toml)
+        run: rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: rustdoc
+      - name: make check-rustdoc (tri-arch)
+        run: make check-rustdoc
 
   # ---------------------------------------------------------------------------
   # Don't-grow-the-baseline content lints — pure Python (CLAUDE.md Dev

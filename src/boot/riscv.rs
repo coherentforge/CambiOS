@@ -7,7 +7,7 @@
 //! (M-mode firmware, ships with QEMU as `-bios default`) hands the
 //! kernel a physical pointer to a Flattened Device Tree (DTB) in
 //! register `a1`. This module's job is to walk the DTB, populate a
-//! [`super::BootInfo`], and call [`super::install`].
+//! [`super::BootInfo`] in place through [`super::begin_install`], and finish it.
 //!
 //! Per [ADR-013](../../docs/adr/013-riscv64-architecture-support.md)
 //! § Decision 2 the parser is hand-rolled, bounded, and minimal —

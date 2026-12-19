@@ -63,7 +63,7 @@ pub fn interrupts_enabled() -> bool {
 /// Save the current interrupt state and clear SIE (mask S-mode interrupts).
 ///
 /// Returns an opaque token (the pre-mask sstatus) to pass to
-/// [`irq_restore`]. The single masking primitive behind [`IrqSpinlock`];
+/// [`irq_restore`]. The single masking primitive behind [`crate::arch::spinlock::IrqSpinlock`];
 /// pair every call with exactly one `irq_restore`.
 #[cfg(target_os = "none")]
 #[inline]
@@ -155,7 +155,7 @@ pub mod gdt {
     ///
     /// # Safety
     /// - `tp` must already hold a valid `*mut PerCpu` (set via
-    ///   [`percpu::init_bsp`] / [`percpu::init_ap`]).
+    ///   [`super::percpu::init_bsp`] / [`super::percpu::init_ap`]).
     /// - Called from S-mode with interrupts masked.
     pub unsafe fn set_kernel_stack(stack_top: u64) {
         // PerCpu.kernel_stack_top is at offset 24 (same shape as
@@ -203,7 +203,7 @@ pub mod gdt {
 pub struct SavedContext {
     /// x0..x31. x0 is hardwired zero; its slot is kept only to make
     /// indexing uniform with register numbers. The trap handler never
-    /// writes or reads gpr[0].
+    /// writes or reads `gpr[0]`.
     pub gpr: [u64; 32],
     /// Saved PC (sepc CSR value at trap entry).
     pub sepc: u64,

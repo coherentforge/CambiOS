@@ -261,6 +261,7 @@ make check-lockfile          # lists Cargo.lock crate changes (hook, advisory)
 make check-unsafe-coverage   # Convention 1: every unsafe block has SAFETY (CI, hook)
 make check-status-freshness  # STATUS.md sync date within 7 days (hook, advisory); a field that is more than one date fails (hook, CI); CI runs --strict for Kani-total drift
 make check-clippy            # Convention 1 clippy denies and -D warnings, library + kernel binary, all three arches (CI)
+make check-rustdoc           # the kernel's docs build with private items and no rustdoc warning, all three arches: a doc link to a name that is gone fails (CI)
 # check-doc-refs is line-keyed: any edit that moves a const in a cited file trips it. Run it with the other
 # line-keyed gates after the last edit; `python3 tools/check-doc-refs.py --fix` re-anchors drifted refs.
 

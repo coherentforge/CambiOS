@@ -42,9 +42,9 @@
 //!   claim → `crate::INTERRUPT_ROUTER` lookup (`try_lock` — lock
 //!   position 8) → inline UART-RX fallback → complete.
 //!
-//! The [`INTERRUPT_ROUTER`] integration is forward-compatible: once a
+//! The [`crate::INTERRUPT_ROUTER`] integration is forward-compatible: once a
 //! user-space driver registers a TaskId for an IRQ, the dispatch path
-//! sends it the [`InterruptContext`] via the existing IPC machinery,
+//! sends it the [`crate::interrupts::InterruptContext`] via the existing IPC machinery,
 //! matching x86_64/AArch64. Until then the inline UART path provides
 //! a working signal.
 
@@ -63,7 +63,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Enable-bitmap region base (per-context enables start here).
 const REG_ENABLE_BASE: u64 = 0x2000;
-/// Per-context enable-bitmap stride (== size_of::<PlicEnableCtx>()).
+/// Per-context enable-bitmap stride (== `size_of::<PlicEnableCtx>()`).
 const REG_ENABLE_STRIDE: u64 = 0x80;
 
 /// Per-context control region base (threshold + claim/complete start here).
@@ -420,7 +420,7 @@ pub fn complete(source_id: u32) {
 /// the primary UART inline." Set by kmain after reading
 /// `BootInfo::console_irq` from the DTB; zero means "no inline
 /// handling." Diagnostic path — once a real console driver
-/// registers in [`INTERRUPT_ROUTER`], we delete the inline path.
+/// registers in [`crate::INTERRUPT_ROUTER`], we delete the inline path.
 static CONSOLE_IRQ: AtomicU32 = AtomicU32::new(0);
 
 /// Record the console IRQ for inline diagnostic handling. Called once

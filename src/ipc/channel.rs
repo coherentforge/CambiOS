@@ -36,7 +36,7 @@ use crate::ipc::{ProcessId, Principal};
 ///      command/memory channels + non-GUI services (current 7 boot modules
 ///      × ~2 data paths each) = ~60 active channels at v1 endgame. 4×
 ///      headroom over that estimate puts the ceiling at 256.
-///      Memory cost: 256 × size_of::<Option<ChannelRecord>>() ≈ 256 × ~272 B
+///      Memory cost: 256 × `size_of::<Option<ChannelRecord>>()` ≈ 256 × ~272 B
 ///      ≈ 70 KiB. ADR-030's optional stream_cap_shape + stream_state fields
 ///      added ~112 B per record vs the pre-ADR-030 ~160 B figure. Still
 ///      negligible vs the ~40 MiB MAX_FRAMES bitmap or per-process heaps.
@@ -542,7 +542,7 @@ impl ChannelManager {
         Ok(record)
     }
 
-    /// Mutable variant of [`lookup`].
+    /// Mutable variant of [`Self::lookup`].
     fn lookup_mut(&mut self, id: ChannelId) -> Result<&mut ChannelRecord, ChannelError> {
         let idx = id.index() as usize;
         if idx >= MAX_CHANNELS {

@@ -1258,7 +1258,7 @@ impl SyscallDispatcher {
     ///
     /// Args: arg1 = endpoint_id, arg2 = buf (user vaddr), arg3 = buf_len
     ///
-    /// Writes to buf: [sender_principal:32][from_endpoint_le:4][payload:N]
+    /// Writes to buf: `[sender_principal:32][from_endpoint_le:4][payload:N]`
     /// Returns total bytes written (36 + payload_len), 0 if no message.
     ///
     /// Lock ordering: IPC_MANAGER(3) → CAPABILITY_MANAGER(4), then page tables.
@@ -2154,9 +2154,9 @@ impl SyscallDispatcher {
     /// Args: arg1 = device index, arg2 = out_buf ptr, arg3 = buf_len
     ///
     /// Writes a fixed-format device descriptor to the user buffer:
-    ///   [vendor_id:2][device_id:2][class:1][subclass:1][bus:1][device:1]
-    ///   [function:1][pad:1][bar_count:1][pad:1]
-    ///   [bar0_addr:8][bar0_size:4][pad:4] × 6
+    ///   `[vendor_id:2][device_id:2][class:1][subclass:1][bus:1][device:1]`
+    ///   `[function:1][pad:1][bar_count:1][pad:1]`
+    ///   `[bar0_addr:8][bar0_size:4][pad:4]` × 6
     /// Total: 12 + 6×16 = 108 bytes
     ///
     /// Arch-agnostic: reads [`crate::pci::get_device`], which is populated
@@ -3513,8 +3513,8 @@ impl SyscallDispatcher {
     /// Args: arg1 = channel_id (u64), arg2 = out_buf, arg3 = buf_len
     ///
     /// Writes a fixed-format descriptor to the user buffer:
-    ///   [state:1][role:1][num_pages:4][creator_pid_slot:4][peer_pid_slot:4]
-    ///   [creator_vaddr:8][peer_vaddr:8][physical_base:8][created_at_tick:8]
+    ///   `[state:1][role:1][num_pages:4][creator_pid_slot:4][peer_pid_slot:4]`
+    ///   `[creator_vaddr:8][peer_vaddr:8][physical_base:8][created_at_tick:8]`
     /// Total: 46 bytes
     ///
     /// Lock ordering: CHANNEL_MANAGER(5) only.
@@ -3726,7 +3726,7 @@ impl SyscallDispatcher {
     /// SYS_CLUSTER_CREATE (44): create a `Forming` cluster.
     ///
     /// Args:
-    ///   arg1 = policy (u32; [`ClusterPolicy::from_u32`])
+    ///   arg1 = policy (u32; [`ClusterPolicy::from_u32`](crate::ipc::cluster::ClusterPolicy::from_u32))
     ///   arg2 = members_user_ptr (u64; `*const ClusterMemberSpec`)
     ///   arg3 = member_count (u32; `≤ MAX_CLUSTER_MEMBERS`)
     ///
@@ -3842,7 +3842,7 @@ impl SyscallDispatcher {
     ///
     /// Args:
     ///   arg1 = cluster_id (u64; `ClusterId::as_raw`)
-    ///   arg2 = role (u32; [`ClusterRole::from_u32`])
+    ///   arg2 = role (u32; [`ClusterRole::from_u32`](crate::ipc::cluster::ClusterRole::from_u32))
     ///
     /// Returns: 0 on success.
     ///
@@ -3920,7 +3920,7 @@ impl SyscallDispatcher {
     /// Authority: cluster's creator OR `CapabilityKind::ClusterRevoke`
     /// (manifest `cluster-revoke`).
     ///
-    /// Lock-acquisition: see [`Dispatcher::do_cluster_revoke`].
+    /// Lock-acquisition: see [`Self::do_cluster_revoke`].
     fn handle_cluster_revoke(args: SyscallArgs, ctx: &SyscallContext) -> SyscallResult {
         use crate::ipc::cluster::ClusterId;
         let cluster_id = ClusterId::from_raw(args.arg1);
