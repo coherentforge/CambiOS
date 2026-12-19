@@ -14,6 +14,12 @@ RUST_MIN_STACK=8388608 cargo test --lib --target x86_64-apple-darwin
 # is new and fails the gate.
 make check-clippy
 
+# Kernel documentation: private items included, every rustdoc warning an
+# error, all three arches. A doc comment that links to a renamed or
+# removed item fails here, and so does `[text]` in prose that rustdoc
+# reads as a link (write it as code).
+make check-rustdoc
+
 # Kernel build — x86_64 (debug + release)
 cargo build --target x86_64-unknown-none
 cargo build --target x86_64-unknown-none --release
