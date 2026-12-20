@@ -181,6 +181,8 @@ Source: [identity.md](docs/identity.md), [FS-and-ID-design-plan.md](docs/FS-and-
 | 10 | Yggdrasil peer service | Planned |
 | 11 | NVMe driver (persistent storage on real hardware) | Driver done under QEMU (2026-10-30); on the Dell the drive is identified and alive (2026-11-01); format and persistence pending |
 
+**Beta (stated 2026-12-19, discussion #81):** the CambiOS beta is a headless sandbox. It boots under KVM and runs outside code under a narrowed, audited identity ([ADR-038](docs/adr/038-sandboxed-guest-processes.md)). It has no display. This names the beta; it does not change the track order below.
+
 **Track order (decided 2026-10-30, supersedes the 2026-10-27 reorder; rationale in the stage F plan § 12):** (1) NVMe; (2) the network chain — DHCP → DNS → TCP under QEMU, I219 on the Dell, then Yggdrasil; (2.5) NTFS-read + POSIX-compat tier 1; (3) in parallel, tri-arch: the silicon rehearsal (F0 aarch64 self-boot in QEMU, F1 boards) and the full liberation path (ADR-038 sandbox → win-compat), x86 first, continuing on the Dell. Parked until measured: GUI frame rate at 1080p (ping 9–10 FPS vs 20 target), boot mouse, AP bring-up time.
 
 ### RISC-V arch port
