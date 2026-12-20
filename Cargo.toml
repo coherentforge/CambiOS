@@ -15,6 +15,16 @@ exclude = ["cambios-abi", "cambios-manifest", "cambios-fde-proto", "cambios-ccid
 # tractable). Register both so rustc's `unexpected_cfgs` lint doesn't warn.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(kani)'] }
 
+[lints.rustdoc]
+# `make check-rustdoc` builds the kernel's documentation with private items
+# included and every rustdoc warning denied. With private items documented,
+# a link from a public item's doc comment to a private item resolves, and
+# rustdoc's remaining complaint is that it would break in a public-only
+# build. Nothing builds one: the kernel is not a library anyone links, and
+# its docs exist to read the internals. Every other rustdoc lint stays at
+# its default and is denied by the gate.
+private_intra_doc_links = "allow"
+
 [lints.clippy]
 # CLAUDE.md Development Convention 1 (path a, prancy-manatee Tier 1 E2):
 # every `pub unsafe fn` must carry a `# Safety:` rustdoc section

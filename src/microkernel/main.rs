@@ -712,9 +712,9 @@ unsafe extern "C" fn kmain() -> ! {
 ///
 /// By the time we get here, the boot trampoline has already enabled
 /// Sv48 paging with:
-///   - identity map 0..512 GiB (low half, L3[0])
-///   - HHDM at 0xffff_8000_0000_0000 (L3[256], same L2 as identity)
-///   - higher-half kernel at 0xffffffff80000000 (L3[511], L2[510])
+///   - identity map 0..512 GiB (low half, `L3[0]`)
+///   - HHDM at 0xffff_8000_0000_0000 (`L3[256]`, same L2 as identity)
+///   - higher-half kernel at 0xffffffff80000000 (`L3[511]`, `L2[510]`)
 ///
 /// So we are running at the higher-half VMA, UART MMIO is reachable
 /// both via identity (low) and via HHDM, and taking `&` of any static
@@ -1036,7 +1036,7 @@ unsafe extern "C" fn kmain_riscv64(hart_id: u64, dtb_phys: u64) -> ! {
 // RISC-V scheduler integration + kernel ping task
 // ============================================================================
 
-/// Create the Scheduler + Timer and install them in PER_CPU[0].
+/// Create the Scheduler + Timer and install them in `PER_CPU[0]`.
 ///
 /// Mirrors the x86_64 / AArch64 `scheduler_init`: builds the scheduler,
 /// runs `load_boot_modules` against it (signed ELFs delivered via the

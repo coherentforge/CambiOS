@@ -392,7 +392,7 @@ impl ProcessCapabilities {
 
     /// Grant a system capability.
     ///
-    /// Endpoint capabilities use [`grant()`]; this method handles
+    /// Endpoint capabilities use [`Self::grant`]; this method handles
     /// non-endpoint capability kinds (`CreateProcess`, `CreateChannel`,
     /// and the GUI capabilities).
     pub fn grant_system(&mut self, kind: CapabilityKind) {
@@ -739,7 +739,7 @@ impl CapabilityManager {
         Ok(caps)
     }
 
-    /// Mutable variant of [`lookup`].
+    /// Mutable variant of [`Self::lookup`].
     fn lookup_mut(&mut self, process_id: ProcessId) -> Result<&mut ProcessCapabilities, CapabilityError> {
         let slot = process_id.slot() as usize;
         if slot >= self.process_caps.len() {
@@ -1338,7 +1338,7 @@ impl CapabilityManager {
     /// `revoker_principal`.
     ///
     /// This is the ADR-007 revocation primitive — the authority-checked
-    /// counterpart to the low-level [`revoke_capability`] table mutation.
+    /// counterpart to the low-level [`Self::revoke_capability`] table mutation.
     ///
     /// `revoker` is the calling process. The method takes no globals so
     /// it stays testable on a local manager instance.
@@ -1346,7 +1346,7 @@ impl CapabilityManager {
     /// After a successful return:
     /// - The capability is removed from the holder's [`ProcessCapabilities`] table.
     /// - The holder's next attempt to use the capability will fail the
-    ///   standard [`verify_access`] check with [`CapabilityError::AccessDenied`],
+    ///   standard [`Self::verify_access`] check with [`CapabilityError::AccessDenied`],
     ///   which is the current v0 signal. (Active control-IPC notification is
     ///   deferred — see the policy-service stub below.)
     ///
@@ -1387,7 +1387,7 @@ impl CapabilityManager {
     /// ADR-007 §"What revocation means" — the capability is gone the moment
     /// this method returns. The *active notification* property is the part
     /// that is stubbed; the holder learns of the revocation via its next
-    /// failed [`verify_access`] call.
+    /// failed [`Self::verify_access`] call.
     pub fn revoke(
         &mut self,
         holder: ProcessId,
@@ -1431,11 +1431,11 @@ impl CapabilityManager {
     /// Revoke every capability held by `process_id`.
     ///
     /// This is the process-exit cleanup path referenced in ADR-007 §"What
-    /// this gives us" — it is called from [`handle_exit`] to ensure stale
+    /// this gives us" — it is called from [`crate::reap::reap_process`] to ensure stale
     /// capabilities don't accumulate in the capability table after a process
     /// terminates.
     ///
-    /// Unlike [`revoke`], this method performs **no per-capability authority
+    /// Unlike [`Self::revoke`], this method performs **no per-capability authority
     /// check**: the process is already terminating, and the kernel is the
     /// sole caller. It is crate-internal and must not be exposed via syscall.
     ///
@@ -1444,7 +1444,7 @@ impl CapabilityManager {
     /// # Stubbed behavior
     ///
     /// Same channel-unmap / audit-emit / policy-cache-invalidate stubs as
-    /// [`revoke`], applied per-capability during iteration. The audit
+    /// [`Self::revoke`], applied per-capability during iteration. The audit
     /// telemetry hook will emit one `CapabilityRevoked` event per removed
     /// capability (or a single batched `ProcessTerminated` event that
     /// carries the count — that's a telemetry-design choice for whoever
@@ -1452,7 +1452,7 @@ impl CapabilityManager {
     ///
     /// Note: this removes capabilities from the process's table but does not
     /// unregister the process itself. The caller should call
-    /// [`unregister_process`] separately to drop the table entry when the
+    /// [`Self::unregister_process`] separately to drop the table entry when the
     /// process is fully cleaned up.
     pub fn revoke_all_for_process(
         &mut self,

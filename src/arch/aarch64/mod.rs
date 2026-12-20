@@ -121,8 +121,8 @@ pub fn halt_unless_on_sp_el1() {
 /// Save the current interrupt state and mask IRQs (DAIF.I set).
 ///
 /// Returns an opaque token (the pre-mask DAIF) to pass to [`irq_restore`].
-/// The single masking primitive behind [`IrqSpinlock`]; pair every call
-/// with exactly one `irq_restore`.
+/// The single masking primitive behind [`crate::arch::spinlock::IrqSpinlock`];
+/// pair every call with exactly one `irq_restore`.
 #[cfg(target_os = "none")]
 #[inline]
 pub fn irq_save_disable() -> usize {

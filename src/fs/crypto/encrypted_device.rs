@@ -130,7 +130,7 @@ impl XtsAes256 {
     }
 
     /// Decrypt one full sector in place. Inverse of
-    /// [`encrypt_sector`]. The tweak stream is identical to
+    /// [`Self::encrypt_sector`]. The tweak stream is identical to
     /// encryption (it only depends on `lba` + K2); only the inner
     /// AES operation is inverted.
     pub fn decrypt_sector(&self, sector: &mut Block, lba: u64) {
@@ -141,7 +141,7 @@ impl XtsAes256 {
     /// taking the raw 16-byte tweak directly per NIST SP 800-38E
     /// § 5.3.1 (`i` parameter). Buffer length must be a non-zero
     /// multiple of [`XTS_INNER_BLOCK_LEN`] (16). Used by the
-    /// substrate's [`encrypt_sector`] (with `tweak =
+    /// substrate's [`Self::encrypt_sector`] (with `tweak =
     /// initial_tweak_bytes(lba)`) and by NIST CAVP KAT tests
     /// (with arbitrary tweaks and data-unit sizes from the
     /// XTSGenAES256 vector set).
@@ -176,7 +176,7 @@ impl XtsAes256 {
     }
 
     /// Decrypt a single XTS data unit of arbitrary size in place.
-    /// Inverse of [`encrypt_data_unit`]; same shape, K1 inverse
+    /// Inverse of [`Self::encrypt_data_unit`]; same shape, K1 inverse
     /// applied in place of K1 forward.
     pub fn decrypt_data_unit(&self, buf: &mut [u8], tweak: [u8; XTS_INNER_BLOCK_LEN]) {
         assert!(

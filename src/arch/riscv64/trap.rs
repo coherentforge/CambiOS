@@ -32,7 +32,7 @@
 //!      program's `tp` as its anchor (ADR-040 § 9).
 //!   3. Loads the kernel stack from `PerCpu.kernel_stack_top` (off 24).
 //!   4. Copies the user's `sp` and `tp` from the PerCpu scratch slots into
-//!      the SavedContext's gpr[2] and gpr[4].
+//!      the SavedContext's `gpr[2]` and `gpr[4]`.
 //!
 //! Both branches tell the Rust handler which one ran; the handler checks
 //! it against the frame's captured `sstatus.SPP`, which the hardware
@@ -47,7 +47,7 @@
 //! S→S (kernel preempted by kernel-mode timer) behaves identically to
 //! R-3's original kernel-only vector: no PerCpu reads, no sscratch
 //! writes beyond the initial swap/swap-back pair, the full frame is
-//! allocated on the *current* sp. The frame's gpr[4] is saved but never
+//! allocated on the *current* sp. The frame's `gpr[4]` is saved but never
 //! restored: the S-mode exit keeps `tp` as it is, this hart's `PerCpu`,
 //! so a kernel context resumed on another hart (a migrated task) does
 //! not bring the saving hart's pointer with it (ADR-040 § 9).
@@ -544,7 +544,7 @@ fn report_and_halt(err: TrapError) -> ! {
 /// should restore from. For synchronous exceptions and non-switching
 /// interrupt ticks this is always the input `saved`. For a preempting
 /// timer tick it's the *next* task's SavedContext — the scheduler
-/// returned a different stack pointer via [`timer_isr_inner`] and we
+/// returned a different stack pointer via [`super::timer_isr_inner`] and we
 /// propagate it all the way back to the asm's `mv sp, a0; sret` pair.
 ///
 /// # Safety

@@ -63,7 +63,7 @@ pub fn interrupts_enabled() -> bool {
 /// Save the current interrupt state and disable maskable interrupts.
 ///
 /// Returns an opaque token (the pre-`cli` RFLAGS) to pass to
-/// [`irq_restore`]. The single masking primitive behind [`IrqSpinlock`];
+/// [`irq_restore`]. The single masking primitive behind [`crate::arch::spinlock::IrqSpinlock`];
 /// pair every call with exactly one `irq_restore`.
 #[cfg(target_os = "none")]
 #[inline]

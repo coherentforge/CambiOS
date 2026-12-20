@@ -134,7 +134,7 @@ impl BuddyAllocator {
         allocator
     }
 
-    /// In-place variant of [`new_with_reserved_prefix`] for placement-new
+    /// In-place variant of [`Self::new_with_reserved_prefix`] for placement-new
     /// contexts where materializing the full struct on the caller's stack
     /// would overflow it. The struct is ~20 KB (4 KB `allocations` + 16 KB
     /// `orders`), and `ptr::write(dst, new_with_reserved_prefix(...))`

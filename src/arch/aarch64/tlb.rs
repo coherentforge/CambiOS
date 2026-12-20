@@ -14,8 +14,8 @@
 //! - `DSB ISH`            — data synchronization barrier, inner shareable
 //! - `ISB`                — instruction synchronization barrier
 //!
-//! The TLBI operand encodes the virtual address in bits [55:12] (page-aligned,
-//! shifted right by 12). ASID is in bits [63:48] for ASID-specific invalidations.
+//! The TLBI operand encodes the virtual address in bits `[55:12]` (page-aligned,
+//! shifted right by 12). ASID is in bits `[63:48]` for ASID-specific invalidations.
 
 /// Page size shift (4KB pages = 12 bits).
 const PAGE_SHIFT: u64 = 12;

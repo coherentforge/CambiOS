@@ -4,7 +4,7 @@
 //! Limine boot protocol adapter.
 //!
 //! Reads the kernel's `limine::request::*` static responses and
-//! populates a kernel-owned [`BootInfo`]. After [`populate`] returns,
+//! populates a kernel-owned [`crate::boot::BootInfo`]. After [`populate`] returns,
 //! the rest of the kernel reads [`crate::boot::info()`] and never
 //! touches `limine::*` types directly.
 //!

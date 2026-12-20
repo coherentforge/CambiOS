@@ -3,7 +3,7 @@
 
 //! RISC-V Sv48 page-table bit encoding and MMIO bring-up.
 //!
-//! Sibling of [`crate::arch::aarch64::paging`]. The shared 4-level /
+//! Sibling of `crate::arch::aarch64::paging`. The shared 4-level /
 //! 4 KiB / 48-bit paging module in [`crate::memory::paging`] calls into
 //! this file whenever it needs to inspect or construct a PTE. See
 //! [ADR-013](../../../docs/adr/013-riscv64-architecture-support.md) for
@@ -63,7 +63,7 @@ const SATP_PPN_MASK: u64 = (1u64 << 44) - 1;
 // PTE predicates and accessors
 // ============================================================================
 
-/// True if the entry is valid (bit[0] set).
+/// True if the entry is valid (`bit[0]` set).
 #[inline]
 pub fn pte_is_valid(pte: u64) -> bool {
     pte & PTE_V != 0
@@ -176,7 +176,7 @@ pub unsafe fn active_root() -> u64 {
 ///
 /// On RISC-V there is no TTBR split — the kernel and the current user
 /// process share a single `satp`, with kernel VAs living in the top
-/// half (bit[47] sign-extended). `early_map_mmio` therefore operates on
+/// half (`bit[47]` sign-extended). `early_map_mmio` therefore operates on
 /// the same root `active_root` returns.
 ///
 /// # Safety

@@ -10,7 +10,7 @@
 //! S-mode) gives the current tick count. Timer interrupts arrive with
 //! `scause == 0x8000_0000_0000_0005` (bit 63 set → interrupt, cause 5
 //! → S-mode timer) and are dispatched via
-//! [`super::trap::rust_trap_handler`].
+//! [`super::trap::_riscv_rust_trap_handler`].
 //!
 //! ## Reload math
 //!
@@ -57,7 +57,7 @@ static RELOAD: AtomicU64 = AtomicU64::new(0);
 /// did not report `/cpus/timebase-frequency`.
 ///
 /// # Safety
-/// - [`crate::boot::install`] must have run (so `boot::info()` works).
+/// - [`crate::boot::begin_install`] and its builder's `finish` must have run (so `boot::info()` works).
 /// - Must be called with interrupts globally masked (`sstatus.SIE=0`).
 /// - Must be called once per hart during boot, after the trap vector
 ///   is installed.

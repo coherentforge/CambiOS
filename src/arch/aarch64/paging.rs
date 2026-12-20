@@ -8,8 +8,8 @@
 //! arch-specific concerns to this file:
 //!
 //! - PTE/descriptor bit constants (`DESC_*`, `ADDR_MASK`)
-//! - Table vs. leaf distinction (on AArch64 bit[1] distinguishes them
-//!   at L0/L1/L2; at L3 bit[1]=1 means "page")
+//! - Table vs. leaf distinction (on AArch64 `bit[1]` distinguishes them
+//!   at L0/L1/L2; at L3 `bit[1]=1` means "page")
 //! - Leaf and table descriptor constructors (`make_leaf_pte`,
 //!   `make_table_pte`)
 //! - Barrier sequence after installing a mapping (`barrier_map`)
@@ -53,9 +53,9 @@ pub const DESC_TABLE: u64 = 1 << 1;
 const DESC_AF: u64 = 1 << 10;
 /// Inner Shareable (for SMP coherency).
 const DESC_ISH: u64 = 0b11 << 8;
-/// AP[1]: EL0 accessible.
+/// `AP[1]`: EL0 accessible.
 const DESC_AP_EL0: u64 = 1 << 6;
-/// AP[2]: Read-only.
+/// `AP[2]`: Read-only.
 const DESC_AP_RO: u64 = 1 << 7;
 /// AttrIndx=1 (Normal memory in MAIR — see boot config).
 const DESC_ATTR_NORMAL: u64 = 1 << 2;
@@ -65,18 +65,18 @@ const DESC_ATTR_DEVICE: u64 = 0 << 2;
 const DESC_PXN: u64 = 1 << 53;
 /// UXN: User eXecute Never.
 const DESC_UXN: u64 = 1 << 54;
-/// HARDWARE: APTable[0], table descriptors only: no EL0 access below (VMSAv8-64 table descriptor).
+/// HARDWARE: `APTable[0]`, table descriptors only: no EL0 access below (VMSAv8-64 table descriptor).
 const DESC_APTABLE_NO_EL0: u64 = 1 << 61;
-/// HARDWARE: APTable[1], table descriptors only: no write access below (VMSAv8-64 table descriptor).
+/// HARDWARE: `APTable[1]`, table descriptors only: no write access below (VMSAv8-64 table descriptor).
 const DESC_APTABLE_RO: u64 = 1 << 62;
-/// HARDWARE: mask for output address bits [47:12] (VMSAv8-64 descriptor, 48-bit OA).
+/// HARDWARE: mask for output address bits `[47:12]` (VMSAv8-64 descriptor, 48-bit OA).
 pub const ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 
 // ============================================================================
 // PTE predicates and accessors (called from shared paging module)
 // ============================================================================
 
-/// True if the entry is valid (bit[0] set).
+/// True if the entry is valid (`bit[0]` set).
 #[inline]
 pub fn pte_is_valid(pte: u64) -> bool {
     pte & DESC_VALID != 0
@@ -84,8 +84,8 @@ pub fn pte_is_valid(pte: u64) -> bool {
 
 /// True if a valid entry points to a next-level page table.
 ///
-/// At L0/L1/L2 the distinction is: bit[1]=1 → table descriptor,
-/// bit[1]=0 → block descriptor. At L3 bit[1]=1 means "page" (leaf), so
+/// At L0/L1/L2 the distinction is: `bit[1]=1` → table descriptor,
+/// `bit[1]=0` → block descriptor. At L3 `bit[1]=1` means "page" (leaf), so
 /// this predicate is only meaningful at L0-L2 — the shared walk code
 /// only calls it while descending.
 #[inline]
@@ -117,7 +117,7 @@ pub fn pte_table_permits_user(pte: u64, access: crate::memory::UserAccess) -> bo
 }
 
 /// True if an L3 entry is a valid page descriptor that EL0 can `access`:
-/// AP[1] (bit 6) grants EL0 access, and a write also needs AP[2]
+/// `AP[1]` (bit 6) grants EL0 access, and a write also needs `AP[2]`
 /// (bit 7, read-only) clear. Pure; used by
 /// `memory::paging::translate_user`.
 #[inline]
@@ -289,7 +289,7 @@ pub unsafe fn early_map_mmio(phys_addr: u64) -> Result<(), &'static str> {
 /// Page permission flags for AArch64 descriptors.
 ///
 /// `PageFlags` is a thin newtype wrapping the subset of L3 descriptor
-/// bits that vary per mapping (AP[2:1], UXN, PXN, and the internal
+/// bits that vary per mapping (`AP[2:1]`, UXN, PXN, and the internal
 /// `DEVICE_MEMORY_FLAG` sentinel). `make_leaf_pte` OR's these into the
 /// final descriptor after translating `DEVICE_MEMORY_FLAG` into the
 /// AttrIndx bits.

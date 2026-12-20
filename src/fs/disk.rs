@@ -1029,18 +1029,18 @@ impl<B: BlockDevice> DiskObjectStore<B> {
 
     /// Strict-mount: read the superblock and mount if Valid; refuse
     /// for any other state (Blank, Corrupt, UnknownVersion). Unlike
-    /// [`open_or_format`], this never silently formats — it's the
+    /// [`Self::open_or_format`], this never silently formats — it's the
     /// "I know this device is supposed to have valid substrate
     /// state; if it doesn't, fail loud" variant.
     ///
-    /// The FDE first-mount path uses this: after [`OffsetBlockDevice`] +
+    /// The FDE first-mount path uses this: after [`crate::fs::block::OffsetBlockDevice`] +
     /// [`crate::fs::crypto::encrypted_device::EncryptedBlockDevice`]
     /// wrapping, the kernel checks the underlying disk's raw bytes
     /// at the substrate's data offset *before* wrapping. If those
     /// bytes are all zero, the volume is fresh-wrapped (never
-    /// substrate-formatted) and the kernel calls [`format`]. If
+    /// substrate-formatted) and the kernel calls [`Self::format`]. If
     /// they're non-zero, the volume *has* been formatted previously
-    /// — calling [`open_strict`] then distinguishes "valid +
+    /// — calling [`Self::open_strict`] then distinguishes "valid +
     /// correct master" (Valid → mount) from "valid + wrong master"
     /// (decrypted bytes are Corrupt → refuse loudly, not silently
     /// overwrite the user's data). ADR-032 § Architecture stream A
@@ -1059,7 +1059,7 @@ impl<B: BlockDevice> DiskObjectStore<B> {
     }
 
     /// Format with auto-sized geometry derived from the device's
-    /// capacity. Convenience wrapper around [`format`] for callers
+    /// capacity. Convenience wrapper around [`Self::format`] for callers
     /// that don't want to compute slot / data-block counts manually.
     /// Used by the FDE install path when the underlying volume is
     /// detected as fresh-wrap (zeros at the substrate's data
@@ -1499,7 +1499,7 @@ impl<B: BlockDevice> DiskObjectStore<B> {
         Ok(content)
     }
 
-    /// Execute the device writes described by an [`Append`] and
+    /// Execute the device writes described by an [`crate::fs::journal::Append`] and
     /// flush. Writes the pad first (if present), then the real
     /// record. Mirrors `PosixFsBackend::commit_journal_append`.
     fn commit_journal_append(

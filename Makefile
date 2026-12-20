@@ -272,7 +272,7 @@ else
   $(error SIGN_MODE=$(SIGN_MODE): the signing modes are software (the default) and yubikey)
 endif
 
-.PHONY: manifest-profile all kernel iso run run-gui run-uefi test clean distclean symbols img-x86 run-img-x86 img-usb run-img-usb usb verify-usb disk-img kernel-aarch64 img-aarch64 run-aarch64 run-aarch64-gui kernel-riscv64 img-riscv64 run-riscv64 check-all check-stable check-x86 check-clippy check-clippy-x86 check-adrs new-adr check-doc-refs update-doc-refs-baseline check-lists check-env check-elf-link check-dco install-hooks audit-taxonomy check-audit-taxonomy check-index-isolation check-deferrals update-deferrals-baseline check-fail-open update-fail-open-baseline check-sched-entries claude-preflight claude-rm sync-site sync-site-check user-elf user-elf-aarch64 sign-tool manifest manifest-headless manifest-aarch64 manifest-riscv64 mkinitrd gen-bootstrap-key format-volume bake-font bootstrap-key check-tracked-keys key-store-service-dev-piv iso-dev-piv run-quiet-dev-piv run-regress
+.PHONY: manifest-profile all kernel iso run run-gui run-uefi test clean distclean symbols img-x86 run-img-x86 img-usb run-img-usb usb verify-usb disk-img kernel-aarch64 img-aarch64 run-aarch64 run-aarch64-gui kernel-riscv64 img-riscv64 run-riscv64 check-all check-stable check-x86 check-clippy check-clippy-x86 check-rustdoc check-adrs new-adr check-doc-refs update-doc-refs-baseline check-lists check-env check-elf-link check-dco install-hooks audit-taxonomy check-audit-taxonomy check-index-isolation check-deferrals update-deferrals-baseline check-fail-open update-fail-open-baseline check-sched-entries claude-preflight claude-rm sync-site sync-site-check user-elf user-elf-aarch64 sign-tool manifest manifest-headless manifest-aarch64 manifest-riscv64 mkinitrd gen-bootstrap-key format-volume bake-font bootstrap-key check-tracked-keys key-store-service-dev-piv iso-dev-piv run-quiet-dev-piv run-regress
 
 all: iso
 
@@ -1513,18 +1513,20 @@ check-all: $(addprefix check-,$(ARCHES))
 check-stable: check-x86_64 check-aarch64
 	@echo "=== x86_64 + aarch64 build cleanly (RISC-V intentionally excluded — see Makefile comment) ==="
 
-# One build rule and one clippy rule per architecture, on the kernel
-# triple. BUILD_GATE_<arch>, where defined, runs on the built binary as the
-# second recipe line (aarch64: check-aarch64-fpsimd); an undefined one
-# expands to an empty line, which make skips. check-x86 and
+# One build rule, one clippy rule and one rustdoc rule per architecture, on
+# the kernel triple. BUILD_GATE_<arch>, where defined, runs on the built
+# binary as the second recipe line (aarch64: check-aarch64-fpsimd); an
+# undefined one expands to an empty line, which make skips. check-x86 and
 # check-clippy-x86 are the historical names for the x86_64 pair.
 define ARCH_GATE_RULES
-.PHONY: check-$(1) check-clippy-$(1)
+.PHONY: check-$(1) check-clippy-$(1) check-rustdoc-$(1)
 check-$(1): bootstrap-key
 	cargo build --target $$(KERNEL_TRIPLE_$(1)) --release
 	$$(BUILD_GATE_$(1))
 check-clippy-$(1): bootstrap-key
 	cargo clippy --target $$(KERNEL_TRIPLE_$(1)) --release --lib --bins -- -D warnings
+check-rustdoc-$(1): bootstrap-key
+	RUSTDOCFLAGS="-D warnings" cargo doc --target $$(KERNEL_TRIPLE_$(1)) --no-deps --document-private-items --lib --bins
 endef
 $(foreach a,$(ARCHES),$(eval $(call ARCH_GATE_RULES,$(a))))
 
@@ -1547,6 +1549,23 @@ check-clippy: $(addprefix check-clippy-,$(ARCHES))
 	@echo "=== clippy clean on all three architectures ==="
 
 check-clippy-x86: check-clippy-x86_64
+
+# ---------------------------------------------------------------------------
+# Tri-arch rustdoc gate. Builds the documentation of the kernel library
+# and the kernel binary on all three backends, private items included,
+# with every rustdoc warning an error. What it catches is a doc comment
+# that names something that is not there: a link to a function that was
+# renamed or removed, a `[text]` in prose that rustdoc reads as a link
+# (write it as code), an unclosed `<T>` outside a code span. Tri-arch for
+# the reason clippy is: an x86_64 build never sees the doc comments in the
+# aarch64 and riscv64 backends, and a link from portable code to an item
+# one architecture compiles resolves only there (write that one as code,
+# not as a link). The one lint left off is in Cargo.toml [lints.rustdoc],
+# with its reason. When it fails, rustdoc's own message names the file,
+# the line and the name it could not find.
+# ---------------------------------------------------------------------------
+check-rustdoc: $(addprefix check-rustdoc-,$(ARCHES))
+	@echo "=== rustdoc clean on all three architectures ==="
 
 # ---------------------------------------------------------------------------
 # Fuzzing

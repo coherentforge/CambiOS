@@ -8,7 +8,7 @@
 //! `BootInfo` struct in this module. Every adapter for a concrete boot
 //! protocol — currently `boot::limine`, planned `boot::cambios` — is
 //! responsible for populating a `BootInfo` once at very early boot via
-//! [`install`], and the rest of the kernel calls [`info`] to read it.
+//! [`begin_install`] and [`BootInfoBuilder::finish`], and the rest of the kernel calls [`info`] to read it.
 //!
 //! No `limine::*` types (or any other boot-protocol crate types) leak
 //! past the adapter. This is the seam camBIOS will plug into when it
@@ -108,7 +108,7 @@ pub const MAX_VIRTIO_MMIO_DEVICES: usize = 16;
 pub const MAX_HARTS: usize = 8;
 
 /// ARCHITECTURAL: maximum bytes captured from a module's path.
-/// Tied to [`crate::boot_modules::MAX_NAME_LEN`]; the two must stay
+/// Tied to `MAX_NAME_LEN` in [`crate::boot_modules`]; the two must stay
 /// in sync. 64 bytes accommodates every boot-module name currently
 /// shipped (`scanout-virtio-gpu` at 18 chars is the longest) with
 /// comfortable headroom for future service names.
@@ -712,7 +712,7 @@ pub fn install(info: BootInfo) {
     BOOT_INFO.install(info)
 }
 
-/// Access the BootInfo. Panics if called before [`install`]. Returns a
+/// Access the BootInfo. Panics if called before [`BootInfoBuilder::finish`]. Returns a
 /// `&'static BootInfo` because the cell lives for the lifetime of the
 /// kernel.
 pub fn info() -> &'static BootInfo {

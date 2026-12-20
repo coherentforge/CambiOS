@@ -60,8 +60,8 @@ fn current_cpu_index() -> usize {
     cpu_id as usize
 }
 
-/// HARDWARE: `ICC_IAR1_EL1.INTID` is bits [23:0]. Bits [63:24] are RES0,
-/// and a CPU interface that implements 16-bit IDs reads bits [23:16] as
+/// HARDWARE: `ICC_IAR1_EL1.INTID` is bits `[23:0]`. Bits `[63:24]` are RES0,
+/// and a CPU interface that implements 16-bit IDs reads bits `[23:16]` as
 /// RES0 too (Arm IHI 0069H.b, `ICC_IAR1_EL1`, p. 12-255).
 const IAR_INTID_MASK: u64 = 0x00FF_FFFF;
 
@@ -279,7 +279,7 @@ impl RegVal<u32> for GicrWaker {
 struct GicdRegs {
     /// 0x0000 - Distributor Control.
     ctlr: ReadWrite<u32, GicdCtlr>,
-    /// 0x0004 - Interrupt Controller Type (RO; bits[4:0] = (lines/32) - 1).
+    /// 0x0004 - Interrupt Controller Type (RO; `bits[4:0]` = (lines/32) - 1).
     typer: ReadOnly<u32>,
     _reserved_008_100: [u8; 0x0100 - 0x0008],
     /// 0x0100 - Interrupt Set-Enable, one bit per INTID (32 words).

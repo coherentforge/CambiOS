@@ -28,7 +28,7 @@
 //! - **Who may reply.** `handle_write`'s endpoint-25 intercept accepts a
 //!   write only from a process whose Principal is the manifest's
 //!   reservation owner of endpoint 25 (the block-driver row, ADR-018), and
-//!   stamps that Principal on the message. [`call`] checks the stamp again
+//!   stamps that Principal on the message. [`BlockDriverClient::call`] checks the stamp again
 //!   on receipt.
 //! - **Which request a reply answers.** Every request carries a tag from
 //!   this client's counter; a reply must echo it. A reply with another tag
@@ -44,7 +44,7 @@
 //!
 //! The handshake is the constructor: a [`BlockDriverClient`] that exists
 //! has a checked shared page and a known capacity. This also fixes where
-//! the ownership check runs: [`connect`] takes `PROCESS_TABLE` and
+//! the ownership check runs: [`BlockDriverClient::connect`] takes `PROCESS_TABLE` and
 //! `CAPABILITY_MANAGER` (lock positions 7 and 4, one at a time), so it
 //! must run with no higher-numbered lock held; both callers build the
 //! client before installing it under `OBJECT_STORE`.
