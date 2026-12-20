@@ -84,7 +84,7 @@ pub const MAX_GUEST_DEPTH: u8 = 16;
 ### 2. `SYS_SPAWN_GUEST`: image from memory, descriptor by value
 
 ```text
-SpawnGuest = 76    arg1 = descriptor_ptr (user), arg2 = descriptor_len (must equal size_of::<GuestSpawnDescriptor>())
+SpawnGuest = 79    arg1 = descriptor_ptr (user), arg2 = descriptor_len (must equal size_of::<GuestSpawnDescriptor>())
                    returns the child's generation-carrying TaskId (as SYS_SPAWN does), or a typed error
 ```
 
@@ -216,7 +216,7 @@ rsp →
 ### 7. Termination: `SYS_KILL_TASK`
 
 ```text
-KillTask = 77    arg1 = child TaskId (generation-carrying, as returned by SpawnGuest / Spawn)
+KillTask = 80    arg1 = child TaskId (generation-carrying, as returned by SpawnGuest / Spawn)
                  returns 0, or NotFound (stale generation), PermissionDenied (not a child), InvalidArg
 ```
 
@@ -228,12 +228,12 @@ This amends ADR-019's `ExitReason` with a `Killed` variant and `ExitInfo`'s wire
 
 ### 8. Audit
 
-Two taxonomy rows in `cambios-abi` (next free kinds at drafting time):
+Two taxonomy rows in `cambios-abi`, the next free kinds after `chan.peer_violation` = 23 ([ADR-007](007-capability-revocation-and-telemetry.md) § Divergence 8):
 
 ```text
-GuestSpawned = 23 => "proc.guest_spawned", Security,
+GuestSpawned = 24 => "proc.guest_spawned", Security,
     "subject=guest_pid object=host_pid arg0=depth arg1..arg3=image_hash[0..24]";
-ProcessKilled = 24 => "proc.killed", Lifecycle,
+ProcessKilled = 25 => "proc.killed", Lifecycle,
     "subject=pid arg0=killer_pid arg1=runtime_ticks";
 ```
 
@@ -327,7 +327,7 @@ Describe every runnable program in the signed manifest. **Rejected.** The manife
 
 Dependency-ordered; each step builds and passes the tri-arch gate on its own.
 
-1. **ABI.** `SyscallNumber::{SpawnGuest = 76, KillTask = 77}`, both `requires_identity`; `GuestSpawnDescriptor`, `GuestGrant`, `GUEST_GRANTS_MAX`, `GUEST_ARGS_MAX` in `cambios-abi`; `GUEST_AID_DOMAIN_TAG` and `system_caps::CREATE_GUEST = 11` in `cambios-manifest`; the two taxonomy rows; identity-gate tests updated. `CapabilityKind::CreateGuest` and its manifest mapping in `src/manifest.rs`.
+1. **ABI.** `SyscallNumber::{SpawnGuest = 79, KillTask = 80}` (76 to 78 are [ADR-039](039-network-stack-architecture.md) § 12's), both `requires_identity`; `GuestSpawnDescriptor`, `GuestGrant`, `GUEST_GRANTS_MAX`, `GUEST_ARGS_MAX` in `cambios-abi`; `GUEST_AID_DOMAIN_TAG` and `system_caps::CREATE_GUEST = 11` in `cambios-manifest`; the two taxonomy rows; identity-gate tests updated. `CapabilityKind::CreateGuest` and its manifest mapping in `src/manifest.rs`.
 2. **Loader.** `GuestVerifier`; `loader::verify_image` and `build_process` gain an image source that reads through a `UserReadSlice` page by page; the initial-stack builder (§ 6) behind an `Option<&ArgsBlob>` so existing callers pass `None`.
 3. **Spawn.** `handle_spawn_guest`: descriptor read, `CreateGuest` check, subset pre-check, mask-subset check, budget check, AID derivation, load, install with re-validation, `GuestSpawned` audit. `ProcessDescriptor` gains `syscall_ceiling`, `alloc_budget_pages`, `alloc_used_pages`, `guest_depth`.
 4. **Envelope.** Ceiling bit test in the dispatcher after the identity gate; budget accounting in `handle_allocate` / `handle_free`.
@@ -368,3 +368,11 @@ The body above reflects the current plan. Wordings it replaced are preserved her
 **Unchanged.** The decision, the verifier (`GuestVerifier`), the initial-stack builder, and every other step.
 
 **Prior wording (for the record).** "2. **Loader.** `GuestVerifier`; `load_elf_process` gains an image source that reads through a `UserReadSlice` page by page; the initial-stack builder (§ 6) behind an `Option<&ArgsBlob>` so existing callers pass `None`."
+
+### 2026-12-19 — Syscall numbers 79 and 80, audit kinds 24 and 25 (commits 63ade7f, 1aaaf49)
+
+**What changed.** § 2, § 7 and § Migration Path step 1 reserved syscall numbers 76 and 77 for `SpawnGuest` and `KillTask`, and § 8 reserved audit kinds 23 and 24 for `GuestSpawned` and `ProcessKilled`. Those were the next free values when this ADR was drafted (2026-10-27). A month later [ADR-039](039-network-stack-architecture.md) § 12 reserved syscalls 76 to 78 (`GetEntropy`, `EndpointOwner`, `WaitEndpoints`), and [ADR-007](007-capability-revocation-and-telemetry.md) § Divergence 8 reserved audit kind 23 (`chan.peer_violation`), without this record being changed. Two records then named the same three values. This one moves: `SpawnGuest` = 79, `KillTask` = 80, `GuestSpawned` = 24, `ProcessKilled` = 25. ADR-039 is Accepted, the kernel pull request that carries 76 and 23 is the next kernel work for the network stack ([STATUS.md](../../STATUS.md)), and ADR-007 states the audit kind as well; this ADR is Proposed and no step of it has begun. No code changes: when the collision was found the `SyscallNumber` enum ended at `InstallMasterKey` = 75 and the audit taxonomy at `ProcessFaulted` = 22.
+
+**Unchanged.** Both syscalls' arguments, return values and gates; both audit rows' names, classes and field layouts; `system_caps::CREATE_GUEST` = 11, which no other record claims (the manifest's highest assigned value is `UNLOCK_VOLUME` = 10).
+
+**Prior wording (for the record).** § 2: "SpawnGuest = 76". § 7: "KillTask = 77". § 8: "Two taxonomy rows in `cambios-abi` (next free kinds at drafting time):", with rows "GuestSpawned = 23" and "ProcessKilled = 24". § Migration Path step 1: "`SyscallNumber::{SpawnGuest = 76, KillTask = 77}`, both `requires_identity`".
