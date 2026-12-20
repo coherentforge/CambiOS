@@ -211,7 +211,7 @@ higher addresses
 rsp →
 ```
 
-16-byte aligned at `argc`. Manifest-spawned processes keep today's bare stack (`argc = 0` is not written; nothing reads it) so no existing service changes. `AT_RANDOM` is filled from the kernel's timer-derived seed today, which is weak; musl uses it for the stack-protector canary and `AT_RANDOM`'s quality bounds that defence. **Revisit when:** a kernel entropy source lands (`SYS_GET_RANDOM` or a hardware RNG driver), at which point this field is the first consumer.
+16-byte aligned at `argc`. Manifest-spawned processes keep today's bare stack (`argc = 0` is not written; nothing reads it) so no existing service changes. `AT_RANDOM` is filled from the kernel's timer-derived seed today, which is weak; musl uses it for the stack-protector canary and `AT_RANDOM`'s quality bounds that defence. The kernel entropy source this waits for is specified: `GetEntropy` ([ADR-039](039-network-stack-architecture.md) § 12), which reads the CPU's hardware generator and nothing else, and returns `Enosys` on a CPU without one (riscv64 today). The network stack is its first consumer; this field is the second. **Revisit when:** `GetEntropy` is on `main`. The decision then is what fills the field on a CPU with no generator: the timer-derived seed, or a refused spawn.
 
 ### 7. Termination: `SYS_KILL_TASK`
 
@@ -341,7 +341,7 @@ The libc port and the agent sandbox host proper are consumers that start at step
 
 - **Linux-ABI binary compatibility (guest syscalls trapped to a personality server).** The descriptor's `flags` reserves the redirect bit. **Revisit when:** a specific Linux binary that cannot be recompiled against the libc port is the blocker (Node without a musl build is the likely first).
 - **JIT pages.** § 9. **Revisit when:** the first JIT guest is a consumer.
-- **Entropy for `AT_RANDOM`.** § 6. **Revisit when:** a kernel entropy source lands.
+- **Entropy for `AT_RANDOM`.** § 6. **Revisit when:** `GetEntropy` ([ADR-039](039-network-stack-architecture.md) § 12) is on `main`.
 - **CPU-time quotas.** § 6. **Revisit when:** multi-tenant guests in one VM.
 - **Subtree kill.** § 7. **Revisit when:** an unresponsive intermediate guest blocks a host's teardown.
 - **Guest acting as a Persona.** Option E. **Revisit when:** signed artefacts from inside a guest are required.
@@ -376,3 +376,11 @@ The body above reflects the current plan. Wordings it replaced are preserved her
 **Unchanged.** Both syscalls' arguments, return values and gates; both audit rows' names, classes and field layouts; `system_caps::CREATE_GUEST` = 11, which no other record claims (the manifest's highest assigned value is `UNLOCK_VOLUME` = 10).
 
 **Prior wording (for the record).** § 2: "SpawnGuest = 76". § 7: "KillTask = 77". § 8: "Two taxonomy rows in `cambios-abi` (next free kinds at drafting time):", with rows "GuestSpawned = 23" and "ProcessKilled = 24". § Migration Path step 1: "`SyscallNumber::{SpawnGuest = 76, KillTask = 77}`, both `requires_identity`".
+
+### 2026-12-19 — The entropy deferral names `GetEntropy` (commit 63ade7f)
+
+**What changed.** § 6 and § Open Questions deferred the quality of `AT_RANDOM` until "a kernel entropy source" existed, named it `SYS_GET_RANDOM` or a hardware RNG (random number generator) driver, and called this field its first consumer. [ADR-039](039-network-stack-architecture.md) § 12 has since specified that source as the `GetEntropy` syscall, for the network stack's initial sequence numbers. Both deferrals now name it as their trigger, § 6 says the network stack is the first consumer, and § 6 records the one thing `GetEntropy`'s contract leaves open here: it returns `Enosys` on a CPU with no hardware generator and never substitutes software randomness, so the revisit has to decide what fills the field there.
+
+**Unchanged.** The initial-stack layout and its 16 bytes of `AT_RANDOM` material; the field is filled from the timer-derived seed until the revisit. Which of the two answers (the weak seed, or a refused spawn) is not decided here.
+
+**Prior wording (for the record).** § 6: "**Revisit when:** a kernel entropy source lands (`SYS_GET_RANDOM` or a hardware RNG driver), at which point this field is the first consumer." § Open Questions: "- **Entropy for `AT_RANDOM`.** § 6. **Revisit when:** a kernel entropy source lands."
