@@ -8,7 +8,7 @@ paths:
 
 # Syscall Numbers
 
-The canonical list is the `SyscallNumber` enum in [cambios-abi/src/lib.rs](../../cambios-abi/src/lib.rs) ([ADR-024](../../docs/adr/024-syscall-abi-crate.md)); [src/syscalls/mod.rs](../../src/syscalls/mod.rs) re-exports it. That enum is the ABI. Run `make stats` for the current count. The per-syscall summaries below describe *behavior*, not *existence*; if you need the authoritative list of numbers, read the enum.
+The canonical list is the `SyscallNumber` enum in [cambios-abi/src/lib.rs](../../cambios-abi/src/lib.rs) ([ADR-024](../../docs/adr/024-syscall-abi-crate.md)); [src/syscalls/mod.rs](../../src/syscalls/mod.rs) re-exports it. That enum is the ABI. Run `make stats` for the current count. The per-syscall summaries below describe *behavior*, not *existence*; if you need the authoritative list of numbers, read the enum. The enum does not show a number an ADR has reserved and no commit has added; [Numbers an ADR has reserved](#numbers-an-adr-has-reserved) below does.
 
 Handlers live in [src/syscalls/dispatcher.rs](../../src/syscalls/dispatcher.rs). All IPC syscalls go through capability + interceptor checks and stamp `sender_principal`. Only the non-obvious gotchas / ABIs / restrictions are listed below:
 
@@ -28,3 +28,19 @@ Handlers live in [src/syscalls/dispatcher.rs](../../src/syscalls/dispatcher.rs).
 - **ChannelCreate**: needs `CreateChannel` system cap; roles are Producer / Consumer / Bidirectional ([ADR-005](../../docs/adr/005-ipc-primitives-control-and-bulk.md)). **ChannelAttach**: kernel verifies caller's Principal matches `peer_principal` from create; maps pages RO/RW per role. The state check, the mapping and the commit run under one `CHANNEL_MANAGER` hold (nesting `PROCESS_TABLE` → `FRAME_ALLOCATOR`), and any failure after the region is allocated unmaps and releases it: a failed attach leaves the caller no mapping. Taken as three sections, the creator could close the channel mid-map and the caller kept a writable mapping of the freed frames (sandbox review R2, 2026-11-23).
 - **Slot 36 (was ModuleReady)**: retired at ADR-018 step 9 with the boot-release chain; never reused (slot-18 discipline). Readiness is `cambios_libsys_rt::ready()` — an ordinary IPC write of `READY_PING_TAG` to init's endpoint 1; init matches the kernel-stamped sender AID against the manifest entry.
 - **Spawn**: requires `CapabilityKind::CreateProcess` ([ADR-008](../../docs/adr/008-boot-time-sized-object-tables.md)). Manifest-only. Row lookup by name (unknown ⇒ `InvalidArg`), then the row's `SpawnAuthority` (`InitOnly` for boot-wave rows, `AnyCreateProcessHolder` for on-demand apps), then the signed-ELF load in three steps, each under its own locks: `loader::verify_image` with no lock held, `build_process` under `PROCESS_TABLE → FRAME_ALLOCATOR`, `place_task` under the home CPU's scheduler lock alone, which leaves the task `Created` (not runnable). Then `register_and_install_row` installs exactly the row's grants and binds its derived AID, then `Scheduler::admit` makes the task Ready. A failure during the load frees what the load built and says which kind it was (`spawn_load_error`): `PermissionDenied` for a binary the verifier refused (the `binary_rejected` audit event carries the reason), `InvalidArg` for one that does not parse, `OutOfMemory` when the process could not be built or placed; for the policy service that last one covers a manifest-blob mapping failure. A failure after the load discards the task and the process and returns `PermissionDenied` + a `syscall_denied` audit event ([ADR-018](../../docs/adr/018-init-process-and-boot-manifest.md) § 5): no spawned process runs without its identity.
+
+## Numbers an ADR has reserved
+
+A number is taken from the moment an ADR reserves it ([cambios-abi/src/lib.rs](../../cambios-abi/src/lib.rs) § Stability: assigned or reserved, never reused), and the code cannot show a reservation. This table does, for the three append-only number spaces. An ADR that reserves a number takes the next one above both the code's highest and this table's highest for that space, and adds its row in the same change. The row is removed by the commit that adds the number to the code. The table exists because [ADR-038](../../docs/adr/038-sandboxed-guest-processes.md) and [ADR-039](../../docs/adr/039-network-stack-architecture.md) both reserved syscalls 76 and 77 and audit kind 23 from 2026-11-28 to 2026-12-19 (ADR-038 § Divergence 2026-12-19).
+
+| Space (where the code's list is) | Number | Name | Reserved by |
+|---|---|---|---|
+| Syscall (`SyscallNumber`, cambios-abi) | 76 | `GetEntropy` | ADR-039 § 12 |
+| Syscall | 77 | `EndpointOwner` | ADR-039 § 12 |
+| Syscall | 78 | `WaitEndpoints` | ADR-039 § 12 |
+| Syscall | 79 | `SpawnGuest` | ADR-038 § 2 |
+| Syscall | 80 | `KillTask` | ADR-038 § 7 |
+| Audit kind (`AuditEventKind`, cambios-abi) | 23 | `chan.peer_violation` | [ADR-007](../../docs/adr/007-capability-revocation-and-telemetry.md) § Divergence 8, ADR-039 § 12 |
+| Audit kind | 24 | `GuestSpawned` | ADR-038 § 8 |
+| Audit kind | 25 | `ProcessKilled` | ADR-038 § 8 |
+| System capability (`system_caps`, cambios-manifest) | 11 | `CREATE_GUEST` | ADR-038 § 1 |
