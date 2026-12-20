@@ -6,7 +6,7 @@ This walkthrough used to live in CLAUDE.md but was moved to `docs/dev-notes/` be
 
 ---
 
-**(1) Declare the variant** — [src/syscalls/mod.rs](../../src/syscalls/mod.rs), in the `SyscallNumber` enum.
+**(1) Declare the variant** — [cambios-abi/src/lib.rs](../../cambios-abi/src/lib.rs), in the `SyscallNumber` enum ([ADR-024](../adr/024-syscall-abi-crate.md); [src/syscalls/mod.rs](../../src/syscalls/mod.rs) re-exports it).
 ```rust
 /// SYS_TRY_RECV_MSG (37): non-blocking variant of RecvMsg. Returns 0
 /// immediately if no message is queued, instead of parking the task
