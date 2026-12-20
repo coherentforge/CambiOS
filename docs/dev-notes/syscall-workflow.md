@@ -15,6 +15,8 @@ TryRecvMsg = 37,
 ```
 *Skipping:* userspace hits `SyscallError::Enosys` because `from_u64` doesn't know the number.
 
+*The number:* the next one above both the enum's highest and the highest in [.claude/rules/syscalls.md § Numbers an ADR has reserved](../../.claude/rules/syscalls.md#numbers-an-adr-has-reserved). An ADR may have reserved a number the enum does not show yet. If the syscall being added is one of those rows, it takes that number and the same commit removes the row. `make check-adrs` fails on a row the enum has reached, and on an ADR that reserves a number with no row.
+
 **(2) Classify identity requirement** — same file, `requires_identity()` match.
 ```rust
 Self::Write | Self::Read | Self::RecvMsg | Self::TryRecvMsg |

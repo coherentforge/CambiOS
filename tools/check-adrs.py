@@ -24,19 +24,38 @@ tools/check-adrs-line-anchors-baseline.txt, most of them in Divergence
 entries that are kept as written; the list may only shrink, so an
 entry whose anchor is gone is an error too.
 
+Also checks the numbers ADRs reserve ahead of the code, in the three
+append-only spaces: syscall numbers (`SyscallNumber`, cambios-abi),
+audit kinds (`AuditEventKind`, cambios-abi) and system capabilities
+(`system_caps`, cambios-manifest). A number is taken from the moment an
+ADR reserves it, and the code cannot show that: ADR-038 and ADR-039
+both reserved syscalls 76 and 77 and audit kind 23 from 2026-11-28 to
+2026-12-19, found by reading. A reservation is a number above the
+code's highest that an ADR body states in one of four shapes:
+`Name = N` with a CamelCase name (a syscall), `Name = N => "a.b"` or
+`a.b` followed by "is audit kind N" or "(kind N" (an audit kind), and
+`system_caps::NAME = N`. The check refuses two names for one number, two
+numbers for one name, a reservation that .claude/rules/syscalls.md
+§ Numbers an ADR has reserved does not list, and a row of that table
+that no ADR body states or whose number the code has reached. It reads
+an ADR only up to its `## Divergence` heading: the appendix keeps
+superseded wording, old numbers included, so a reservation stated
+only there is not seen.
+
 Regenerates docs/adr/INDEX.md from scanned metadata on every run.
 
 Exit status:
-  0 — all references resolve cleanly and the reading map is complete
+  0 — all references resolve cleanly, the reading map is complete and
+      no reserved number is claimed twice or missing from the table
   1 — one or more stale or invalid references found, an ADR the
-      reading map does not name, a new line anchor, or a baseline
-      entry whose anchor is gone
+      reading map does not name, a new line anchor, a baseline
+      entry whose anchor is gone, or a reserved-number error
   2 — ADR directory missing or unreadable
 
-Scope: ADR-to-ADR references, and the reading map's coverage of the
-ADR set. Other references from CLAUDE.md, STATUS.md or other project
-docs are out of scope; if they develop drift problems, extend this
-tool rather than adding a second.
+Scope: ADR-to-ADR references, the reading map's coverage of the ADR
+set, and the numbers ADR bodies reserve. Other references from
+CLAUDE.md, STATUS.md or other project docs are out of scope; if they
+develop drift problems, extend this tool rather than adding a second.
 """
 
 import re
@@ -53,6 +72,39 @@ LINE_ANCHOR_BASELINE = ROOT / "tools" / "check-adrs-line-anchors-baseline.txt"
 # A markdown link target that ends in a line anchor: `(path#L12)`,
 # `(path#L12-L40)`.
 LINE_ANCHOR_RE = re.compile(r"\]\(([^)\s]*#L\d+(?:-L?\d+)?)\)")
+
+RESERVED_TABLE = ROOT / ".claude" / "rules" / "syscalls.md"
+RESERVED_HEADING = "## Numbers an ADR has reserved"
+SYSCALL, AUDIT_KIND, SYSTEM_CAP = "syscall", "audit kind", "system capability"
+# Each space: the file whose list is the code's, and how to read the
+# highest assigned number out of it (`highest_assigned`).
+SPACES = {
+    SYSCALL: (
+        ROOT / "cambios-abi" / "src" / "lib.rs",
+        re.compile(r"^pub enum SyscallNumber \{$(.*?)^\}$", re.MULTILINE | re.DOTALL),
+        re.compile(r"^\s+[A-Z]\w*\s*=\s*(\d+),", re.MULTILINE),
+    ),
+    AUDIT_KIND: (
+        ROOT / "cambios-abi" / "src" / "audit.rs",
+        None,
+        re.compile(r"^\s+[A-Z]\w*\s*=\s*(\d+)\s*=>\s*\"", re.MULTILINE),
+    ),
+    SYSTEM_CAP: (
+        ROOT / "cambios-manifest" / "src" / "lib.rs",
+        re.compile(r"^pub mod system_caps \{$(.*?)^\}$", re.MULTILINE | re.DOTALL),
+        re.compile(r"^\s+pub const [A-Z][A-Z0-9_]*: u32\s*=\s*(\d+);", re.MULTILINE),
+    ),
+}
+# The shapes in which an ADR states a number. A syscall is a CamelCase
+# name, so an upper-case constant (`MAX_PROCESSES = 65536`) is not one;
+# an audit-kind row (`Name = 24 => "a.b"`) is not one either.
+SYSCALL_CLAIM_RE = re.compile(
+    r"\b([A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)*)`?\s*=\s*(\d+)\b(?!\s*=>)")
+AUDIT_ROW_CLAIM_RE = re.compile(r"\b[A-Z]\w*\s*=\s*(\d+)\s*=>\s*\"([a-z0-9_.]+)\"")
+AUDIT_PROSE_CLAIM_RE = re.compile(
+    r"`([a-z0-9_]+(?:\.[a-z0-9_]+)+)`\s*(?:is audit kind|\((?:audit )?kind)\s+(\d+)\b")
+SYSTEM_CAP_CLAIM_RE = re.compile(r"\bsystem_caps::([A-Z][A-Z0-9_]*)`?\s*=\s*(\d+)\b")
+RESERVED_ROW_RE = re.compile(r"^\|\s*([^|]*?)\s*\|\s*(\d+)\s*\|\s*`([^`]+)`[^|]*\|", re.MULTILINE)
 
 ADR_FILE_RE = re.compile(r"^(\d{3})-.*\.md$")
 REF_RE = re.compile(r"ADR-(\d{3})")
@@ -190,6 +242,121 @@ def check_line_anchors(adrs, baseline):
     return errors
 
 
+def highest_assigned(space, source_text):
+    """The highest number the code assigns in `space`, read from the text
+    of that space's source file, or None when the list is not found."""
+    _, block_re, number_re = SPACES[space]
+    if block_re is not None:
+        block = block_re.search(source_text)
+        if block is None:
+            return None
+        source_text = block.group(1)
+    numbers = [int(n) for n in number_re.findall(source_text)]
+    return max(numbers) if numbers else None
+
+
+def adr_body(text):
+    """An ADR up to its `## Divergence` heading. The appendix keeps the
+    wording the body replaced, which includes numbers given up."""
+    cut = text.find("\n## Divergence")
+    return text if cut < 0 else text[:cut]
+
+
+def reservation_claims(adrs, highest):
+    """Every number above the code's highest that an ADR body states, as
+    a set of (space, number, name, ADR file name)."""
+    claims = set()
+    for a in adrs:
+        body = adr_body(a["text"])
+        stated = [(SYSCALL, int(n), name) for name, n in SYSCALL_CLAIM_RE.findall(body)]
+        stated += [(AUDIT_KIND, int(n), name) for n, name in AUDIT_ROW_CLAIM_RE.findall(body)]
+        stated += [(AUDIT_KIND, int(n), name) for name, n in AUDIT_PROSE_CLAIM_RE.findall(body)]
+        stated += [(SYSTEM_CAP, int(n), name) for name, n in SYSTEM_CAP_CLAIM_RE.findall(body)]
+        for space, number, name in stated:
+            if number > highest[space]:
+                claims.add((space, number, name, a["path"].name))
+    return claims
+
+
+def parse_reserved_table(rules_text):
+    """Rows of the reserved-number table as (space, number, name), or None
+    when its heading is absent. A row whose first cell names no known
+    space has space None."""
+    start = rules_text.find("\n" + RESERVED_HEADING + "\n")
+    if start < 0:
+        return None
+    body_start = start + len(RESERVED_HEADING) + 2
+    end = rules_text.find("\n## ", body_start)
+    section = rules_text[body_start:] if end < 0 else rules_text[body_start:end]
+    rows = []
+    for cell, number, name in RESERVED_ROW_RE.findall(section):
+        space = next((s for s in SPACES if cell.lower().startswith(s)), None)
+        rows.append((space, int(number), name))
+    return rows
+
+
+def check_reservations(claims, rows, highest):
+    """Flag a number two ADR bodies give to different names, a name with
+    two numbers, a claim the table does not list, and a table row that is
+    unknown, repeated, unclaimed or at or below the code's highest.
+    Pure: returns a list of error strings."""
+    table = f"{RESERVED_TABLE.relative_to(ROOT)} § {RESERVED_HEADING[3:]}"
+    errors = []
+
+    def files(space, number, name):
+        return ", ".join(sorted(f for s, n, m, f in claims if (s, n, m) == (space, number, name)))
+
+    by_number, by_name = {}, {}
+    for space, number, name, _ in claims:
+        by_number.setdefault((space, number), set()).add(name)
+        by_name.setdefault((space, name), set()).add(number)
+    for (space, number), names in sorted(by_number.items()):
+        if len(names) > 1:
+            who = "; ".join(f"`{m}` in {files(space, number, m)}" for m in sorted(names))
+            errors.append(
+                f"{space} {number} is reserved for {len(names)} names: {who}. "
+                f"One of them takes the next number free in both the code and {table}"
+            )
+    for (space, name), numbers in sorted(by_name.items()):
+        if len(numbers) > 1:
+            who = "; ".join(f"{n} in {files(space, n, name)}" for n in sorted(numbers))
+            errors.append(f"{space} `{name}` is given {len(numbers)} numbers: {who}")
+
+    listed = Counter(rows)
+    for (space, number, name), n in sorted(listed.items(), key=str):
+        if space is None:
+            errors.append(
+                f"{table}: the row for {number} `{name}` names no known space "
+                f"(its first cell starts with one of: {', '.join(SPACES)})"
+            )
+            continue
+        if n > 1:
+            errors.append(f"{table}: {space} {number} `{name}` is listed {n} times")
+        if number <= highest[space]:
+            errors.append(
+                f"{table} lists {space} {number} `{name}`, and the code's highest "
+                f"{space} is {highest[space]}: remove the row if the code now "
+                f"assigns it, renumber the reservation if the code gave {number} "
+                f"to something else"
+            )
+        elif not files(space, number, name):
+            errors.append(
+                f"{table} lists {space} {number} `{name}`, which no ADR body "
+                f"states: correct the row or remove it"
+            )
+    taken = Counter((space, number) for space, number, _ in listed if space is not None)
+    for (space, number), n in sorted(taken.items()):
+        if n > 1:
+            errors.append(f"{table}: {space} {number} has {n} rows with different names")
+    for space, number, name in sorted({c[:3] for c in claims}):
+        if (space, number, name) not in listed:
+            errors.append(
+                f"{files(space, number, name)} reserves {space} {number} for "
+                f"`{name}`, and {table} has no such row: add it in the same change"
+            )
+    return errors
+
+
 def regenerate_index(adrs):
     """Rewrite docs/adr/INDEX.md from scanned metadata."""
     lines = [
@@ -217,6 +384,29 @@ def regenerate_index(adrs):
     INDEX_PATH.write_text("\n".join(lines), encoding="utf-8")
 
 
+def reserved_number_errors(adrs):
+    """Read the three code lists and the table, then run
+    `check_reservations`. Anything unreadable or not found is an error,
+    not a pass: the check has nothing to compare against."""
+    cannot = "the reserved-number check cannot run"
+    highest = {}
+    for space, (path, _, _) in SPACES.items():
+        try:
+            highest[space] = highest_assigned(space, path.read_text(encoding="utf-8"))
+        except OSError as e:
+            return [f"{path.relative_to(ROOT)} unreadable ({e}); {cannot}"]
+        if highest[space] is None:
+            return [f"{path.relative_to(ROOT)}: no {space} list found; {cannot}"]
+    try:
+        rows = parse_reserved_table(RESERVED_TABLE.read_text(encoding="utf-8"))
+    except OSError as e:
+        return [f"{RESERVED_TABLE.relative_to(ROOT)} unreadable ({e}); {cannot}"]
+    if rows is None:
+        return [f"{RESERVED_TABLE.relative_to(ROOT)}: no '{RESERVED_HEADING}' "
+                f"section; {cannot}"]
+    return check_reservations(reservation_claims(adrs, highest), rows, highest)
+
+
 def main():
     if not ADR_DIR.is_dir():
         print(f"ADR directory not found: {ADR_DIR}", file=sys.stderr)
@@ -237,6 +427,7 @@ def main():
         )
     else:
         errors.extend(check_line_anchors(adrs, parse_line_anchor_baseline(baseline_text)))
+    errors.extend(reserved_number_errors(adrs))
     regenerate_index(adrs)
     if errors:
         print(f"ADR check found {len(errors)} issue(s):", file=sys.stderr)

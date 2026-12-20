@@ -244,7 +244,7 @@ make stats
 # CI = run on every push; hook = run by pre-commit.
 make check-lists             # every copy of a build list matches the Makefile's (CI, hook)
 make check-proof-codegen     # every Kani proof crate compiles (CI's kani-codegen; hook: the crates whose inputs are staged)
-make check-adrs              # ADR cross-refs, every live ADR named in Required Reading, no new `#Lnnn` link in an ADR (name the symbol, link the file); regenerates docs/adr/INDEX.md (CI)
+make check-adrs              # ADR cross-refs, every live ADR named in Required Reading, no new `#Lnnn` link in an ADR (name the symbol, link the file), every number an ADR reserves ahead of the code has one name and a row in .claude/rules/syscalls.md; regenerates docs/adr/INDEX.md (CI)
 make audit-taxonomy          # regenerates docs/generated/audit-taxonomy.md from cambios-abi
 make check-audit-taxonomy    # that generated doc is in sync (CI)
 make check-assumptions       # Convention 8 tags on numeric consts (CI)

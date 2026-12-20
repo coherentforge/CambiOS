@@ -31,7 +31,7 @@ Handlers live in [src/syscalls/dispatcher.rs](../../src/syscalls/dispatcher.rs).
 
 ## Numbers an ADR has reserved
 
-A number is taken from the moment an ADR reserves it ([cambios-abi/src/lib.rs](../../cambios-abi/src/lib.rs) § Stability: assigned or reserved, never reused), and the code cannot show a reservation. This table does, for the three append-only number spaces. An ADR that reserves a number takes the next one above both the code's highest and this table's highest for that space, and adds its row in the same change. The row is removed by the commit that adds the number to the code. The table exists because [ADR-038](../../docs/adr/038-sandboxed-guest-processes.md) and [ADR-039](../../docs/adr/039-network-stack-architecture.md) both reserved syscalls 76 and 77 and audit kind 23 from 2026-11-28 to 2026-12-19 (ADR-038 § Divergence 2026-12-19).
+A number is taken from the moment an ADR reserves it ([cambios-abi/src/lib.rs](../../cambios-abi/src/lib.rs) § Stability: assigned or reserved, never reused), and the code cannot show a reservation. This table does, for the three append-only number spaces. An ADR that reserves a number takes the next one above both the code's highest and this table's highest for that space, and adds its row in the same change. The row is removed by the commit that adds the number to the code. `make check-adrs` holds the table and the ADRs to each other: it fails on a number an ADR body states above the code's highest with no row here, on a row no ADR body states, on a row the code has reached, and on one number under two names. It reads the first cell's leading words (Syscall, Audit kind, System capability), the number, and the first name in backticks, which for an audit kind is the wire name; it does not read an ADR's Divergence section, so a reservation is stated in the body. The table exists because [ADR-038](../../docs/adr/038-sandboxed-guest-processes.md) and [ADR-039](../../docs/adr/039-network-stack-architecture.md) both reserved syscalls 76 and 77 and audit kind 23 from 2026-11-28 to 2026-12-19 (ADR-038 § Divergence 2026-12-19).
 
 | Space (where the code's list is) | Number | Name | Reserved by |
 |---|---|---|---|
@@ -41,6 +41,6 @@ A number is taken from the moment an ADR reserves it ([cambios-abi/src/lib.rs](.
 | Syscall | 79 | `SpawnGuest` | ADR-038 § 2 |
 | Syscall | 80 | `KillTask` | ADR-038 § 7 |
 | Audit kind (`AuditEventKind`, cambios-abi) | 23 | `chan.peer_violation` | [ADR-007](../../docs/adr/007-capability-revocation-and-telemetry.md) § Divergence 8, ADR-039 § 12 |
-| Audit kind | 24 | `GuestSpawned` | ADR-038 § 8 |
-| Audit kind | 25 | `ProcessKilled` | ADR-038 § 8 |
+| Audit kind | 24 | `proc.guest_spawned` (`GuestSpawned`) | ADR-038 § 8 |
+| Audit kind | 25 | `proc.killed` (`ProcessKilled`) | ADR-038 § 8 |
 | System capability (`system_caps`, cambios-manifest) | 11 | `CREATE_GUEST` | ADR-038 § 1 |
