@@ -59,14 +59,12 @@ fn handle_try_recv_msg(args: SyscallArgs, ctx: &SyscallContext) -> SyscallResult
 A handler that refuses a caller returns `Err(deny(ctx))`, or `Err(deny_endpoint(ctx, endpoint))` when the capability table refused an endpoint, and checks a system capability with `require_system_capability(ctx, kind)?`. Each helper writes the audit record and returns `PermissionDenied`.
 *Skipping:* a handler that names `SyscallError::PermissionDenied` itself fails the host test `every_permission_denied_goes_through_a_recording_helper` (`make test`). Before that test existed, about fifty refusals in this file wrote no audit record.
 
-**(7) Expose the userspace wrapper** — [user/libsys/src/lib.rs](../../user/libsys/src/lib.rs). Add the `SYS_*` constant alongside the others, then the safe wrapper.
+**(7) Expose the userspace wrapper** — [user/libsys/src/lib.rs](../../user/libsys/src/lib.rs). Add the safe wrapper. It passes the enum variant as the number: libsys keeps no `SYS_*` constants of its own, it re-exports `SyscallNumber` from `cambios-abi` ([ADR-024](../adr/024-syscall-abi-crate.md)), so the number is written once, in step 1.
 ```rust
-const SYS_TRY_RECV_MSG: u64 = 37;
-
 pub fn try_recv_msg(endpoint: u32, buf: &mut [u8]) -> i64 {
-    syscall_raw3(SYS_TRY_RECV_MSG, endpoint as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
+    syscall_raw3(SyscallNumber::TryRecvMsg as u64, endpoint as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
 }
 ```
 *Skipping:* userspace services can't call the syscall without raw `asm!`. The kernel side works; every consumer is broken until libsys catches up.
 
-**Verification:** `cargo test --lib` + `make check-all`. **Flow-specific stop-and-ask:** syscall in exempt set? (default: no). New capability-check kind? (unread-subsystem gate on `src/ipc/capability.rs`). New arch backend helper? (all three arches).
+**Verification:** `make test` (the kernel library, which holds step 6's recording-helper test) + `make test-user` (step 4's two tests are in `cambios-abi`; `make host-test-cambios-abi` runs that crate alone) + `make check-all` + `make check-user` (every user crate builds against the changed libsys). A bare `cargo test --lib` fails: the default cargo target is bare metal. **Flow-specific stop-and-ask:** syscall in exempt set? (default: no). New capability-check kind? (unread-subsystem gate on `src/ipc/capability.rs`). New arch backend helper? (all three arches).
