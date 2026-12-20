@@ -1,8 +1,8 @@
 # Adding a New Syscall — Worked Example
 
-Seven places must change atomically. Canonical reference: `TryRecvMsg = 37` landing. Skipping any step produces a specific failure mode named below.
+The places below must change together. Canonical reference: `TryRecvMsg = 37` landing. Skipping any step produces a specific failure mode named below.
 
-This walkthrough used to live in CLAUDE.md but was moved to `docs/dev-notes/` because it's only relevant when adding a syscall — a rare event that didn't justify loading 66 lines into context on every turn. The Required Reading table in CLAUDE.md points here from the syscall-related rows.
+This walkthrough used to live in CLAUDE.md but was moved to `docs/dev-notes/` because it's only relevant when adding a syscall — a rare event that didn't justify loading 66 lines into context on every turn. CLAUDE.md § Worked Examples points here.
 
 ---
 
@@ -29,7 +29,13 @@ Self::Write | Self::Read | Self::RecvMsg | Self::TryRecvMsg |
 ```
 *Skipping:* runtime dispatch returns `None`, the kernel returns `Enosys`, the syscall appears un-implemented.
 
-**(4) Update test coverage** — same file, `#[cfg(test)] mod tests`.
+**(4) Name it** — same file, `SyscallNumber::NAMES`.
+```rust
+("try-recv-msg", Self::TryRecvMsg),
+```
+*Skipping:* no test fails. `from_name` does not resolve the name, so `tools/build-manifest` refuses any `syscalls` list that carries it ("unknown syscall name") and no manifest entry can be allowed the call (step 9). `name()` returns `"unknown"`, which is what the policy service's denial line then prints.
+
+**(5) Update test coverage** — same file, `#[cfg(test)] mod tests`.
 ```rust
 // Add to the `all` array in identity_required_syscalls_are_gated:
 SyscallNumber::TryRecvMsg,
@@ -39,13 +45,13 @@ for i in 0..=37u64 { … }
 ```
 *Skipping:* the new variant isn't exercised by `all_syscall_numbers_covered` (test passes vacuously) and isn't checked against the exempt set (test passes because the check iterates `all`, not the enum). Both tests are *cooperative* — they only catch omissions when you also maintain the arrays. This is by design; treat it as a prompt to think about coverage.
 
-**(5) Dispatch the call** — [src/syscalls/dispatcher.rs](../../src/syscalls/dispatcher.rs), in `handle_syscall`'s dispatch match.
+**(6) Dispatch the call** — [src/syscalls/dispatcher.rs](../../src/syscalls/dispatcher.rs), in `dispatch`'s match on the number.
 ```rust
 SyscallNumber::TryRecvMsg => Self::handle_try_recv_msg(args, &ctx),
 ```
 *Skipping:* compile error (match non-exhaustive). This is the one step the compiler catches for free.
 
-**(6) Implement the handler** — same file.
+**(7) Implement the handler** — same file.
 ```rust
 fn handle_try_recv_msg(args: SyscallArgs, ctx: &SyscallContext) -> SyscallResult {
     let endpoint_id = args.arg1_u32();
@@ -54,12 +60,12 @@ fn handle_try_recv_msg(args: SyscallArgs, ctx: &SyscallContext) -> SyscallResult
     // … capability check → IPC recv → page-walk to user buffer …
 }
 ```
-*Skipping:* compile error at step (5). Paired with it.
+*Skipping:* compile error at step (6). Paired with it.
 
 A handler that refuses a caller returns `Err(deny(ctx))`, or `Err(deny_endpoint(ctx, endpoint))` when the capability table refused an endpoint, and checks a system capability with `require_system_capability(ctx, kind)?`. Each helper writes the audit record and returns `PermissionDenied`.
 *Skipping:* a handler that names `SyscallError::PermissionDenied` itself fails the host test `every_permission_denied_goes_through_a_recording_helper` (`make test`). Before that test existed, about fifty refusals in this file wrote no audit record.
 
-**(7) Expose the userspace wrapper** — [user/libsys/src/lib.rs](../../user/libsys/src/lib.rs). Add the safe wrapper. It passes the enum variant as the number: libsys keeps no `SYS_*` constants of its own, it re-exports `SyscallNumber` from `cambios-abi` ([ADR-024](../adr/024-syscall-abi-crate.md)), so the number is written once, in step 1.
+**(8) Expose the userspace wrapper** — [user/libsys/src/lib.rs](../../user/libsys/src/lib.rs). Add the safe wrapper. It passes the enum variant as the number: libsys keeps no `SYS_*` constants of its own, it re-exports `SyscallNumber` from `cambios-abi` ([ADR-024](../adr/024-syscall-abi-crate.md)), so the number is written once, in step 1.
 ```rust
 pub fn try_recv_msg(endpoint: u32, buf: &mut [u8]) -> i64 {
     syscall_raw3(SyscallNumber::TryRecvMsg as u64, endpoint as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
@@ -67,4 +73,10 @@ pub fn try_recv_msg(endpoint: u32, buf: &mut [u8]) -> i64 {
 ```
 *Skipping:* userspace services can't call the syscall without raw `asm!`. The kernel side works; every consumer is broken until libsys catches up.
 
-**Verification:** `make test` (the kernel library, which holds step 6's recording-helper test) + `make test-user` (step 4's two tests are in `cambios-abi`; `make host-test-cambios-abi` runs that crate alone) + `make check-all` + `make check-user` (every user crate builds against the changed libsys). A bare `cargo test --lib` fails: the default cargo target is bare metal. **Flow-specific stop-and-ask:** syscall in exempt set? (default: no). New capability-check kind? (unread-subsystem gate on `src/ipc/capability.rs`). New arch backend helper? (all three arches).
+**(9) Allow it in the manifest** — [manifest.toml](../../manifest.toml). Add the name from step 4 to the `syscalls` list of each entry that makes the call. `[init]` has its own list.
+```toml
+syscalls = ["exit", …, "try-recv-msg", "write", "yield"]
+```
+*Skipping:* the policy service allows an entry exactly the syscalls its list names. The call returns `PermissionDenied`, the refusal is audited, and the policy service prints once per entry that the entry may not make the call and that the name belongs in its `syscalls`. A syscall no entry calls yet needs no list change. The list becomes a bitmap of `cambios_manifest::SYSCALL_MASK_WORDS` words; a number past its last bit cannot be allowed until that constant grows.
+
+**Verification:** `make test` (the kernel library, which holds step 7's recording-helper test) + `make test-user` (step 5's two tests are in `cambios-abi`; `make host-test-cambios-abi` runs that crate alone) + `make check-all` + `make check-user` (every user crate builds against the changed libsys). A bare `cargo test --lib` fails: the default cargo target is bare metal. **Flow-specific stop-and-ask:** syscall in exempt set? (default: no). New capability-check kind? (unread-subsystem gate on `src/ipc/capability.rs`). New arch backend helper? (all three arches).

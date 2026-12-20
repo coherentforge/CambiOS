@@ -200,7 +200,7 @@ Observed symptom, likely root cause: [docs/dev-notes/failure-signatures.md](docs
 
 ### Adding a new syscall
 
-Seven coordinated places must change atomically (variant declaration, identity gate, `from_u64` wire-up, test coverage, dispatcher arm, handler, libsys wrapper) — full walkthrough with each step's failure mode in [docs/dev-notes/syscall-workflow.md](docs/dev-notes/syscall-workflow.md). Canonical reference: `TryRecvMsg = 37`. **Flow-specific stop-and-ask:** syscall in exempt set? new capability-check kind? new arch backend helper?
+A syscall is added in several places that must change together, in `cambios-abi`, the dispatcher, libsys and `manifest.toml`. The list of them, with each step's failure mode, is [docs/dev-notes/syscall-workflow.md](docs/dev-notes/syscall-workflow.md). Canonical reference: `TryRecvMsg = 37`. **Flow-specific stop-and-ask:** syscall in exempt set? new capability-check kind? new arch backend helper?
 
 ### Adding a user crate
 
