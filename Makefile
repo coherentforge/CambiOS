@@ -709,14 +709,19 @@ run-quiet: iso disk-img
 # `[sched]` line (x86_64 only, tick 2000) shows the reaper kept up with the
 # probe's post-wave deaths: pending and high-water at most 1 on both CPUs
 # (run-quiet boots -smp 2, hence two tuples; ADR-034 § Open Problems names
-# a high-water above 1 as a reaper vehicle that stopped running).
+# a high-water above 1 as a reaper vehicle that stopped running). The same
+# line must show no scheduler entry refused for running off its task's
+# kernel stack, on either CPU (ADR-001 § Task Migration: with masking
+# intact none is expected; a CPU whose count could not be read prints
+# u64::MAX and fails the requirement).
 # aarch64 / riscv64: build their images with MANIFEST_PROFILES=default,regress
 # and run their QEMU arguments under tools/qemu-run-quiet.py with the first
 # three requires below.
 REGRESS_REQUIRES := --require '\[REGRESS\] done: [0-9]+ pass, 0 fail' \
 	--require 'cap\.denied pid=[0-9]+ endpoint=41 ' \
 	--require 'enforce\.syscall_denied pid=[0-9]+ syscall=25 ' \
-	--require 'reaper \(passes, last pass tick, pending, high-water\)/cpu \[\([0-9]+, [0-9]+, [01], [01]\), \([0-9]+, [0-9]+, [01], [01]\)\]'
+	--require 'reaper \(passes, last pass tick, pending, high-water\)/cpu \[\([0-9]+, [0-9]+, [01], [01]\), \([0-9]+, [0-9]+, [01], [01]\)\]' \
+	--require 'off-stack entries/cpu \[0, 0\]'
 
 run-regress:
 	$(MAKE) run-quiet MANIFEST_PROFILES=default,regress TIMEOUT=$(or $(TIMEOUT),120) \

@@ -157,13 +157,17 @@ pub fn reap_process(
     //
     // We do three things atomically under the scheduler lock:
     //   1. Mark the task Terminated + record exit_code and parent.
-    //   2. Call `purge_task` to establish the invariant that no
-    //      scheduler-held state still references this TaskId. Before
-    //      this step existed, the scheduler's `current_task` still
-    //      pointed at the exiting task and stale `ready_queues[band]`
-    //      entries relied on lazy cleanup during the next `schedule()`
-    //      pop — a window during which concurrent teardown (below)
-    //      could page-fault the next `Scheduler::schedule` call.
+    //   2. Call `purge_task` so the scheduler stops treating this TaskId
+    //      as a task it can run: it leaves every ready queue, and the
+    //      CPU's record moves from `OnCpu::Task` to `OnCpu::Dying` (the
+    //      CPU is still on its kernel stack, so entries from that stack
+    //      are still this CPU's; nothing is accounted to it or saved for
+    //      it). Before this step existed, the scheduler's current-task
+    //      record still named the exiting task as runnable and stale
+    //      `ready_queues[band]` entries relied on lazy cleanup during
+    //      the next `schedule()` pop — a window during which concurrent
+    //      teardown (below) could page-fault the next
+    //      `Scheduler::schedule` call.
     //   3. Capture the parent TaskId for wake-up outside the lock.
     // ADR-034 §3: also capture the kernel stack to defer, and record
     // whether THIS call won the Running->Terminated transition. Only the
@@ -449,16 +453,16 @@ pub fn reap_process(
     // idles. Every hierarchy lock was released above, so the drain and the
     // push (queue lock alone) are not lower-while-holding-higher
     // inversions. Preemption is off from the drain through the push:
-    // `purge_task` left `current_task == None`, which `isr_kick` treats as
-    // switchable, and a switch before the push would abandon this task's
-    // item (a leak of its root, stack and slot). After the push a switch is
-    // harmless: the item is queued and the switch moves the CPU off the
-    // dead root and stack. Enqueue-once: gated on winning the
-    // Running->Terminated transition. Enqueue whenever we won the
-    // transition and this is a real task: even a kernel task with no
-    // per-process root and no heap stack still owns a scheduler slot the
-    // reaper must reclaim (ADR-034 Phase B). The idle task never exits, so
-    // it never reaches here, but guard anyway.
+    // `purge_task` left this CPU with no current task (`OnCpu::Dying`),
+    // which `isr_kick` treats as switchable, and a switch before the push
+    // would abandon this task's item (a leak of its root, stack and slot).
+    // After the push a switch is harmless: the item is queued and the
+    // switch moves the CPU off the dead root and stack. Enqueue-once:
+    // gated on winning the Running->Terminated transition. Enqueue
+    // whenever we won the transition and this is a real task: even a
+    // kernel task with no per-process root and no heap stack still owns a
+    // scheduler slot the reaper must reclaim (ADR-034 Phase B). The idle
+    // task never exits, so it never reaches here, but guard anyway.
     if won_transition && !task_id.is_idle() {
         let item = crate::reaper::ReclaimItem {
             root_phys: deferred_root.unwrap_or(0),

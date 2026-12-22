@@ -2,28 +2,34 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2024-2026 Jason Ricca and CambiOS contributors
 """
-check-sched-entries: pin the sites ADR-001 § Task Migration relies on.
+check-sched-entries: pin the callers of the scheduler's entry points
+(ADR-001 § Task Migration).
 
-Two pins, one list (tools/sched-entry-sites.txt):
+One list (tools/sched-entry-sites.txt) of where `on_timer_isr`,
+`on_resched_ipi` and `on_voluntary_yield` are named: the trap and
+trampoline functions that call them with interrupts masked until the
+stack switch onto the frame they return, and never from a trap that
+ignores the mask (NMI, machine check, double fault, a kernel-mode
+synchronous exception). The scheduler's own entry check does not make
+either half unnecessary, for two reasons:
 
-  note_entry            where `Scheduler::note_entry` is named: once in
-                        each of the three scheduler entry points. One
-                        clear per entry, first under the CPU's own lock,
-                        at most one switch decision after it (§ Task
-                        Migration, "One clear per entry, before any
-                        decision").
-  on_timer_isr,         where the three entry points are named: the trap
-  on_resched_ipi,       and trampoline functions that call them with
-  on_voluntary_yield    interrupts masked until the stack switch onto the
-                        frame they return, never from a trap that ignores
-                        the mask ("No scheduler entry between a switch
-                        decision and its stack switch").
+  exit-path reentrancy  The check protects scheduler state. It does not
+                        protect the architecture code that runs after an
+                        entry point returns (the switch hint's
+                        application, the restore, the `iretq` / `eret` /
+                        `sret`), and nothing yet shows that code safe to
+                        interrupt with another entry.
+  lock self-deadlock    The check runs under the scheduler lock, and
+                        `on_voluntary_yield` takes that lock with
+                        `lock()`. An unmaskable trap that arrived while
+                        its CPU held the lock and then yielded would spin
+                        before it could be refused.
 
 A site is (file, enclosing function, name), keyed by function and not by
 line, so an edit elsewhere in a file never trips it. Every mention of a
 name in code counts, not only calls: a `use` alias or a function pointer
 is a site too (enclosing function `<module>` when outside any function).
-A definition (`fn note_entry`) is not a site. Comments, the contents of
+A definition (`fn on_timer_isr`) is not a site. Comments, the contents of
 string and char literals, and items compiled only for the host
 (`#[cfg(test)]`, `#[cfg(fuzzing)]`, `#[cfg(any(test, fuzzing))]`) are not
 scanned; any other cfg is scanned, so a doubtful item is checked.
@@ -31,11 +37,15 @@ scanned; any other cfg is scanned, so a doubtful item is checked.
 The gate fails on any difference between the sites found and the list,
 in either direction. There is no update command, on purpose: a site is
 added to the list by hand after re-reading ADR-001 § Task Migration and
-confirming the new site keeps the constraint its name carries.
+checking the new caller against both reasons.
 
-What it cannot see: whether a listed caller really masks interrupts, a
-loop around `note_entry`, an entry point that drops and retakes its lock.
-It pins where the constraints are relied on; review checks how.
+What it cannot see: whether a listed caller really masks interrupts, or
+whether a trap that ignores the mask reaches a listed caller by a call
+chain. It pins where the constraint is relied on; review checks how.
+
+`Scheduler::note_entry` is not pinned. One call per entry was a
+constraint a lint over call sites kept; the scheduler now keeps it
+itself (a check after a switch is refused, and so is every write).
 
 Scope: every .rs file under src/ (the kernel library and binary).
 
@@ -53,7 +63,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SITES_PATH = ROOT / "tools" / "sched-entry-sites.txt"
 SCAN_DIR = "src"
-NAMES = ("note_entry", "on_timer_isr", "on_resched_ipi", "on_voluntary_yield")
+NAMES = ("on_timer_isr", "on_resched_ipi", "on_voluntary_yield")
 MODULE = "<module>"
 
 Site = namedtuple("Site", "path fn name line")
@@ -249,16 +259,21 @@ def main():
     for k in sorted(gone):
         print(f"  gone: {k}")
     print(
-        "\nEach listed site is one ADR-001 § Task Migration relies on:\n"
-        "  note_entry: one per scheduler entry, first under the CPU's own\n"
-        "    scheduler lock, at most one switch decision after it.\n"
-        "  on_timer_isr / on_resched_ipi / on_voluntary_yield: named only by\n"
-        "    a path that keeps interrupts masked from the call to the stack\n"
-        "    switch onto the frame it returns, and never by a trap that\n"
-        "    ignores the mask (NMI, machine check, double fault, a kernel-mode\n"
-        "    synchronous exception).\n"
-        "Re-read that section, confirm each new site keeps its constraint\n"
-        "(or that a gone site really went), then edit " + list_rel + " by\n"
+        "\nEach listed site is a caller ADR-001 § Task Migration relies on.\n"
+        "on_timer_isr / on_resched_ipi / on_voluntary_yield are named only by\n"
+        "a path that keeps interrupts masked from the call to the stack\n"
+        "switch onto the frame it returns, and never by a trap that ignores\n"
+        "the mask (NMI, machine check, double fault, a kernel-mode\n"
+        "synchronous exception). The reasons are exit-path reentrancy and\n"
+        "lock self-deadlock:\n"
+        "  exit-path reentrancy: the scheduler's entry check protects\n"
+        "    scheduler state, not the architecture's exit path that runs\n"
+        "    after the entry point returns.\n"
+        "  lock self-deadlock: on_voluntary_yield takes the scheduler lock\n"
+        "    with lock(), so an unmaskable trap that yields while its CPU\n"
+        "    holds that lock spins before the check can refuse it.\n"
+        "Re-read that section, check each new site against both (or confirm\n"
+        "that a gone site really went), then edit " + list_rel + " by\n"
         "hand. There is no update command, on purpose."
     )
     return 1

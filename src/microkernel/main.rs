@@ -1099,7 +1099,8 @@ fn scheduler_init_riscv64() {
     let idle_stack = allocate_idle_stack(0)
         .unwrap_or_else(|e| cambios_core::boot::boot_failed(e));
     let mut scheduler = Scheduler::new_boxed();
-    if let Err(e) = scheduler.init(idle_stack) {
+    // CPU 0: the slot of `PER_CPU_SCHEDULER` it is installed in below.
+    if let Err(e) = scheduler.init(idle_stack, 0) {
         println!("✗ Scheduler init failed: {:?}", e);
         cambios_core::halt();
     }
@@ -1673,7 +1674,8 @@ fn scheduler_init() {
     let idle_stack = allocate_idle_stack(0)
         .unwrap_or_else(|e| cambios_core::boot::boot_failed(e));
     let mut scheduler = Scheduler::new_boxed();
-    if let Err(e) = scheduler.init(idle_stack) {
+    // CPU 0: the slot of `PER_CPU_SCHEDULER` the BSP installs it in.
+    if let Err(e) = scheduler.init(idle_stack, 0) {
         println!("✗ Scheduler init failed: {:?}", e);
         cambios_core::halt();
     }
@@ -2379,7 +2381,7 @@ fn ap_enter_idle_stack(cpu: usize) -> ! {
         ap_park(cpu, format_args!("no idle stack published"));
     };
     let mut scheduler = Scheduler::new_boxed();
-    if let Err(e) = scheduler.init(stack) {
+    if let Err(e) = scheduler.init(stack, cpu) {
         ap_park(cpu, format_args!("scheduler init: {:?}", e));
     }
     let sched_ptr = alloc::boxed::Box::into_raw(scheduler) as u64;

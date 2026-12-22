@@ -92,10 +92,10 @@ src/ipc/capability.rs:1410:TODO
 src/lib.rs:1321:deferred
 src/lib.rs:1329:deferred
 src/lib.rs:1337:deferred
-src/microkernel/main.rs:1118:for-now
-src/microkernel/main.rs:2238:deferred
-src/microkernel/main.rs:2267:deferred
-src/microkernel/main.rs:2730:for-now
+src/microkernel/main.rs:1119:for-now
+src/microkernel/main.rs:2240:deferred
+src/microkernel/main.rs:2269:deferred
+src/microkernel/main.rs:2732:for-now
 src/process.rs:1326:deferred
 src/process.rs:1327:deferred
 src/reaper.rs:4:deferred
