@@ -1243,10 +1243,14 @@ pub struct ObjectHandle {
 }
 
 impl ObjectHandle {
-    /// Kernel-only constructor. Userspace receives `ObjectHandle`
-    /// values across the syscall ABI but cannot synthesize them — the
-    /// type discipline (handle-type-decided-at-syscall) is a static
-    /// property of the API surface per ADR-028 § Verification Stance.
+    /// The constructor the kernel uses when it issues a handle. It is
+    /// public, as everything in this crate is to both sides of the
+    /// boundary, so nothing in the type stops other code from building
+    /// an `ObjectHandle`. A handle built outside the kernel is a claim,
+    /// which ADR-028 has the kernel reject at use by its generation
+    /// (§ Threat Model, "Forged handle"). What the type gives statically
+    /// is that one kind of handle cannot be passed where another is
+    /// wanted (ADR-028 § Verification Stance).
     pub const fn new(hash: [u8; 32], rights: ObjectRights, generation: u32) -> Self {
         Self { hash, rights, generation }
     }
@@ -1278,7 +1282,8 @@ pub struct FileDescriptor {
 }
 
 impl FileDescriptor {
-    /// Kernel-only constructor; see `ObjectHandle::new`.
+    /// The kernel's constructor, public for the reason
+    /// `ObjectHandle::new` gives.
     pub const fn new(fd: u32, rights: FileRights, backing: FileBacking, generation: u32) -> Self {
         Self { fd, rights, backing, generation }
     }
@@ -1304,7 +1309,8 @@ pub struct StreamEndpoint {
 }
 
 impl StreamEndpoint {
-    /// Kernel-only constructor; see `ObjectHandle::new`.
+    /// The kernel's constructor, public for the reason
+    /// `ObjectHandle::new` gives.
     pub const fn new(stream_id: u32, role: StreamRole, generation: u32) -> Self {
         Self { stream_id, role, generation }
     }
