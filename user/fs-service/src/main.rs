@@ -7,6 +7,15 @@
 //! from clients over IPC, enforces ownership via `sender_principal`, and
 //! delegates to kernel ObjectStore syscalls.
 //!
+//! The service makes those syscalls as itself, so the kernel records the
+//! service as the owner of every object stored through it. Which client
+//! may delete an object is decided here: `owners` records the Principal
+//! whose request first stored each object, and DELETE reaches the kernel
+//! only for that Principal. The record is in memory. After a restart of
+//! this service an object stored earlier has none, and no client may
+//! delete it. A name is re-pointed, renamed or removed only for the
+//! Principal that bound it.
+//!
 //! # Two dispatch layers
 //!
 //! - **Hash-addressed** (pre-existing): PUT, GET, DELETE, LIST — callers
@@ -22,6 +31,7 @@
 #![no_std]
 #![no_main]
 
+use cambios_fs_service::owners::{DeletePlan, OwnerTable, Presence, PutPlan};
 use cambios_libfs_proto as proto;
 use cambios_libsys as sys;
 
@@ -122,7 +132,15 @@ fn find_free() -> Option<usize> {
     None
 }
 
-/// Bind `name` to `hash`, overwriting any existing entry with the same name.
+/// Whether `sender` may change the binding in slot `idx`: only the
+/// Principal recorded as the name's owner, which is the sender of the
+/// PUT_BY_NAME that bound it, or this service for a seeded name.
+fn owns_name(idx: usize, sender: &[u8; 32]) -> bool {
+    table::entries()[idx].owner == *sender
+}
+
+/// Bind `name` to `hash`, overwriting any existing entry with the same
+/// name. The caller has checked that the requester owns that entry.
 fn bind_name(
     name: &[u8],
     hash: &[u8; 32],
@@ -158,7 +176,84 @@ fn bind_name(
 }
 
 // ============================================================================
-// Handlers — hash-addressed (existing, unchanged)
+// Who stored each object
+// ============================================================================
+
+// Single-threaded user process: same wrapper as `table` above.
+mod owned {
+    use super::OwnerTable;
+
+    #[allow(unsafe_code)]
+    static mut OWNERS: OwnerTable = OwnerTable::new();
+
+    /// The record of who stored each object. Call it once per request and
+    /// keep the one reference: fs-service is single-threaded and its
+    /// service loop handles one request at a time.
+    #[allow(unsafe_code)]
+    pub fn table() -> &'static mut OwnerTable {
+        // SAFETY: single-threaded userspace service. The service loop
+        // processes one request at a time and each handler takes this
+        // reference once, so there is no overlapping borrow.
+        unsafe { &mut *core::ptr::addr_of_mut!(OWNERS) }
+    }
+}
+
+/// HARDWARE: `SyscallError::PermissionDenied` as a program sees it (the
+/// syscall ABI's error code, `cambios-abi`).
+const SYS_PERMISSION_DENIED: i64 = -2;
+
+/// HARDWARE: `SyscallError::EndpointNotFound` as a program sees it: what
+/// the ObjectStore syscalls return for a hash the store does not hold.
+const SYS_NOT_FOUND: i64 = -4;
+
+/// Ask the kernel's store whether it holds an object at `hash`. Any
+/// answer but "here it is" or "not found" is no answer.
+fn presence(hash: &[u8; 32]) -> Presence {
+    let mut first_byte = [0u8; 1];
+    match sys::obj_get(hash, &mut first_byte) {
+        n if n >= 0 => Presence::Present,
+        SYS_NOT_FOUND => Presence::Absent,
+        _ => Presence::Unknown,
+    }
+}
+
+/// Store `content` at `sender`'s request and return its hash, or the
+/// status to answer with. `sender` is recorded as the object's storer
+/// only when this call put the object into the store (`owners`): an
+/// object some Principal already holds stays theirs, and one that was in
+/// the store before this service started is recorded for nobody.
+///
+/// The hash is computed here, before the put, because the kernel's put is
+/// idempotent and its result does not say whether the object was already
+/// there.
+fn store_for(sender: &[u8; 32], content: &[u8]) -> Result<[u8; 32], u8> {
+    let hash = *blake3::hash(content).as_bytes();
+    let owners = owned::table();
+    match owners.plan_put(&hash, presence(&hash)) {
+        PutPlan::Held | PutPlan::Unrecorded => Ok(hash),
+        PutPlan::Full => Err(STATUS_FULL),
+        PutPlan::Refuse => Err(STATUS_INVALID),
+        PutPlan::Store => {
+            let mut stored = [0u8; 32];
+            if sys::obj_put(content, &mut stored) < 0 {
+                return Err(STATUS_FULL);
+            }
+            if stored != hash {
+                // The kernel filed the object under another address than
+                // the one this service computed. Record nothing: nobody
+                // gains a right over an object the service cannot name.
+                return Err(STATUS_INVALID);
+            }
+            match owners.record(&hash, sender) {
+                Ok(()) => Ok(hash),
+                Err(_) => Err(STATUS_FULL),
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Handlers — hash-addressed
 // ============================================================================
 
 use proto::{
@@ -182,17 +277,18 @@ use proto::{
 // (`bind_for_spawn` mints real keypairs; kernel verify resolves
 // AID → current pubkey) — restore `obj_put_signed` here and at the two
 // sites that point at this note (handle_put_by_name, seed_demo_objects).
-fn handle_put(payload: &[u8], response: &mut [u8]) -> usize {
+fn handle_put(payload: &[u8], sender: &[u8; 32], response: &mut [u8]) -> usize {
     if payload.is_empty() {
         response[0] = STATUS_INVALID;
         return 1;
     }
-    let mut hash = [0u8; 32];
-    let ret = sys::obj_put(payload, &mut hash);
-    if ret < 0 {
-        response[0] = STATUS_FULL;
-        return 1;
-    }
+    let hash = match store_for(sender, payload) {
+        Ok(hash) => hash,
+        Err(status) => {
+            response[0] = status;
+            return 1;
+        }
+    };
     response[0] = STATUS_OK;
     response[1..33].copy_from_slice(&hash);
     33
@@ -217,19 +313,39 @@ fn handle_get(payload: &[u8], response: &mut [u8]) -> usize {
     1 + n
 }
 
-fn handle_delete(payload: &[u8], response: &mut [u8]) -> usize {
+/// DELETE: only for the Principal recorded as the object's storer. The
+/// kernel's own check cannot tell clients apart (it sees this service as
+/// the owner of everything stored through it), so the decision is made
+/// here, before the syscall.
+fn handle_delete(payload: &[u8], sender: &[u8; 32], response: &mut [u8]) -> usize {
     if payload.len() < 32 {
         response[0] = STATUS_INVALID;
         return 1;
     }
     let mut hash = [0u8; 32];
     hash.copy_from_slice(&payload[..32]);
-    let ret = sys::obj_delete(&hash);
-    response[0] = match ret {
-        0 => STATUS_OK,
-        -2 => STATUS_DENIED,
-        -4 => STATUS_NOT_FOUND,
-        _ => STATUS_INVALID,
+    let owners = owned::table();
+    response[0] = match owners.plan_delete(&hash, sender) {
+        DeletePlan::Delete => match sys::obj_delete(&hash) {
+            0 => {
+                owners.forget(&hash);
+                STATUS_OK
+            }
+            SYS_NOT_FOUND => {
+                // The object is gone already; so is the reason for the
+                // record.
+                owners.forget(&hash);
+                STATUS_NOT_FOUND
+            }
+            SYS_PERMISSION_DENIED => STATUS_DENIED,
+            _ => STATUS_INVALID,
+        },
+        DeletePlan::Denied => STATUS_DENIED,
+        // No record: nothing is deleted. The answer only says why.
+        DeletePlan::Unrecorded => match presence(&hash) {
+            Presence::Absent => STATUS_NOT_FOUND,
+            Presence::Present | Presence::Unknown => STATUS_DENIED,
+        },
     };
     1
 }
@@ -340,13 +456,31 @@ fn handle_put_by_name(
     let name = &payload[name_off..name_off + name_len];
     let content = &payload[name_off + name_len..name_off + name_len + content_len];
 
+    // Decide before anything is stored: a name another Principal bound
+    // is not re-pointed, and a new name needs a free slot.
+    match find_by_name(name) {
+        Some(idx) if !owns_name(idx, sender) => {
+            response[0] = STATUS_DENIED;
+            return 1;
+        }
+        Some(_) => {}
+        None => {
+            if find_free().is_none() {
+                response[0] = STATUS_FULL;
+                return 1;
+            }
+        }
+    }
+
     // Unsigned put — see the unsigned-saves note on handle_put.
     // bind_name is layered on top for the name index.
-    let mut hash = [0u8; 32];
-    if sys::obj_put(content, &mut hash) < 0 {
-        response[0] = STATUS_FULL;
-        return 1;
-    }
+    let hash = match store_for(sender, content) {
+        Ok(hash) => hash,
+        Err(status) => {
+            response[0] = status;
+            return 1;
+        }
+    };
 
     // Bind the name. v1 stub: author = owner = sender_principal.
     let parent_opt = if has_parent { Some(&parent_hash) } else { None };
@@ -450,7 +584,9 @@ fn handle_list_named(payload: &[u8], response: &mut [u8]) -> usize {
     off
 }
 
-fn handle_remove(payload: &[u8], response: &mut [u8]) -> usize {
+/// REMOVE unbinds a name; the object stays in the store. Only for the
+/// name's owner.
+fn handle_remove(payload: &[u8], sender: &[u8; 32], response: &mut [u8]) -> usize {
     let name = match read_name(payload, 0) {
         Some(n) => n,
         None => {
@@ -459,6 +595,9 @@ fn handle_remove(payload: &[u8], response: &mut [u8]) -> usize {
         }
     };
     match find_by_name(name) {
+        Some(idx) if !owns_name(idx, sender) => {
+            response[0] = STATUS_DENIED;
+        }
         Some(idx) => {
             table::entries()[idx].used = false;
             response[0] = STATUS_OK;
@@ -470,7 +609,8 @@ fn handle_remove(payload: &[u8], response: &mut [u8]) -> usize {
     1
 }
 
-fn handle_rename(payload: &[u8], response: &mut [u8]) -> usize {
+/// RENAME, only for the name's owner.
+fn handle_rename(payload: &[u8], sender: &[u8; 32], response: &mut [u8]) -> usize {
     // Request: [old_len:1][old:N][new_len:1][new:M]
     let old = match read_name(payload, 0) {
         Some(n) => n,
@@ -492,6 +632,9 @@ fn handle_rename(payload: &[u8], response: &mut [u8]) -> usize {
         return 1;
     }
     match find_by_name(old) {
+        Some(idx) if !owns_name(idx, sender) => {
+            response[0] = STATUS_DENIED;
+        }
         Some(idx) => {
             let entries = table::entries();
             let e = &mut entries[idx];
@@ -550,11 +693,15 @@ fn seed_demo_objects() {
         if content.len() > proto::MAX_CONTENT_LEN {
             continue;
         }
-        let mut hash = [0u8; 32];
-        if sys::obj_put(content, &mut hash) < 0 {
-            sys::print(b"[FS] seed: obj_put failed\n");
-            return;
-        }
+        // Stored for the service's own Principal: no client is the
+        // storer of a seeded object, so no client may delete one.
+        let hash = match store_for(&author, content) {
+            Ok(hash) => hash,
+            Err(_) => {
+                sys::print(b"[FS] seed: obj_put failed\n");
+                return;
+            }
+        };
         bind_name(
             name.as_bytes(),
             &hash,
@@ -612,16 +759,16 @@ fn run() -> ! {
         let sender = msg.sender().as_bytes();
 
         let resp_len = match cmd {
-            CMD_PUT => handle_put(cmd_data, &mut resp_buf),
+            CMD_PUT => handle_put(cmd_data, sender, &mut resp_buf),
             CMD_GET => handle_get(cmd_data, &mut resp_buf),
-            CMD_DELETE => handle_delete(cmd_data, &mut resp_buf),
+            CMD_DELETE => handle_delete(cmd_data, sender, &mut resp_buf),
             CMD_LIST => handle_list(&mut resp_buf),
             CMD_GET_BY_NAME => handle_get_by_name(cmd_data, &mut resp_buf),
             CMD_PUT_BY_NAME => handle_put_by_name(cmd_data, sender, &mut resp_buf),
             CMD_STAT => handle_stat(cmd_data, &mut resp_buf),
             CMD_LIST_NAMED => handle_list_named(cmd_data, &mut resp_buf),
-            CMD_REMOVE => handle_remove(cmd_data, &mut resp_buf),
-            CMD_RENAME => handle_rename(cmd_data, &mut resp_buf),
+            CMD_REMOVE => handle_remove(cmd_data, sender, &mut resp_buf),
+            CMD_RENAME => handle_rename(cmd_data, sender, &mut resp_buf),
             CMD_GRANT => handle_grant(cmd_data, &mut resp_buf),
             CMD_TRANSFER => handle_transfer(cmd_data, &mut resp_buf),
             _ => {

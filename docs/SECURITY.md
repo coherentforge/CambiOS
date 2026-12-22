@@ -38,8 +38,8 @@ This table maps every enforcement point to its code location and *what* it does.
 | Principal binding is kernel-internal (bound at spawn from the signed manifest row; no userspace binding syscall — slot 11 retired) | **Enforced** | N/A (structural) | `manifest.rs::install_manifest_row`, `microkernel/main.rs::create_init_process` |
 | The kernel is not a process and not a Principal (no process is bound to the bootstrap Principal; process id 0 is never a process; the kernel's messages carry the kernel origin) | **Enforced** | N/A (structural) | `process.rs` (`SlotState::Reserved`), `ipc/mod.rs` (`Sender::Kernel`) |
 | ObjPut Ed25519 signature verification | **Enforced** | `PermissionDenied` | `syscalls/dispatcher.rs` (`ObjPutSigned`) |
-| ObjDelete ownership enforcement | **Enforced** (for direct `SYS_OBJ_PUT` callers; not per client through the FS service) | `PermissionDenied` | `syscalls/dispatcher.rs` |
-| FS service per-client access | **Gap** (the service owns everything stored through it; see [§ FS Service](#fs-service-user-space-gateway)) | — | `user/fs-service/src/main.rs` |
+| ObjDelete ownership enforcement | **Enforced** (the caller must be the object's owner; an object stored through the FS service is owned by the service, which makes the per-client check, next row) | `PermissionDenied` | `syscalls/dispatcher.rs` |
+| FS service per-client delete and names | **Enforced** in the service (DELETE reaches the kernel only for the Principal that stored the object; a name is re-pointed, renamed or removed only for the Principal that bound it; neither record survives a restart of the service). See [§ FS Service](#fs-service-user-space-gateway) | `STATUS_DENIED` | `user/fs-service/src/owners.rs`, `main.rs` |
 | Bulk-data channel capability checks | **Enforced** (creator + peer-Principal match at attach). Open: #54, #57, #14 (see [§ Bulk-Data Channels](#bulk-data-channels)) | `ChannelError::*` | `ipc/channel.rs` |
 | Capability revocation (`SYS_REVOKE_CAPABILITY`) | **Enforced** (caller must hold the `revoke` right on the endpoint — ADR-007 path 2; grantor + policy-service paths pending). It can only name a process whose slot was never reused (#16). | `PermissionDenied` | `syscalls/dispatcher.rs`, `ipc/capability.rs::revoke` |
 | Audit telemetry channel | **Enforced** (per-CPU SPSC buffers → BSP drain → `AUDIT_RING`; consumer reads via `SYS_AUDIT_ATTACH`/`SYS_AUDIT_INFO`) | N/A (best-effort, drops counted) | `audit/{mod,buffer,drain}.rs`, `syscalls/dispatcher.rs` |
@@ -300,13 +300,24 @@ Every `CambiObject` has an immutable **author** (who created it) and a transfera
 
 ### FS Service (User-Space Gateway)
 
-The FS service (`user/fs-service/`) runs as a user-space process on IPC endpoint 16 and forwards requests to the kernel's ObjectStore syscalls. For hash-addressed requests it adds no enforcement of its own:
+The FS service (`user/fs-service/`) runs as a user-space process on IPC endpoint 16 and forwards requests to the kernel's ObjectStore syscalls.
 
-- It receives with `recv_verified`, so it holds each request's kernel-stamped sender, but PUT, GET, DELETE and LIST do not consult it. (The name-binding commands record the sender as a name's author and owner.)
-- It calls the ObjectStore syscalls as itself. The kernel records the caller of `ObjPut` as the object's owner, so an object stored through the FS service is owned by the FS service's Principal, not by the client that asked.
-- The kernel's ObjDelete ownership check therefore compares the FS service with itself, and passes.
+- It receives with `recv_verified`, so it holds each request's kernel-stamped sender.
+- It calls the ObjectStore syscalls as itself. The kernel records the caller of `ObjPut` as the object's owner, so an object stored through the FS service is owned by the FS service's Principal, not by the client that asked, and the kernel's ObjDelete ownership check compares the FS service with itself. That check cannot tell one client of the service from another.
+- The service therefore decides DELETE itself. It records the Principal whose request first stored each object (`user/fs-service/src/owners.rs`) and passes a DELETE to the kernel only when the sender is that Principal. Anyone else gets `STATUS_DENIED`.
 
-**Known gap.** Any process that may send to endpoint 16 can delete an object stored through the FS service, given its hash, and LIST returns every hash. Today every manifest row may send to every endpoint. The kernel's ownership check protects an object a process stores directly with `SYS_OBJ_PUT`; it does not protect one client of the FS service from another. An earlier DELETE handler rejected an all-zero sender; since 2026-04-13 `recv_verified` makes that rejection for every request. Neither ever tied an object to the client that stored it. Closing the gap needs the FS service to record which client stored each object and to check DELETE against it.
+Four rules follow from the store being content-addressed and from the store and the service not sharing a lifetime:
+
+- **The first storer owns.** A second client that stores the same bytes gets the same hash back and no right to delete.
+- **Only an object the service put into the store gets a record.** The service computes the hash before it stores and asks the store whether the object is already there. An object that is there with no record was stored before the service last started; storing its bytes again records nobody. Without this a client could read such an object, store the same bytes, and be recorded as its owner.
+- **No record, no delete.** The record is in memory. After a restart of the service, or a reboot onto a disk that kept its objects, no client may delete an object stored earlier. **Revisit when:** the persistent name index ships; the storing client is then recorded on disk beside the object.
+- **A record does not outlive its object.** The kernel replaces the RAM store with the disk store when the volume is unlocked (`handle_install_master_key`, [ADR-032](adr/032-full-disk-encryption-below-substrate.md)), and the RAM store's objects are not carried over. Every store request asks the store first, and a record whose object is gone is dropped, so the next storer of those bytes is a first storer.
+
+GET and LIST consult no sender: any process can read an object by hash, as with the syscalls.
+
+The regression probe's `fs-delete` stage (`make run-regress`) asks the service, from another Principal, to delete an object the service stored itself, before and after storing the same bytes, and the host tests of `owners.rs` hold the four rules. A refusal by the service writes no audit record: only the kernel writes to the audit ring.
+
+The name-binding commands record the sender of PUT_BY_NAME as the name's author and owner. A PUT_BY_NAME on a name that is already bound, a RENAME and a REMOVE are refused with `STATUS_DENIED` unless the sender is that owner, and the refusal comes before anything is stored. The names the service binds at boot belong to the service's own Principal, so no client can change them. GET_BY_NAME, STAT and LIST_NAMED consult no sender. The name table is in memory and is empty after a restart of the service. The probe's `fs-names` stage asks for the three changes on a seeded name from another Principal.
 
 ---
 
@@ -410,7 +421,6 @@ Findings that are confirmed and not yet fixed. Each limits a claim made above.
 
 | Issue | What it is | Claim it limits |
 |---|---|---|
-| **FS service delete authorization** | Any process that can send to endpoint 16 can delete any object stored through the FS service: the service calls ObjDelete as itself and owns everything it stores. Needs a per-object record of the storing client, checked on DELETE. | ObjDelete ownership; [§ FS Service](#fs-service-user-space-gateway) |
 | #12 | When a process exits, the kernel frees and zeroes everything it had mapped, including memory it never owned. | Process isolation |
 | #14 | A kernel copy into a process's memory is not synchronised with another process tearing those pages down. | Channel teardown |
 | #15 | Two-phase channel teardown can leave a task blocked in the quiesce wait. | Channel teardown |
@@ -480,7 +490,7 @@ These properties must hold after every change to security-related code. Where an
 
 8. **Nothing in userspace can bind identity.** There is no binding syscall; the kernel assigns a process its Principal at spawn from the signed manifest. No process can assign identities, even if it holds all IPC capabilities.
 
-9. **Only owners can delete objects.** `SYS_OBJ_DELETE` verifies the caller's Principal matches the object's `owner` field, in the kernel. This protects an object a process stored directly; an object stored through the FS service is owned by the FS service ([§ FS Service](#fs-service-user-space-gateway)).
+9. **Only owners can delete objects.** `SYS_OBJ_DELETE` verifies the caller's Principal matches the object's `owner` field, in the kernel. An object stored through the FS service is owned, in the kernel's record, by the FS service, which passes on a DELETE only from the Principal that stored the object ([§ FS Service](#fs-service-user-space-gateway)).
 
 10. **The kernel transcribes identity, never interprets it.** Per [ADR-026](adr/026-identity-transcription-at-the-kernel-ring.md), kernel code reads a Principal and copies it onto outgoing IPC, authored objects, and audit events; it does not branch on the value to make a policy decision.
 

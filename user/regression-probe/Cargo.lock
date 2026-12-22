@@ -7,6 +7,10 @@ name = "cambios-abi"
 version = "0.1.0"
 
 [[package]]
+name = "cambios-libfs-proto"
+version = "0.1.0"
+
+[[package]]
 name = "cambios-libsys"
 version = "0.1.0"
 dependencies = [
@@ -29,6 +33,7 @@ version = "0.1.0"
 name = "cambios-regression-probe"
 version = "0.1.0"
 dependencies = [
+ "cambios-libfs-proto",
  "cambios-libsys",
  "cambios-libsys-rt",
 ]
