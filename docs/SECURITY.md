@@ -39,7 +39,7 @@ This table maps every enforcement point to its code location and *what* it does.
 | The kernel is not a process and not a Principal (no process is bound to the bootstrap Principal; process id 0 is never a process; the kernel's messages carry the kernel origin) | **Enforced** | N/A (structural) | `process.rs` (`SlotState::Reserved`), `ipc/mod.rs` (`Sender::Kernel`) |
 | ObjPut Ed25519 signature verification | **Enforced** | `PermissionDenied` | `syscalls/dispatcher.rs` (`ObjPutSigned`) |
 | ObjDelete ownership enforcement | **Enforced** (the caller must be the object's owner; an object stored through the FS service is owned by the service, which makes the per-client check, next row) | `PermissionDenied` | `syscalls/dispatcher.rs` |
-| FS service per-client delete | **Enforced** in the service (DELETE reaches the kernel only for the Principal that stored the object; the record does not survive a restart of the service). **Gap:** the name commands do not check a name's owner. See [§ FS Service](#fs-service-user-space-gateway) | `STATUS_DENIED` | `user/fs-service/src/owners.rs`, `main.rs` |
+| FS service per-client delete and names | **Enforced** in the service (DELETE reaches the kernel only for the Principal that stored the object; a name is re-pointed, renamed or removed only for the Principal that bound it; neither record survives a restart of the service). See [§ FS Service](#fs-service-user-space-gateway) | `STATUS_DENIED` | `user/fs-service/src/owners.rs`, `main.rs` |
 | Bulk-data channel capability checks | **Enforced** (creator + peer-Principal match at attach). Open: #54, #57, #14 (see [§ Bulk-Data Channels](#bulk-data-channels)) | `ChannelError::*` | `ipc/channel.rs` |
 | Capability revocation (`SYS_REVOKE_CAPABILITY`) | **Enforced** (caller must hold the `revoke` right on the endpoint — ADR-007 path 2; grantor + policy-service paths pending). It can only name a process whose slot was never reused (#16). | `PermissionDenied` | `syscalls/dispatcher.rs`, `ipc/capability.rs::revoke` |
 | Audit telemetry channel | **Enforced** (per-CPU SPSC buffers → BSP drain → `AUDIT_RING`; consumer reads via `SYS_AUDIT_ATTACH`/`SYS_AUDIT_INFO`) | N/A (best-effort, drops counted) | `audit/{mod,buffer,drain}.rs`, `syscalls/dispatcher.rs` |
@@ -317,7 +317,7 @@ GET and LIST consult no sender: any process can read an object by hash, as with 
 
 The regression probe's `fs-delete` stage (`make run-regress`) asks the service, from another Principal, to delete an object the service stored itself, before and after storing the same bytes, and the host tests of `owners.rs` hold the four rules. A refusal by the service writes no audit record: only the kernel writes to the audit ring.
 
-**Known gap.** The name-binding commands record the sender as a name's author and owner and do not check it: any process that may send to endpoint 16 can REMOVE or RENAME a name another Principal bound, or re-point it with PUT_BY_NAME. Today every manifest row may send to every endpoint.
+The name-binding commands record the sender of PUT_BY_NAME as the name's author and owner. A PUT_BY_NAME on a name that is already bound, a RENAME and a REMOVE are refused with `STATUS_DENIED` unless the sender is that owner, and the refusal comes before anything is stored. The names the service binds at boot belong to the service's own Principal, so no client can change them. GET_BY_NAME, STAT and LIST_NAMED consult no sender. The name table is in memory and is empty after a restart of the service. The probe's `fs-names` stage asks for the three changes on a seeded name from another Principal.
 
 ---
 
@@ -421,7 +421,6 @@ Findings that are confirmed and not yet fixed. Each limits a claim made above.
 
 | Issue | What it is | Claim it limits |
 |---|---|---|
-| **FS service name commands** | Any process that can send to endpoint 16 can remove, rename or re-point a name another Principal bound through the FS service: REMOVE, RENAME and PUT_BY_NAME do not check the name's recorded owner. | [§ FS Service](#fs-service-user-space-gateway) |
 | #12 | When a process exits, the kernel frees and zeroes everything it had mapped, including memory it never owned. | Process isolation |
 | #14 | A kernel copy into a process's memory is not synchronised with another process tearing those pages down. | Channel teardown |
 | #15 | Two-phase channel teardown can leave a task blocked in the quiesce wait. | Channel teardown |

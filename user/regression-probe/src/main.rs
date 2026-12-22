@@ -133,6 +133,12 @@
 //!   stores the same bytes and asks again: the hash comes back, the right
 //!   to delete does not. The control stores an object of the probe's own
 //!   and deletes it.
+//! - **fs-names** (the same service, its name commands: PUT_BY_NAME,
+//!   RENAME and REMOVE recorded a name's owner and never compared it, so
+//!   any client could re-point, rename or remove another's name; found
+//!   2026-12-21). The probe asks for each of the three on `readme.txt`:
+//!   all refused, and the name still resolves to the same object. The
+//!   control binds, renames and removes a name of the probe's own.
 
 #![no_std]
 #![no_main]
@@ -209,6 +215,15 @@ const SEEDED_NAME: &[u8] = b"readme.txt";
 
 /// The first bytes of the object the fs-delete stage stores as its own.
 const OWN_OBJECT_TAG: &[u8] = b"regression-probe fs-delete ";
+
+/// The fs-names stage's names: the one it asks to rename the seeded name
+/// to, and its own before and after a rename. No service binds them.
+const TAKEN_NAME: &[u8] = b"regress-taken";
+const OWN_NAME: &[u8] = b"regress-own";
+const OWN_NAME_RENAMED: &[u8] = b"regress-own-renamed";
+
+/// What the fs-names stage stores under a name.
+const NAMED_CONTENT: &[u8] = b"regression-probe fs-names\n";
 
 /// TUNING: ticks (5 s at 100 Hz) the probe waits for regress-victim to
 /// report that it is listening before the stage fails. A spawn and the
@@ -1141,6 +1156,111 @@ fn stage_fs_delete(t: &mut Tally) {
     t.record(foreign_kept && restore_kept && own_deleted, id, what);
 }
 
+/// `[len][name]`, the argument of STAT and REMOVE and each half of
+/// RENAME's, appended to `out` at `at`. Returns the offset after it.
+fn fs_push_name(out: &mut [u8], at: usize, name: &[u8]) -> usize {
+    out[at] = name.len() as u8;
+    out[at + 1..at + 1 + name.len()].copy_from_slice(name);
+    at + 1 + name.len()
+}
+
+/// STAT, REMOVE or another command whose argument is one name.
+fn fs_call_named(cmd: u8, name: &[u8]) -> Option<FsReply> {
+    let mut arg = [0u8; 1 + fsp::MAX_NAME_LEN];
+    let len = fs_push_name(&mut arg, 0, name);
+    fs_call(cmd, &arg[..len])
+}
+
+/// RENAME `old` to `new`.
+fn fs_rename(old: &[u8], new: &[u8]) -> Option<FsReply> {
+    let mut arg = [0u8; 2 * (1 + fsp::MAX_NAME_LEN)];
+    let mid = fs_push_name(&mut arg, 0, old);
+    let len = fs_push_name(&mut arg, mid, new);
+    fs_call(fsp::CMD_RENAME, &arg[..len])
+}
+
+/// PUT_BY_NAME: store `content` and bind `name` to it, with no parent.
+/// Layout after the command byte: name length, has-parent flag, 32
+/// parent bytes, content type, content length (4, little-endian), name,
+/// content (`user/libfs`'s `save`).
+fn fs_put_by_name(name: &[u8], content: &[u8]) -> Option<FsReply> {
+    let mut arg = [0u8; 255];
+    let total = 39 + name.len() + content.len();
+    if total > arg.len() {
+        return None;
+    }
+    arg[0] = name.len() as u8;
+    arg[34] = fsp::CT_PLAIN_TEXT;
+    arg[35..39].copy_from_slice(&(content.len() as u32).to_le_bytes());
+    arg[39..39 + name.len()].copy_from_slice(name);
+    arg[39 + name.len()..total].copy_from_slice(content);
+    fs_call(fsp::CMD_PUT_BY_NAME, &arg[..total])
+}
+
+/// The fs-names stage: fs-service changes a name only for the Principal
+/// that bound it. The target is the seeded name `readme.txt`, which
+/// fs-service bound itself.
+fn stage_fs_names(t: &mut Tally) {
+    let id: &[u8] = b"fs-names";
+    let before = fs_call_named(fsp::CMD_STAT, SEEDED_NAME);
+    let Some(bound_to) = before.as_ref().filter(|r| r.status() == fsp::STATUS_OK).and_then(FsReply::hash)
+    else {
+        Line::new().text(b"[REGRESS] fs-names: STAT of the seeded name status=")
+            .dec(fs_status(&before)).emit();
+        t.record(false, id, b"fs-service did not answer for its seeded name, so the stage proved nothing");
+        return;
+    };
+
+    // Another Principal's name: re-point it, rename it, remove it.
+    let repoint = fs_put_by_name(SEEDED_NAME, NAMED_CONTENT);
+    let rename = fs_rename(SEEDED_NAME, TAKEN_NAME);
+    let remove = fs_call_named(fsp::CMD_REMOVE, SEEDED_NAME);
+    let after = fs_call_named(fsp::CMD_STAT, SEEDED_NAME);
+    let moved = fs_call_named(fsp::CMD_STAT, TAKEN_NAME);
+
+    // A name of this process's own: bind, rename, remove.
+    let own_put = fs_put_by_name(OWN_NAME, NAMED_CONTENT);
+    let own_rename = fs_rename(OWN_NAME, OWN_NAME_RENAMED);
+    let own_remove = fs_call_named(fsp::CMD_REMOVE, OWN_NAME_RENAMED);
+    let own_after = fs_call_named(fsp::CMD_STAT, OWN_NAME_RENAMED);
+    // Take the object out again so the next run stores it afresh. Not
+    // part of the verdict: on a store that kept it from a run that
+    // stopped early, this process is not its recorded storer.
+    if let Some(hash) = own_put.as_ref().filter(|r| r.status() == fsp::STATUS_OK).and_then(FsReply::hash) {
+        let _ = fs_call(fsp::CMD_DELETE, &hash);
+    }
+
+    Line::new().text(b"[REGRESS] fs-names: another Principal's name: put status=")
+        .dec(fs_status(&repoint)).text(b", rename=").dec(fs_status(&rename))
+        .text(b", remove=").dec(fs_status(&remove))
+        .text(b", then stat=").dec(fs_status(&after))
+        .text(b", stat of the new name=").dec(fs_status(&moved)).emit();
+    Line::new().text(b"[REGRESS] fs-names: own name: put status=").dec(fs_status(&own_put))
+        .text(b", rename=").dec(fs_status(&own_rename))
+        .text(b", remove=").dec(fs_status(&own_remove))
+        .text(b", then stat=").dec(fs_status(&own_after)).emit();
+
+    let refused = fs_is(&repoint, fsp::STATUS_DENIED)
+        && fs_is(&rename, fsp::STATUS_DENIED)
+        && fs_is(&remove, fsp::STATUS_DENIED);
+    let unchanged = matches!(&after, Some(r) if r.status() == fsp::STATUS_OK && r.hash() == Some(bound_to))
+        && fs_is(&moved, fsp::STATUS_NOT_FOUND);
+    let own_changed = fs_is(&own_put, fsp::STATUS_OK)
+        && fs_is(&own_rename, fsp::STATUS_OK)
+        && fs_is(&own_remove, fsp::STATUS_OK)
+        && fs_is(&own_after, fsp::STATUS_NOT_FOUND);
+    let what: &[u8] = if !refused {
+        b"fs-service re-pointed, renamed or removed a name another Principal bound, or did not refuse to"
+    } else if !unchanged {
+        b"a name another Principal bound did not stay bound to the same object"
+    } else if !own_changed {
+        b"a client could not bind, rename and remove a name of its own, so the refusals above prove nothing"
+    } else {
+        b"fs-service re-points, renames and removes a name only for the Principal that bound it"
+    };
+    t.record(refused && unchanged && own_changed, id, what);
+}
+
 /// Load `pattern` into v0-v31, FPCR and FPSR, hold it across spins,
 /// `get-time` and `yield` syscalls until the tick counter reaches
 /// `deadline`, then store the registers into `out`. One assembly block,
@@ -1324,6 +1444,7 @@ fn run() -> ! {
     stage_denials(&mut t);
     stage_unasked(&mut t);
     stage_fs_delete(&mut t);
+    stage_fs_names(&mut t);
     #[cfg(target_arch = "aarch64")]
     stage_fp(&mut t);
     stage_reaper(&mut t);

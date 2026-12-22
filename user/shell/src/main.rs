@@ -1003,7 +1003,7 @@ fn arcobj_name(args: &[u8]) {
             sys::print(b"\r\n");
         }
         FS_STATUS_FULL => sys::print(b"arcobj name: store full\r\n"),
-        FS_STATUS_DENIED => sys::print(b"arcobj name: denied (key-store unavailable)\r\n"),
+        FS_STATUS_DENIED => sys::print(b"arcobj name: denied (the name belongs to another Principal)\r\n"),
         FS_STATUS_INVALID => sys::print(b"arcobj name: invalid request\r\n"),
         _ => print_unknown_status("name", status),
     }

@@ -13,7 +13,8 @@
 //! whose request first stored each object, and DELETE reaches the kernel
 //! only for that Principal. The record is in memory. After a restart of
 //! this service an object stored earlier has none, and no client may
-//! delete it.
+//! delete it. A name is re-pointed, renamed or removed only for the
+//! Principal that bound it.
 //!
 //! # Two dispatch layers
 //!
@@ -131,7 +132,15 @@ fn find_free() -> Option<usize> {
     None
 }
 
-/// Bind `name` to `hash`, overwriting any existing entry with the same name.
+/// Whether `sender` may change the binding in slot `idx`: only the
+/// Principal recorded as the name's owner, which is the sender of the
+/// PUT_BY_NAME that bound it, or this service for a seeded name.
+fn owns_name(idx: usize, sender: &[u8; 32]) -> bool {
+    table::entries()[idx].owner == *sender
+}
+
+/// Bind `name` to `hash`, overwriting any existing entry with the same
+/// name. The caller has checked that the requester owns that entry.
 fn bind_name(
     name: &[u8],
     hash: &[u8; 32],
@@ -447,6 +456,22 @@ fn handle_put_by_name(
     let name = &payload[name_off..name_off + name_len];
     let content = &payload[name_off + name_len..name_off + name_len + content_len];
 
+    // Decide before anything is stored: a name another Principal bound
+    // is not re-pointed, and a new name needs a free slot.
+    match find_by_name(name) {
+        Some(idx) if !owns_name(idx, sender) => {
+            response[0] = STATUS_DENIED;
+            return 1;
+        }
+        Some(_) => {}
+        None => {
+            if find_free().is_none() {
+                response[0] = STATUS_FULL;
+                return 1;
+            }
+        }
+    }
+
     // Unsigned put — see the unsigned-saves note on handle_put.
     // bind_name is layered on top for the name index.
     let hash = match store_for(sender, content) {
@@ -559,7 +584,9 @@ fn handle_list_named(payload: &[u8], response: &mut [u8]) -> usize {
     off
 }
 
-fn handle_remove(payload: &[u8], response: &mut [u8]) -> usize {
+/// REMOVE unbinds a name; the object stays in the store. Only for the
+/// name's owner.
+fn handle_remove(payload: &[u8], sender: &[u8; 32], response: &mut [u8]) -> usize {
     let name = match read_name(payload, 0) {
         Some(n) => n,
         None => {
@@ -568,6 +595,9 @@ fn handle_remove(payload: &[u8], response: &mut [u8]) -> usize {
         }
     };
     match find_by_name(name) {
+        Some(idx) if !owns_name(idx, sender) => {
+            response[0] = STATUS_DENIED;
+        }
         Some(idx) => {
             table::entries()[idx].used = false;
             response[0] = STATUS_OK;
@@ -579,7 +609,8 @@ fn handle_remove(payload: &[u8], response: &mut [u8]) -> usize {
     1
 }
 
-fn handle_rename(payload: &[u8], response: &mut [u8]) -> usize {
+/// RENAME, only for the name's owner.
+fn handle_rename(payload: &[u8], sender: &[u8; 32], response: &mut [u8]) -> usize {
     // Request: [old_len:1][old:N][new_len:1][new:M]
     let old = match read_name(payload, 0) {
         Some(n) => n,
@@ -601,6 +632,9 @@ fn handle_rename(payload: &[u8], response: &mut [u8]) -> usize {
         return 1;
     }
     match find_by_name(old) {
+        Some(idx) if !owns_name(idx, sender) => {
+            response[0] = STATUS_DENIED;
+        }
         Some(idx) => {
             let entries = table::entries();
             let e = &mut entries[idx];
@@ -733,8 +767,8 @@ fn run() -> ! {
             CMD_PUT_BY_NAME => handle_put_by_name(cmd_data, sender, &mut resp_buf),
             CMD_STAT => handle_stat(cmd_data, &mut resp_buf),
             CMD_LIST_NAMED => handle_list_named(cmd_data, &mut resp_buf),
-            CMD_REMOVE => handle_remove(cmd_data, &mut resp_buf),
-            CMD_RENAME => handle_rename(cmd_data, &mut resp_buf),
+            CMD_REMOVE => handle_remove(cmd_data, sender, &mut resp_buf),
+            CMD_RENAME => handle_rename(cmd_data, sender, &mut resp_buf),
             CMD_GRANT => handle_grant(cmd_data, &mut resp_buf),
             CMD_TRANSFER => handle_transfer(cmd_data, &mut resp_buf),
             _ => {
