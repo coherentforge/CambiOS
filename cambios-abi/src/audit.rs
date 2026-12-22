@@ -377,10 +377,54 @@ pub const AUDIT_TAXONOMY_VERSION: u16 = 1;
 mod tests {
     use super::*;
 
-    /// Discriminants are wire format: pin the endpoints and the count so
-    /// a reorder or accidental renumber fails CI.
+    /// Every discriminant, with its `domain.action` name at this taxonomy
+    /// version. A discriminant is permanent, so a row's number is never
+    /// edited and a row is never removed; a new kind adds one. A row's
+    /// name changes only with the rename it records, which also bumps
+    /// `AUDIT_TAXONOMY_VERSION`.
+    ///
+    /// The table is a second copy on purpose. The taxonomy is one table,
+    /// so two of its rows can trade numbers and every other test here
+    /// still passes, and the generated document follows the table. This
+    /// copy does not.
+    const PINNED: &[(u8, &str)] = &[
+        (0, "cap.granted"), (1, "cap.revoked"), (2, "cap.denied"),
+        (3, "ipc.send"), (4, "ipc.recv"), (5, "chan.created"),
+        (6, "chan.attached"), (7, "chan.closed"),
+        (8, "enforce.syscall_denied"), (9, "loader.binary_loaded"),
+        (10, "loader.binary_rejected"), (11, "proc.created"),
+        (12, "proc.terminated"), (13, "enforce.policy_query"),
+        (14, "ai.anomaly_hook"), (15, "meta.audit_dropped"),
+        (16, "ui.input_focus_change"), (17, "cluster.created"),
+        (18, "cluster.revoked"), (19, "chan.teardown.started"),
+        (20, "chan.teardown.completed"),
+        (21, "meta.reap_would_free_active_root"), (22, "proc.faulted"),
+    ];
+
+    /// Discriminants are wire format: stored logs carry them. Each one is
+    /// held to its name, and nothing outside the table decodes, so a
+    /// reorder or a renumber fails here.
     #[test]
     fn discriminants_pinned() {
+        for &(discriminant, name) in PINNED {
+            let decoded = AuditEventKind::from_u8(discriminant);
+            assert!(decoded.is_some(), "{discriminant} ({name}) no longer decodes");
+            let kind = decoded.unwrap();
+            assert_eq!(kind as u8, discriminant,
+                "from_u8({discriminant}) gave {kind:?}, whose discriminant is {}", kind as u8);
+            assert_eq!(kind.name(), name,
+                "{discriminant} was assigned as `{name}` and is now `{}`", kind.name());
+        }
+        for discriminant in 0..=u8::MAX {
+            if PINNED.iter().any(|&(pinned, _)| pinned == discriminant) {
+                continue;
+            }
+            assert!(AuditEventKind::from_u8(discriminant).is_none(),
+                "{discriminant} decodes and has no row in PINNED");
+        }
+        assert_eq!(AUDIT_EVENT_KIND_COUNT, PINNED.len());
+
+        // The Rust names the emit sites use, at the ends of each run.
         assert_eq!(AuditEventKind::CapabilityGranted as u8, 0);
         assert_eq!(AuditEventKind::AuditDropped as u8, 15);
         assert_eq!(AuditEventKind::InputFocusChange as u8, 16);
