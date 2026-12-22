@@ -96,10 +96,11 @@ pub unsafe fn init() {
     //     CS = STAR[47:32]        = 0x08 (KERNEL_CS)
     //     SS = STAR[47:32] + 8    = 0x10 (KERNEL_SS)
     //
-    //   Bits 63:48 = SYSRET base:
-    //     SS = STAR[63:48] + 8  | 3 = 0x1B (USER_SS)
-    //     CS = STAR[63:48] + 16 | 3 = 0x23 (USER_CS)  [64-bit mode]
-    let star = ((gdt::KERNEL_SS as u64) << 48) | ((gdt::KERNEL_CS as u64) << 32);
+    //   Bits 63:48 = SYSRET base (gdt::SYSRET_BASE, which says why it
+    //   carries RPL 3):
+    //     SS = STAR[63:48] + 8        = 0x1B (USER_SS)
+    //     CS = STAR[63:48] + 16 | 3   = 0x23 (USER_CS)  [64-bit mode]
+    let star = ((gdt::SYSRET_BASE as u64) << 48) | ((gdt::KERNEL_CS as u64) << 32);
     // SAFETY: MSR_STAR is a valid MSR. Caller ensures single-threaded init at ring 0.
     unsafe { super::msr::write(MSR_STAR, star) };
 
