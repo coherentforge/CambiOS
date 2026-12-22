@@ -32,8 +32,8 @@
 //! Several ABI types in this crate carry Principal-shaped fields as raw
 //! `[u8; 32]` rather than a typed `Principal` newtype. The kernel's
 //! `Principal` lives in `src/ipc/mod.rs` and has not yet been promoted
-//! to this crate per ADR-024 § Open Questions row 2 ("a stable
-//! Principal representation"). Until that promotion lands, content
+//! to this crate: ADR-024 § Open Questions row 2 lists it among the
+//! types still in the kernel. Until that promotion lands, content
 //! hashes and Principal AIDs share the same raw shape; the field name
 //! (`hash` vs `principal` vs `owner`) is the distinguisher. Replace
 //! when ADR-024 Open Questions row 2 closes.
