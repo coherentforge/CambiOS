@@ -120,11 +120,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install QEMU + boot-media tooling
         # mtools builds the FAT image; qemu-efi-aarch64 is the UEFI firmware.
+        # ipxe-qemu: the `virt` machine attaches a virtio-net card by
+        # default, and QEMU exits at start without that card's option ROM,
+        # `efi-virtio.rom`. The package is only a Recommends of
+        # qemu-system-arm, so --no-install-recommends leaves it out.
         # libpcsclite-dev: see the x86_64 job.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            qemu-system-arm qemu-efi-aarch64 mtools build-essential libpcsclite-dev
+            qemu-system-arm qemu-efi-aarch64 ipxe-qemu mtools build-essential libpcsclite-dev
           qemu-system-aarch64 --version | head -1
       - name: Install pinned toolchain + bare-metal targets (rust-toolchain.toml)
         # Two triples: the kernel is soft-float, the user crates are not
