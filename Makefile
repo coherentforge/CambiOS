@@ -215,8 +215,9 @@ QEMU_CPU_X86 ?= qemu64,+smep,+smap,+umip
 # under the host's hardware virtualization on x86_64 Linux; with that one
 # accelerator named QEMU exits when /dev/kvm is not usable and does not fall
 # back, so a boot that asked for KVM ran under it. `-cpu host` exists only
-# under an accelerator like it. They are knobs because the ring-0 faults of
-# issue #82 have been seen under KVM only, at one CPU and at two.
+# under an accelerator like it. They are knobs because a fault only one CPU
+# vendor raises shows under KVM and not under emulation (issue #82, at one
+# CPU and at two); the boot-smoke workflow's KVM job sets them.
 # `run-regress` expects the default CPU count: its `[sched]` pattern has two
 # tuples.
 QEMU_ACCEL_X86 ?=

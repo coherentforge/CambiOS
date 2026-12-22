@@ -37,14 +37,13 @@
 #     the runner's release has.
 #
 # The KVM job (`x86_64-kvm`) boots the same image under the runner's hardware
-# virtualization. It exists because x86_64 faults in ring 0 under KVM on the
-# one outside machine that has tried it (issue #82), software emulation has
-# never shown the fault, and no development machine has x86_64 KVM. It runs
-# on workflow_dispatch only.
-# Deferred: running the KVM job on the nightly schedule.
-# Why: until the cause of issue #82 is found, a red KVM boot every night would
-# say nothing the issue does not.
-# Revisit when: a dispatch of this job passes every boot on `main`.
+# virtualization, nightly and on dispatch. Where Intel and AMD CPUs differ,
+# QEMU's software emulation follows Intel, so it cannot show a fault only an
+# AMD CPU raises: the kernel that wrote the SYSRET selector base with RPL 0
+# (issue #82) booted under emulation and on every Intel host, and faulted in
+# ring 0 on every AMD one. No development machine has x86_64 KVM. GitHub
+# hands the job an Intel or an AMD runner as it chooses, so a night covers
+# one vendor; the job's summary names the host CPU, which says which.
 
 name: Boot smoke (QEMU)
 
@@ -174,7 +173,6 @@ jobs:
 
   x86_64-kvm:
     name: boot-smoke (x86_64, KVM)
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
@@ -184,9 +182,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Open /dev/kvm to the runner user, and say what the host is
         # The job is evidence only if the boots ran under KVM, so a runner
-        # without a usable /dev/kvm fails here. The host's CPU model and
-        # QEMU's version go in the log because the fault being looked for
-        # may depend on either.
+        # without a usable /dev/kvm fails here, on the schedule too: a job
+        # that passed without booting would read as a night's coverage. The
+        # host's CPU model and QEMU's version go in the log because a fault
+        # may depend on either, and the model goes in the summary because
+        # the vendor is what a night's result covers.
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -226,14 +226,14 @@ jobs:
       - name: Build the image once
         run: make iso disk-img
       - name: Boot under KVM (runs A, B and C)
-        # The three runs are the ones asked of the outside machine in issue
-        # #82. A and B use the host's CPU model at two CPUs and at one: every
-        # fault seen so far was with `-cpu host`, at both counts. C keeps KVM
+        # A and B use the host's CPU model at two CPUs and at one. C keeps KVM
         # and swaps in the CPU model the emulated boots use, which separates
-        # "KVM" from "this host's CPU features". Every boot runs whatever the
-        # earlier ones did, so one fault does not hide the next; the step
-        # fails at the end if any boot did not reach the shell with every
-        # required line. Each boot's serial output is its own log group.
+        # "this host's CPU features" from what the vendor's CPU does whatever
+        # model QEMU names: the fault of issue #82 showed in all three, at
+        # one CPU as at two. Every boot runs whatever the earlier ones did,
+        # so one fault does not hide the next; the step fails at the end if
+        # any boot did not reach the shell with every required line. Each
+        # boot's serial output is its own log group.
         run: |
           case "$KVM_BOOTS" in
             ''|*[!0-9]*|0)
