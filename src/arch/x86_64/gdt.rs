@@ -19,9 +19,9 @@
 //! |   4   |   0x20   | User code 64-bit DPL=3   |
 //! |  5-6  |   0x28   | TSS (16-byte descriptor)  |
 //!
-//! User data comes before user code because SYSRET computes:
-//!   SS = `STAR[63:48]` + 8 | 3      (0x10 + 8 = 0x18 | 3 = 0x1B)
-//!   CS = `STAR[63:48]` + 16 | 3     (0x10 + 16 = 0x20 | 3 = 0x23)
+//! User data comes before user code because SYSRET computes both user
+//! selectors from one base, `STAR[63:48]` ([`SYSRET_BASE`]): SS from
+//! base + 8, CS from base + 16.
 
 /// Kernel code segment selector
 pub const KERNEL_CS: u16 = 0x08;
@@ -31,6 +31,22 @@ pub const KERNEL_SS: u16 = 0x10;
 pub const USER_SS: u16 = 0x1B; // 0x18 | 3
 /// User code segment selector (RPL=3)
 pub const USER_CS: u16 = 0x23; // 0x20 | 3
+
+/// HARDWARE: the value of `STAR[63:48]`, the base SYSRET derives the user
+/// selectors from. It carries RPL 3 because the two vendors differ: Intel
+/// loads SS with (base + 8) | 3, AMD with base + 8 as it stands (both force
+/// RPL 3 into CS). With a base of RPL 0 an AMD CPU returns to ring 3 with
+/// SS = 0x18; the next interrupt taken there saves that selector, and the
+/// `iretq` back raises #GP(0x18) in ring 0, because SS's RPL is not the
+/// privilege level being returned to. QEMU's software emulation follows
+/// Intel, so only an AMD CPU (bare or under KVM) shows it.
+pub const SYSRET_BASE: u16 = KERNEL_SS | 3;
+
+// Both vendors' SYSRET arithmetic lands on the selectors the loader's first
+// frame uses, so every frame a task is interrupted with has the same CS and SS.
+const _: () = assert!(SYSRET_BASE + 8 == USER_SS); // AMD: SS = base + 8
+const _: () = assert!((SYSRET_BASE + 8) | 3 == USER_SS); // Intel: SS = (base + 8) | 3
+const _: () = assert!((SYSRET_BASE + 16) | 3 == USER_CS); // both: CS = (base + 16) | 3
 
 /// TSS selector (GDT index 5, occupies slots 5-6)
 pub const TSS_SELECTOR: u16 = 0x28;

@@ -91,7 +91,7 @@ src/arch/x86_64/gdt.rs:27:KERNEL_CS
 src/arch/x86_64/gdt.rs:29:KERNEL_SS
 src/arch/x86_64/gdt.rs:31:USER_SS
 src/arch/x86_64/gdt.rs:33:USER_CS
-src/arch/x86_64/gdt.rs:36:TSS_SELECTOR
+src/arch/x86_64/gdt.rs:52:TSS_SELECTOR
 src/arch/x86_64/ioapic.rs:35:IOREGSEL
 src/arch/x86_64/ioapic.rs:36:IOWIN
 src/arch/x86_64/ioapic.rs:39:IOAPICID

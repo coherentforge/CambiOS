@@ -72,8 +72,8 @@ const UNREGISTERED: &[u8] = b"victim-unregistered";
 const HELD_ENDPOINT: u32 = 40;
 
 /// Mode bytes, shared with `user/regression-probe` (keep the two in step).
-/// 1-10 are x86_64 instruction sequences, 11 and 14 riscv64's, 12 and 13
-/// aarch64's; 15 and 16 are the same on all three.
+/// 1-10 and 17 are x86_64 instruction sequences, 11 and 14 riscv64's, 12 and
+/// 13 aarch64's; 15 and 16 are the same on all three.
 #[cfg(target_arch = "x86_64")]
 const MODE_UD: u8 = 1;
 #[cfg(target_arch = "x86_64")]
@@ -104,6 +104,8 @@ const MODE_FP_FRESH: u8 = 13;
 const MODE_FP_OFF: u8 = 14;
 const MODE_EXEC_RO: u8 = 15;
 const MODE_REGISTER_HELD: u8 = 16;
+#[cfg(target_arch = "x86_64")]
+const MODE_SYSRET_SS: u8 = 17;
 
 // `exec_ro_stub`: the instructions of `exit(0)` in libsys's syscall
 // convention, then a branch to itself, assembled into `.rodata.exec_ro_stub`
@@ -445,6 +447,31 @@ fn execute(mode: u8) {
                 )
             };
             core::hint::black_box(&idtr);
+        }
+        MODE_SYSRET_SS => {
+            sys::print(b"[REGRESS-VICTIM] SS after a syscall returns\r\n");
+            // The syscall returns through `sysretq`, which loads SS from
+            // the kernel's STAR base: Intel forces RPL 3 into it, AMD does
+            // not. If a tick lands between the return and the read, the
+            // `iretq` back reloads the same selector (or, with RPL 0, the
+            // kernel takes #GP there and the run fails on that).
+            let _ = sys::get_time();
+            let ss: u16;
+            // SAFETY: reads the SS selector into a register; it touches no
+            // memory and no flags.
+            unsafe {
+                core::arch::asm!(
+                    "mov {ss:x}, ss",
+                    ss = out(reg) ss,
+                    options(nomem, nostack, preserves_flags),
+                )
+            };
+            if ss == USER_DATA_SELECTOR {
+                sys::print(b"[REGRESS-VICTIM] SS is the user data selector with RPL 3; exiting normally\r\n");
+                sys::exit(0);
+            }
+            sys::print(b"[REGRESS-VICTIM] SS is not the user data selector with RPL 3\r\n");
+            sys::exit(10);
         }
         MODE_EXEC_RO => exec_ro(),
         _ => unknown_mode(),

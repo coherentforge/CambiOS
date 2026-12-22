@@ -280,11 +280,16 @@ impl FpImage {
 /// for trap-NT and the two GS stages, where the program must simply
 /// finish (the danger was the kernel faulting on state the program set:
 /// its own `iretq` on NT, its per-CPU reads through a GS base the program
-/// loaded). The last is the CPU feature the stage needs: the kernel turns
+/// loaded), and for trap-SS-sysret, where the program reads its own SS: on
+/// an AMD CPU a `STAR` base of RPL 0 left it at 0x18, and the kernel's next
+/// `iretq` to the program faulted in ring 0 (`gdt::SYSRET_BASE`). Intel
+/// CPUs and QEMU's software emulation force the RPL, so there the stage
+/// passes on a kernel without the fix. The last is the CPU feature the
+/// stage needs: the kernel turns
 /// UMIP on only where the CPU reports it (ADR-040 § 6), so trap-UMIP is
 /// skipped, not counted, on a CPU without it.
 #[cfg(target_arch = "x86_64")]
-const TRAP_STAGES: [(u8, &[u8], &[u8], i64, Requires); 11] = [
+const TRAP_STAGES: [(u8, &[u8], &[u8], i64, Requires); 12] = [
     (1, b"trap-UD", b"a ring-3 ud2 (invalid opcode) reaps the program and the kernel runs on", FAULTED, Requires::Nothing),
     (2, b"trap-badstack", b"a ring-3 push through a non-canonical stack pointer reaps the program and the kernel runs on", FAULTED, Requires::Nothing),
     (3, b"trap-ICEBP", b"a ring-3 int1 (#DB) reaps the program and the kernel runs on", FAULTED, Requires::Nothing),
@@ -295,6 +300,7 @@ const TRAP_STAGES: [(u8, &[u8], &[u8], i64, Requires); 11] = [
     (8, b"trap-x87", b"an x87 instruction in ring 3 reaps the program: no FP register state exists while none is saved across a switch", FAULTED, Requires::Nothing),
     (9, b"trap-rdtsc", b"rdtsc in ring 3 reaps the program: a program's time comes from the kernel", FAULTED, Requires::Nothing),
     (10, b"trap-UMIP", b"sidt in ring 3 reaps the program: the IDT's kernel address stays in ring 0", FAULTED, Requires::Umip),
+    (17, b"trap-SS-sysret", b"a program's SS after a syscall returns has RPL 3, which AMD's sysretq does not force; the program exits normally", 0, Requires::Nothing),
     (MODE_EXEC_RO, b"trap-exec-ro", EXEC_RO_WHAT, FAULTED, Requires::Nothing),
 ];
 
