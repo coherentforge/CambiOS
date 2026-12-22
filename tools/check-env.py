@@ -208,9 +208,15 @@ def main():
     for t in ("mformat", "mcopy", "mmd"):
         tool("image", t, "`make img-aarch64`, `make img-x86`", pkg("mtools", "mtools"), version_arg=None)
     tool("image", "qemu-img", "`make disk-img`", pkg("qemu", "qemu-utils"))
-    qemu_pkg = {"x86_64": "qemu-system-x86", "aarch64": "qemu-system-arm", "riscv64": "qemu-system-misc"}
+    qemu_pkg = {"x86_64": "qemu-system-x86", "aarch64": "qemu-system-arm", "riscv64": "qemu-system-riscv"}
+    # Ubuntu 26.04 ships qemu-system-riscv64 in its own package; before
+    # that release it was one of the emulators in qemu-system-misc.
+    qemu_note = {"riscv64": "; before Ubuntu 26.04 it is in `qemu-system-misc`"}
     for a in arch_list:
-        tool("image", f"qemu-system-{a}", f"booting {a}", pkg("qemu", qemu_pkg.get(a, "qemu-system")))
+        fix = pkg("qemu", qemu_pkg.get(a, "qemu-system"))
+        if not IS_MAC:
+            fix += qemu_note.get(a, "")
+        tool("image", f"qemu-system-{a}", f"booting {a}", fix)
     if not IS_MAC:
         status, _ = run("pkg-config", "--exists", "libpcsclite")
         if status == 0:
