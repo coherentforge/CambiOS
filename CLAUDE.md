@@ -281,6 +281,7 @@ make iso                         # x86_64 ISO only
 make img-aarch64                 # AArch64 FAT image only
 make disk-img                    # 64 MiB raw backing for the block driver (idempotent; `make run` depends on it)
 make run-quiet DISK_BUS=nvme     # same disk image behind a QEMU NVMe controller instead of virtio-blk-pci
+make run-quiet QEMU_ACCEL_X86=kvm QEMU_CPU_X86=host QEMU_SMP_X86=1   # x86_64 Linux host with /dev/kvm only: hardware virtualization, the host's CPU model, one CPU (default 2). No development Mac can run it; the boot-smoke workflow's KVM job does, on dispatch (issue #82).
 make distclean                   # clean, plus every other build output and the disk image; keeps this checkout's bootstrap key
 
 # Symbol index for AI-assisted navigation. .symbols is gitignored: a fresh clone has none until this

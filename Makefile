@@ -210,6 +210,17 @@ TEST_TARGET ?= $(HOST_TARGET)
 QEMU_DISPLAY ?=
 QEMU_GUI_DISPLAY ?= $(if $(findstring apple-darwin,$(HOST_TARGET)),cocoa,gtk)
 QEMU_CPU_X86 ?= qemu64,+smep,+smap,+umip
+# QEMU_ACCEL_X86, QEMU_SMP_X86: `run-quiet` only. Accel is empty by default,
+# so QEMU emulates in software (TCG). `QEMU_ACCEL_X86=kvm` runs the guest
+# under the host's hardware virtualization on x86_64 Linux; with that one
+# accelerator named QEMU exits when /dev/kvm is not usable and does not fall
+# back, so a boot that asked for KVM ran under it. `-cpu host` exists only
+# under an accelerator like it. They are knobs because the ring-0 faults of
+# issue #82 have been seen under KVM only, at one CPU and at two.
+# `run-regress` expects the default CPU count: its `[sched]` pattern has two
+# tuples.
+QEMU_ACCEL_X86 ?=
+QEMU_SMP_X86 ?= 2
 
 # RISC-V initrd artifacts
 INITRD_RISCV64 := initrd-riscv64.img
@@ -673,10 +684,11 @@ run-quiet: iso disk-img
 		$(if $(SUCCESS),--success "$(SUCCESS)",) \
 		$(RUN_QUIET_REQUIRES) $(EXTRA_REQUIRES) \
 		-- qemu-system-x86_64 \
+			$(if $(QEMU_ACCEL_X86),-accel $(QEMU_ACCEL_X86),) \
 			-cpu $(QEMU_CPU_X86) \
 			-cdrom $(ISO) \
 			-serial mon:stdio \
-			-smp 2 \
+			-smp $(QEMU_SMP_X86) \
 			-m 4G \
 			-netdev user,id=net0 \
 			-device virtio-net-pci,netdev=net0 \

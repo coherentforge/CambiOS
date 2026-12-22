@@ -25,6 +25,16 @@
 #   * x86_64 run-quiet boots via SeaBIOS + the BIOS-CD ISO, so no UEFI firmware
 #     is needed (the /opt/homebrew edk2 lookup is only in the run-uefi path).
 #
+# The KVM job (`x86_64-kvm`) boots the same image under the runner's hardware
+# virtualization. It exists because x86_64 faults in ring 0 under KVM on the
+# one outside machine that has tried it (issue #82), software emulation has
+# never shown the fault, and no development machine has x86_64 KVM. It runs
+# on workflow_dispatch only.
+# Deferred: running the KVM job on the nightly schedule.
+# Why: until the cause of issue #82 is found, a red KVM boot every night would
+# say nothing the issue does not.
+# Revisit when: a dispatch of this job passes every boot on `main`.
+#
 # riscv64 and aarch64 boot-smoke jobs are the planned follow-ups (host-triple
 # detection already covers their mkinitrd/sign-elf builds; riscv adds an
 # initrd + the qemu-run-quiet wrapper, aarch64 adds an OS-conditional firmware
@@ -37,6 +47,11 @@ on:
   schedule:
     - cron: "0 7 * * *"   # ~nightly, 07:00 UTC (adjustable)
   workflow_dispatch:
+    inputs:
+      kvm_boots:
+        description: "KVM job: boots per run (A: host CPU, 2 CPUs; B: host CPU, 1 CPU; C: the Makefile's CPU model, 2 CPUs)"
+        required: false
+        default: "5"
 
 permissions:
   contents: read
@@ -91,3 +106,97 @@ jobs:
         run: >
           make run-quiet TIMEOUT=180 QEMU_CPU_X86=qemu64
           EXTRA_REQUIRES="--require 'CR0/CR4 owned \(SMEP false, SMAP false, UMIP false'"
+
+  x86_64-kvm:
+    name: boot-smoke (x86_64, KVM)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      QEMU_DISPLAY: -display none
+      KVM_BOOTS: ${{ inputs.kvm_boots || '5' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Open /dev/kvm to the runner user, and say what the host is
+        # The job is evidence only if the boots ran under KVM, so a runner
+        # without a usable /dev/kvm fails here. The host's CPU model and
+        # QEMU's version go in the log because the fault being looked for
+        # may depend on either.
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sleep 1
+          ls -l /dev/kvm || true
+          if [ ! -c /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo "::error::this runner has no usable /dev/kvm; the KVM boots cannot run"
+            exit 1
+          fi
+          lscpu | grep -E '^(Architecture|Vendor ID|Model name|CPU family|Model|Stepping|CPU\(s\)|Thread|Core|Hypervisor vendor|Virtualization)' || true
+          uname -r
+          for m in kvm_amd kvm_intel; do
+            if [ -r "/sys/module/$m/parameters/nested" ]; then
+              echo "$m nested: $(cat "/sys/module/$m/parameters/nested")"
+            fi
+          done
+          {
+            echo "Host CPU: $(lscpu | sed -n 's/^Model name: *//p' | head -1)"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Install QEMU + boot-media tooling
+        # Same packages as the job above (libpcsclite-dev: see there).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 xorriso qemu-utils build-essential libpcsclite-dev
+          qemu-system-x86_64 --version | head -1
+      - name: Install pinned toolchain + bare-metal target (rust-toolchain.toml)
+        run: |
+          rustup show
+          rustup target add x86_64-unknown-none
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: boot-smoke-x86_64
+      - name: Build the image once
+        run: make iso disk-img
+      - name: Boot under KVM (runs A, B and C)
+        # The three runs are the ones asked of the outside machine in issue
+        # #82. A and B use the host's CPU model at two CPUs and at one: every
+        # fault seen so far was with `-cpu host`, at both counts. C keeps KVM
+        # and swaps in the CPU model the emulated boots use, which separates
+        # "KVM" from "this host's CPU features". Every boot runs whatever the
+        # earlier ones did, so one fault does not hide the next; the step
+        # fails at the end if any boot did not reach the shell with every
+        # required line. Each boot's serial output is its own log group.
+        run: |
+          case "$KVM_BOOTS" in
+            ''|*[!0-9]*|0)
+              echo "::error::kvm_boots must be a whole number above 0, got '$KVM_BOOTS'"
+              exit 1 ;;
+          esac
+          fail=0
+          {
+            echo "| Run | QEMU arguments | Boot | Result |"
+            echo "|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          boots() {
+            run="$1"; smp="$2"; cpu="$3"
+            for i in $(seq 1 "$KVM_BOOTS"); do
+              args="-accel kvm -cpu ${cpu:-(Makefile default)} -smp $smp"
+              echo "::group::run $run, boot $i: $args"
+              if make run-quiet TIMEOUT=90 QEMU_ACCEL_X86=kvm QEMU_SMP_X86="$smp" ${cpu:+QEMU_CPU_X86="$cpu"}; then
+                result="booted"
+              else
+                result="DID NOT BOOT"
+                fail=1
+              fi
+              echo "::endgroup::"
+              echo "run $run, boot $i ($args): $result"
+              echo "| $run | \`$args\` | $i | $result |" >> "$GITHUB_STEP_SUMMARY"
+            done
+          }
+          boots A 2 host
+          boots B 1 host
+          boots C 2 ""
+          exit "$fail"
