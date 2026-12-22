@@ -187,7 +187,7 @@ This 8-item checklist fires every change (both tiers). The category table it dra
 2. Did this change move a phase forward (e.g., "Phase 3 in progress" → "Phase 3 done")? → Update the Phase markers table.
 3. Did this change touch the scheduler? → Re-read [SCHEDULER.md](src/scheduler/SCHEDULER.md) and update if anything in it is now wrong.
 4. Did this change introduce a new architectural decision? → Draft a new ADR. Don't bury the decision in code comments. Did this change diverge from an existing ADR's plan? → Show the user the planned diff to the ADR body first; once approved, edit the body to reflect the new design and add a `## Divergence` appendix at the bottom preserving the prior wording with date + commit reference. The body is current truth; the appendix is history.
-5. Did this change add or rename a build command, lock, or syscall? → Update whichever file holds it: CLAUDE.md's Quick Reference, [.claude/rules/tools.md](.claude/rules/tools.md) or [.claude/rules/sandbox.md](.claude/rules/sandbox.md) for a build command, [.claude/rules/locks.md](.claude/rules/locks.md) for a lock, [.claude/rules/syscalls.md](.claude/rules/syscalls.md) for a syscall.
+5. Did this change add or rename a build command, lock, or syscall? → Update whichever file holds it: CLAUDE.md's Quick Reference or [.claude/rules/sandbox.md](.claude/rules/sandbox.md) for a build command, [.claude/rules/locks.md](.claude/rules/locks.md) and the comment in `src/lib.rs` for a lock, [.claude/rules/syscalls.md](.claude/rules/syscalls.md) for a syscall number an ADR reserves.
 6. Did this change resolve a Platform Gotcha in [.claude/rules/platform-gotchas.md](.claude/rules/platform-gotchas.md) or a Known Issue in STATUS.md? → Remove it from the gotcha list (don't leave a `~~strikethrough~~ FIXED` ghost).
 7. Did this change cite a doc that doesn't exist yet? → Either create the doc or remove the citation.
 8. Did this change add or modify a numeric `const`, fixed-size array, or `MAX_*` bound in kernel code? → Tag it with `SCAFFOLDING` / `ARCHITECTURAL` / `HARDWARE` / `TUNING` per Development Convention 8, and add or update the row in [ASSUMPTIONS.md](docs/ASSUMPTIONS.md). Unconscious bounds are not allowed.
@@ -288,7 +288,7 @@ make distclean                   # clean, plus every other build output and the 
 make symbols
 
 # Bare-metal USB images and the fbcon-hold diagnostic stick: .claude/rules/platform-gotchas.md.
-# Standalone builds, dev-PIV builds and ELF signing: .claude/rules/tools.md.
+# Keys, signing modes and signing by hand: .claude/rules/tools.md. The standalone and dev-PIV targets are in the Makefile.
 # Sandbox VM: .claude/rules/sandbox.md.
 ```
 
@@ -357,14 +357,14 @@ Reference that matters only inside one part of the tree is in `.claude/rules/`. 
 
 | File | Loads for | Holds |
 |---|---|---|
-| [kernel.md](.claude/rules/kernel.md) | the kernel's `src/`, the three kernel linker scripts | Convention 3, Convention 4's kernel pattern, Convention 8's templates, Multi-Platform Strategy and the portable-module list, directory layout, [Memory Layout](#memory-layout) |
+| [kernel.md](.claude/rules/kernel.md) | the kernel's `src/`, the three kernel linker scripts | Convention 3, Convention 4's kernel pattern, Convention 8's templates, Multi-Platform Strategy and the portable-module list, [Memory Layout](#memory-layout) |
 | [platform-gotchas.md](.claude/rules/platform-gotchas.md) | the kernel's `src/`, the device-driver crates, linker scripts, Limine configs, `manifest.toml`, the `Makefile` | Platform Gotchas: bootloader, firmware and real-hardware quirks; bare-metal USB images and the `fbcon-hold` stick |
-| [scheduling.md](.claude/rules/scheduling.md) | the scheduler, arch backends, interrupts, IPC, syscalls, policy, audit, `src/io/`, loader, memory, `src/microkernel/`, `src/lib.rs`, three other kernel files that block or wake | Timer / Preemptive Scheduling: the Blocking pattern, voluntary context switch, the reschedule kick, cross-CPU wake |
-| [syscalls.md](.claude/rules/syscalls.md) | `src/syscalls/`, `cambios-abi/`, `user/libsys/`, `user/libsys-rt/` | Syscall Numbers: where the canonical list is, and per-syscall behavior that does not read off it |
-| [x86_64.md](.claude/rules/x86_64.md) | `src/arch/x86_64/` | Convention 6, the GDT layout, SYSCALL/SYSRET register values, the kernel stack switch |
+| [scheduling.md](.claude/rules/scheduling.md) | the scheduler, arch backends, interrupts, IPC, syscalls, policy, audit, `src/io/`, loader, memory, `src/microkernel/`, `src/lib.rs`, three other kernel files that block or wake | Timer / Preemptive Scheduling: the rules a change to the timer, trap or yield paths keeps (the masking precondition, the Blocking pattern, the reschedule kick, cross-CPU wake) |
+| [syscalls.md](.claude/rules/syscalls.md) | `src/syscalls/`, `cambios-abi/`, `user/libsys/`, `user/libsys-rt/` | Syscall Numbers: where the canonical list is, the refusal rule, the numbers an ADR has reserved |
+| [x86_64.md](.claude/rules/x86_64.md) | `src/arch/x86_64/` | Convention 6, the GS invariant, what the syscall entry, trap entry, exception report and control registers bind new code to |
 | [userspace.md](.claude/rules/userspace.md) | `user/`, `manifest.toml`, `cambios-manifest/`, `cambios-blk-proto/`, the two kernel files that handle the block driver's endpoints | Service endpoints whose handling does not read off the `manifest.toml` header |
 | [gui.md](.claude/rules/gui.md) | the compositor, scanout, libgui, libgui-proto, hello-window, terminal-window, libinput-proto and virtio-input crates | graphics, GUI client library and input: protocol sources, the rules that bind changes there |
-| [tools.md](.claude/rules/tools.md) | `tools/sign-elf/`, `tools/build-manifest/`, `tools/gen-bootstrap-key/`, `tools/format-volume/`, `.githooks/`, `user/key-store-service/`, `user/fde-mount/`, `user/libsys/src/vault.rs`, `manifest.toml` | hook mechanics (what they require of a commit: Commit Cadence), standalone and dev-PIV builds, ELF signing |
+| [tools.md](.claude/rules/tools.md) | `tools/sign-elf/`, `tools/build-manifest/`, `tools/gen-bootstrap-key/`, `tools/format-volume/`, `.githooks/`, `user/key-store-service/`, `user/fde-mount/`, `user/libsys/src/vault.rs`, `manifest.toml` | what the hooks ask of a session (what they require of a commit: Commit Cadence), keys, signing modes, signing by hand |
 | [sandbox.md](.claude/rules/sandbox.md) | `tools/sandbox/` | the `make sandbox-*` targets |
 
 ### Lock Ordering
@@ -373,4 +373,4 @@ Reference that matters only inside one part of the tree is in `.claude/rules/`. 
 
 ### Memory Layout
 
-In [.claude/rules/kernel.md](.claude/rules/kernel.md). Kernel heap, boot stack, the object-table region, per-process heaps, user code and stack addresses, and the direct-map bases.
+In [.claude/rules/kernel.md](.claude/rules/kernel.md): the direct-map bases and the address user code is linked at. Sizes and regions are constants in the code.

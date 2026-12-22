@@ -314,7 +314,6 @@ The `RUST_MIN_STACK` is required because some scheduler tests allocate large `Ve
 
 - **[ADR-001](../../docs/adr/001-smp-scheduling-and-lock-hierarchy.md)** — SMP scheduling decision rationale, lock hierarchy, migration design
 - **[.claude/rules/locks.md](../../.claude/rules/locks.md)** — full lock hierarchy with the scheduler at position 1
-- **[.claude/rules/scheduling.md](../../.claude/rules/scheduling.md)** — APIC and ARM timer integration details
-- **[.claude/rules/scheduling.md](../../.claude/rules/scheduling.md) § "Voluntary context switch"** — `yield_save_and_switch` implementation notes for both architectures
+- **[.claude/rules/scheduling.md](../../.claude/rules/scheduling.md)** — the rules a change to the timer, trap or yield paths keeps: the masking precondition, the Blocking pattern, the reschedule kick, cross-CPU wake
 - **`src/arch/x86_64/mod.rs`** — x86_64 `SavedContext`, `timer_isr_inner`, `yield_save_and_switch`, `set_kernel_stack`
 - **`src/arch/aarch64/mod.rs`** — AArch64 equivalents
