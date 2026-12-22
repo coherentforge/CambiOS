@@ -60,18 +60,23 @@ pub struct SchedulerEntry {
     _private: (),
 }
 
-/// Why a scheduler entry point cannot resume the task `schedule()` just
-/// made current.
+/// Why a scheduler entry point halts its CPU instead of continuing.
 ///
 /// Each variant is a broken kernel invariant, not a state to continue
-/// from. By the time one is seen, `schedule()` has already changed
-/// `current_task` (and moved the interrupted task from Running to Ready),
-/// and no switch hint has been built, so the architecture's own checks
-/// all still name the interrupted task. Resuming the interrupted frame
-/// would leave the scheduler and the CPU disagreeing about which task
-/// runs: the interrupted task executing under the other one's records,
-/// Ready and queued while it runs. The entry points report and halt the
-/// CPU instead (ADR-040 § 4: a broken kernel invariant is a decision).
+/// from; the entry points report and halt the CPU (ADR-040 § 4: a broken
+/// kernel invariant is a decision).
+///
+/// `ScheduleFailed`, `NoTaskRecord` and `NoSavedFrame`: the task
+/// `schedule()` just made current cannot be resumed. By the time one is
+/// seen, `schedule()` has already changed `current_task` (and moved the
+/// interrupted task from Running to Ready), and no switch hint has been
+/// built, so the architecture's own checks all still name the interrupted
+/// task. Resuming the interrupted frame would leave the scheduler and the
+/// CPU disagreeing about which task runs: the interrupted task executing
+/// under the other one's records, Ready and queued while it runs.
+///
+/// `YieldUnmasked`: a precondition of the yield path failed before any
+/// scheduler state changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrokenSwitch {
     /// `schedule()` failed. The idle task is always Ready or Running, so
@@ -82,18 +87,35 @@ pub enum BrokenSwitch {
     /// `schedule()` made current a task with no saved frame to resume
     /// (`saved_sp` = 0); loading it would switch to stack pointer 0.
     NoSavedFrame { slot: u32 },
+    /// `on_voluntary_yield` was entered with interrupts enabled: the yield
+    /// trampoline's mask is missing. Interrupts must stay masked from the
+    /// switch decision to the stack switch, for the architecture's exit
+    /// path (ADR-001 § Task Migration). Checked before the scheduler lock
+    /// is taken, so nothing has changed.
+    YieldUnmasked,
 }
 
 /// Report a broken switch and halt this CPU.
 ///
-/// The entry points call this after their scheduler guard has dropped: a
-/// CPU that halted holding its scheduler lock would leave every other
-/// CPU's wake path spinning on that lock, silently. Interrupt context, so
-/// `try_print`, never a spin on a console the interrupted code may hold.
+/// The entry points call this with no scheduler guard held: a CPU that
+/// halted holding its scheduler lock would leave every other CPU's wake
+/// path spinning on that lock, silently. Interrupts are masked first:
+/// `YieldUnmasked` is reported precisely when they are live, and a timer
+/// tick during the report could switch this CPU away before it halts.
+/// Then `try_print`, never a spin on a console the interrupted code may
+/// hold.
 fn broken_switch_halt(broken: BrokenSwitch) -> ! {
+    // Never restored: `halt` follows.
+    let _ = crate::arch::irq_save_disable();
+    let what = match broken {
+        BrokenSwitch::ScheduleFailed(_)
+        | BrokenSwitch::NoTaskRecord { .. }
+        | BrokenSwitch::NoSavedFrame { .. } => "the scheduler made current a task it cannot resume",
+        BrokenSwitch::YieldUnmasked => "a voluntary yield entered the scheduler with interrupts enabled",
+    };
     crate::io::try_print(format_args!(
-        "\n!!! KERNEL FAULT !!!\n  Type: the scheduler made current a task it cannot resume (ADR-040 § 4)\n  Detail: {:?}\n",
-        broken
+        "\n!!! KERNEL FAULT !!!\n  Type: {} (ADR-040 § 4)\n  Detail: {:?}\n",
+        what, broken
     ));
     crate::halt()
 }
@@ -404,12 +426,12 @@ pub fn on_voluntary_yield(current_sp: u64) -> (u64, Option<ContextSwitchHint>) {
     // when it drops, which must already be masked. A timer interrupt in
     // that stretch would enter the scheduler on the stack this decision
     // leaves and clear `leaving` while the CPU is still on it
-    // (`Scheduler::note_entry`; ADR-001 § Task Migration). Host stub
-    // returns false.
-    debug_assert!(
-        !crate::arch::interrupts_enabled(),
-        "voluntary yield entered with interrupts enabled",
-    );
+    // (`Scheduler::note_entry`; ADR-001 § Task Migration). Checked on every
+    // yield, in the release builds every boot runs, before any state
+    // changes: one flag read. Host stub returns false.
+    if crate::arch::interrupts_enabled() {
+        broken_switch_halt(BrokenSwitch::YieldUnmasked);
+    }
     let decision = {
         let mut sched_guard = crate::local_scheduler().lock();
         if let Some(sched) = sched_guard.as_mut() {
@@ -927,7 +949,7 @@ impl Scheduler {
     /// made with interrupts masked, they stay masked until the
     /// `eret` / `iretq` / `sret` onto the next frame (by the trap's own
     /// masking on the interrupt paths, by the trampoline's explicit mask
-    /// on the yield path, which `on_voluntary_yield` debug-asserts), and no
+    /// on the yield path, which `on_voluntary_yield` checks), and no
     /// trap that ignores the mask calls the scheduler. So no entry on this
     /// CPU can run between a decision and its stack switch.
     pub fn note_entry(&mut self) -> SchedulerEntry {
@@ -1933,6 +1955,14 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(scheduler.state, SchedulerState::Running);
         assert_eq!(scheduler.task_count, 1);
+    }
+
+    /// `on_voluntary_yield` halts when `interrupts_enabled()` says
+    /// interrupts are live, in every build. The host stub must report them
+    /// masked, or every host test that yields would halt.
+    #[test]
+    fn test_host_interrupt_stub_reports_masked() {
+        assert!(!crate::arch::interrupts_enabled());
     }
 
     #[test]
