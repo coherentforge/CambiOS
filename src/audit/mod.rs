@@ -192,7 +192,7 @@ impl RawAuditEvent {
         Self { data }
     }
 
-    /// `CAPABILITY_GRANTED`: after RegisterEndpoint or delegation.
+    /// [`AuditEventKind::CapabilityGranted`]: after RegisterEndpoint or delegation.
     ///
     /// - `subject_pid`: the grantor
     /// - `object_id`: endpoint id
@@ -220,7 +220,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `CAPABILITY_REVOKED`: after successful revoke.
+    /// [`AuditEventKind::CapabilityRevoked`]: after successful revoke.
     ///
     /// - `subject_pid`: the revoker
     /// - `object_id`: endpoint id
@@ -246,7 +246,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `CAPABILITY_DENIED`: after capability check fails.
+    /// [`AuditEventKind::CapabilityDenied`]: after capability check fails.
     ///
     /// - `subject_pid`: the caller that was denied
     /// - `object_id`: endpoint they tried to access
@@ -270,7 +270,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `IPC_SEND`: after successful IPC send (sampled).
+    /// [`AuditEventKind::IpcSend`]: after successful IPC send (sampled).
     ///
     /// - `subject_pid`: the sender
     /// - `object_id`: endpoint id
@@ -296,7 +296,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `IPC_RECV`: after successful IPC recv (sampled).
+    /// [`AuditEventKind::IpcRecv`]: after successful IPC recv (sampled).
     ///
     /// - `subject_pid`: the receiver
     /// - `object_id`: endpoint id
@@ -322,7 +322,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `CHANNEL_CREATED`: after SYS_CHANNEL_CREATE.
+    /// [`AuditEventKind::ChannelCreated`]: after SYS_CHANNEL_CREATE.
     ///
     /// - `subject_pid`: the creator
     /// - `object_id`: channel id
@@ -348,7 +348,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `CHANNEL_ATTACHED`: after SYS_CHANNEL_ATTACH.
+    /// [`AuditEventKind::ChannelAttached`]: after SYS_CHANNEL_ATTACH.
     ///
     /// - `subject_pid`: the attacher
     /// - `object_id`: channel id
@@ -372,7 +372,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `CHANNEL_CLOSED`: after channel close (any path).
+    /// [`AuditEventKind::ChannelClosed`]: after channel close (any path).
     ///
     /// - `subject_pid`: the closer
     /// - `object_id`: channel id
@@ -400,7 +400,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `CHANNEL_TEARDOWN_STARTED`: after `begin_teardown` on `Active`.
+    /// [`AuditEventKind::ChannelTeardownStarted`]: after `begin_teardown` on `Active`.
     ///
     /// - `subject_pid`: the endpoint that initiated teardown
     /// - `object_id`: channel id
@@ -426,7 +426,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `CHANNEL_TEARDOWN_COMPLETED`: after `complete_teardown` succeeds.
+    /// [`AuditEventKind::ChannelTeardownCompleted`]: after `complete_teardown` succeeds.
     ///
     /// - `subject_pid`: the endpoint that completed teardown
     /// - `object_id`: channel id
@@ -454,7 +454,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `SYSCALL_DENIED`: when a syscall is refused by the identity gate, the
+    /// [`AuditEventKind::SyscallDenied`]: when a syscall is refused by the identity gate, the
     /// policy service, or its handler's own authority check.
     ///
     /// - `subject_pid`: the caller that was denied
@@ -479,7 +479,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `BINARY_LOADED`: after BinaryVerifier succeeds.
+    /// [`AuditEventKind::BinaryLoaded`]: after BinaryVerifier succeeds.
     ///
     /// - `subject_pid`: 0 (kernel context)
     /// - `arg0`: binary size
@@ -507,7 +507,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `BINARY_REJECTED`: after BinaryVerifier fails.
+    /// [`AuditEventKind::BinaryRejected`]: after BinaryVerifier fails.
     ///
     /// - `arg0`: rejection reason code
     pub fn binary_rejected(
@@ -529,7 +529,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `PROCESS_CREATED`: after process creation.
+    /// [`AuditEventKind::ProcessCreated`]: after process creation.
     ///
     /// - `subject_pid`: the new process
     /// - `object_id`: parent ProcessId raw
@@ -553,7 +553,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `PROCESS_FAULTED`: the kernel reaped the process for an
+    /// [`AuditEventKind::ProcessFaulted`]: the kernel reaped the process for an
     /// unrecoverable user-mode fault (ADR-019 § Decision 3).
     ///
     /// - `subject_pid`: the reaped process
@@ -584,7 +584,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `PROCESS_TERMINATED`: after process exit.
+    /// [`AuditEventKind::ProcessTerminated`]: after process exit.
     ///
     /// - `subject_pid`: the exiting process
     /// - `arg0`: exit code
@@ -610,7 +610,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `REAP_WOULD_FREE_ACTIVE_ROOT`: defense-in-depth witness that a
+    /// [`AuditEventKind::ReapWouldFreeActiveRoot`]: defense-in-depth witness that a
     /// page-table reclaim was refused because the root is the active
     /// CR3/satp/TTBR0 (ADR-034 §3). Kernel-context event (no subject pid).
     ///
@@ -634,7 +634,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `POLICY_QUERY`: when the policy service is consulted (sampled).
+    /// [`AuditEventKind::PolicyQuery`]: when the policy service is consulted (sampled).
     ///
     /// - `subject_pid`: the process being queried about
     /// - `arg0`: syscall number
@@ -660,7 +660,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `INPUT_FOCUS_CHANGE`: compositor reports a window-focus transition
+    /// [`AuditEventKind::InputFocusChange`]: compositor reports a window-focus transition
     /// (T-7 Phase A, docs/threat-model.md).
     ///
     /// - `subject_pid`: compositor PID (caller of SYS_AUDIT_EMIT_INPUT_FOCUS)
@@ -704,7 +704,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `AUDIT_DROPPED`: synthetic event reporting accumulated drops.
+    /// [`AuditEventKind::AuditDropped`]: synthetic event reporting accumulated drops.
     ///
     /// - `arg0`: number of events dropped
     /// - `arg1`: CPU id that dropped them
@@ -728,7 +728,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `CLUSTER_CREATED`: after SYS_CLUSTER_CREATE succeeds (ADR-027).
+    /// [`AuditEventKind::ClusterCreated`]: after SYS_CLUSTER_CREATE succeeds (ADR-027).
     ///
     /// - `subject_pid`: the creator (cluster's `creator_pid`)
     /// - `object_id`: cluster id (raw `ClusterId`)
@@ -756,7 +756,7 @@ impl RawAuditEvent {
         )
     }
 
-    /// `CLUSTER_REVOKED`: after cluster teardown completes (ADR-027).
+    /// [`AuditEventKind::ClusterRevoked`]: after cluster teardown completes (ADR-027).
     ///
     /// - `subject_pid`: the initiator — caller of `SYS_CLUSTER_REVOKE`
     ///   for explicit revoke, or the exiting member's pid for
