@@ -982,8 +982,8 @@ impl SyscallNumber {
         )
     }
 
-    /// Convert a u64 to a syscall number. Returns `None` for unassigned
-    /// or reserved-but-not-implemented slots (e.g., 39/40 per ADR-022).
+    /// Convert a u64 to a syscall number. `None` for a number this enum does
+    /// not hold: never assigned, retired, or reserved by an ADR ahead of its code.
     pub fn from_u64(val: u64) -> Option<Self> {
         match val {
             0 => Some(Self::Exit),
@@ -1828,38 +1828,86 @@ mod tests {
         assert_eq!(EXEMPT.len(), 7, "exempt set size changed — review required");
     }
 
+    /// Every assigned syscall number, with the name it was assigned under.
+    /// Numbers are permanent (the crate doc's § Stability), so a row here
+    /// is never edited and never removed; a new syscall adds one.
+    ///
+    /// The table is a second copy on purpose. The enum, `from_u64` and
+    /// `NAMES` can be changed together and still agree with each other.
+    /// They cannot be changed together and still agree with this.
+    const PINNED: &[(u64, &str)] = &[
+        (0, "exit"), (1, "write"), (2, "read"), (3, "allocate"), (4, "free"),
+        (5, "wait-irq"), (6, "register-endpoint"), (7, "yield"),
+        (8, "get-pid"), (9, "get-time"), (10, "print"), (12, "get-principal"),
+        (13, "recv-msg"), (14, "obj-put"), (15, "obj-get"),
+        (16, "obj-delete"), (17, "obj-list"), (19, "obj-put-signed"),
+        (20, "map-mmio"), (21, "alloc-dma"), (22, "device-info"),
+        (23, "port-io"), (24, "console-read"), (25, "spawn"),
+        (26, "wait-task"), (27, "revoke-capability"), (28, "channel-create"),
+        (29, "channel-attach"), (30, "channel-close"), (32, "channel-info"),
+        (33, "audit-attach"), (34, "audit-info"), (35, "map-framebuffer"),
+        (37, "try-recv-msg"), (38, "virtio-modern-caps"),
+        (39, "set-wallclock"), (40, "get-wallclock"),
+        (41, "audit-emit-input-focus"), (42, "get-process-principal"),
+        (43, "channel-quiesce-ack"), (44, "cluster-create"),
+        (45, "cluster-join"), (46, "cluster-revoke"), (47, "cluster-info"),
+        (48, "channel-begin-teardown"), (49, "channel-complete-teardown"),
+        (50, "cambio"), (51, "regalo"), (52, "stream"), (53, "file-open"),
+        (54, "file-create"), (55, "file-close"), (56, "file-read"),
+        (57, "file-write"), (58, "file-seek"), (59, "file-truncate"),
+        (60, "file-rename"), (61, "file-unlink"), (62, "file-link"),
+        (63, "file-symlink"), (64, "mkdir"), (65, "rmdir"), (66, "opendir"),
+        (67, "readdir"), (68, "stat"), (69, "fsync"), (70, "acl-grant"),
+        (71, "acl-revoke"), (72, "acl-list"), (73, "verify-volume-header"),
+        (74, "read-volume-header"), (75, "install-master-key"),
+    ];
+
+    /// Numbers that were assigned once and are vacated for good: 11 was
+    /// `BindPrincipal` and 31 `ChannelRevoke` (bootstrap-only gates,
+    /// unsatisfiable after the ADR-018 cutover; retired 2026-09-15), 18
+    /// was `ClaimBootstrapKey` until the Frame-A vestige cleanup, 36 was
+    /// `ModuleReady` until ADR-018 step 9 deleted the boot-release chain.
+    /// The comments beside the variant definitions say the same.
+    const RETIRED: &[u64] = &[11, 18, 31, 36];
+
     #[test]
     fn all_syscall_numbers_covered() {
-        // Verify from_u64 round-trips for all defined values, ensuring
-        // no gap in the requires_identity() match. ADR-022 wallclock
-        // pair (39/40) lands inside the contiguous 0..=52 sweep.
-        // ADR-027 cluster-handle reservations (44..=47), the two-phase
-        // channel-teardown pair (48 ChannelBeginTeardown, 49
-        // ChannelCompleteTeardown), ADR-028 storage seam syscalls
-        // (50 Cambio, 51 Regalo, 52 Stream), ADR-029 POSIX file
-        // syscalls (53..=72: FileOpen..AclList), and ADR-032 §
-        // FDE-related syscalls (73 VerifyVolumeHeader, 74
-        // ReadVolumeHeader, 75 InstallMasterKey) round out the
-        // current high-water mark.
-        //
-        // Slots 11, 18, 31 and 36 are deliberate gaps: 11 was
-        // `BindPrincipal` and 31 `ChannelRevoke` (bootstrap-only gates,
-        // unsatisfiable after the ADR-018 cutover; retired 2026-09-15),
-        // 18 was `ClaimBootstrapKey` until the Frame-A vestige cleanup,
-        // 36 was `ModuleReady` until ADR-018 step 9 deleted the
-        // boot-release chain. Reuse of any is prohibited (see the slot
-        // comments up by the variant definitions). `from_u64` must
-        // return None for each and they are excluded from the sweep.
-        for i in 0..=75u64 {
-            if matches!(i, 11 | 18 | 31 | 36) {
-                assert!(SyscallNumber::from_u64(i).is_none(),
-                    "slot {} must remain vacated; reuse is prohibited", i);
+        // Each pinned number decodes to a variant that has that number
+        // and that name. The comparison back to the number is what makes
+        // this a round trip: with it, two `from_u64` arms that have
+        // traded places fail here.
+        for &(number, name) in PINNED {
+            let decoded = SyscallNumber::from_u64(number);
+            assert!(decoded.is_some(), "{number} ({name}) no longer decodes");
+            let syscall = decoded.unwrap();
+            assert_eq!(syscall as u64, number,
+                "from_u64({number}) gave {syscall:?}, whose number is {}", syscall as u64);
+            assert_eq!(syscall.name(), name,
+                "{number} was assigned as `{name}` and is now `{}`", syscall.name());
+            assert_eq!(SyscallNumber::from_name(name), Some(syscall),
+                "`{name}` no longer resolves to {number}");
+            let _ = syscall.requires_identity();
+        }
+
+        // Nothing else decodes: not a retired number, not a number above
+        // the highest, and not a variant added without its row above. The
+        // sweep's bound is far past any number an ADR has reserved.
+        for number in 0..=u64::from(u16::MAX) {
+            if PINNED.iter().any(|&(pinned, _)| pinned == number) {
                 continue;
             }
-            let num = SyscallNumber::from_u64(i);
-            assert!(num.is_some(), "from_u64({}) returned None", i);
-            let _ = num.unwrap().requires_identity();
+            assert!(SyscallNumber::from_u64(number).is_none(),
+                "{number} decodes and has no row in PINNED");
         }
+        for &number in RETIRED {
+            assert!(!PINNED.iter().any(|&(pinned, _)| pinned == number),
+                "{number} is retired; reuse is prohibited");
+        }
+
+        // Every name in `NAMES` belongs to a pinned number, and the other
+        // way round: the loop above resolved each pinned name.
+        assert_eq!(SyscallNumber::NAMES.len(), PINNED.len(),
+            "NAMES and PINNED disagree on how many syscalls there are");
     }
 
     #[test]

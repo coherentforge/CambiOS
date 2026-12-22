@@ -6,7 +6,7 @@ name = "cambios-abi"
 version = "0.1.0"
 edition = "2021"
 license = "MPL-2.0"
-description = "Stable syscall ABI surface for CambiOS — shared by kernel and userspace"
+description = "Syscall ABI surface for CambiOS: the one definition the kernel and userspace share"
 
 [lib]
 path = "src/lib.rs"

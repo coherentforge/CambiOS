@@ -33,17 +33,17 @@ Self::Write | Self::Read | Self::RecvMsg | Self::TryRecvMsg |
 ```rust
 ("try-recv-msg", Self::TryRecvMsg),
 ```
-*Skipping:* no test fails. `from_name` does not resolve the name, so `tools/build-manifest` refuses any `syscalls` list that carries it ("unknown syscall name") and no manifest entry can be allowed the call (step 9). `name()` returns `"unknown"`, which is what the policy service's denial line then prints.
+*Skipping:* `all_syscall_numbers_covered` fails (step 5): with the number's `PINNED` row in, the row's name does not resolve, and with the row left out too, the number decodes and has no row. What the test keeps from shipping: `from_name` does not resolve the name, so `tools/build-manifest` refuses any `syscalls` list that carries it ("unknown syscall name") and no manifest entry can be allowed the call (step 9); and `name()` returns `"unknown"`, which is what the policy service's denial line then prints.
 
 **(5) Update test coverage** — same file, `#[cfg(test)] mod tests`.
 ```rust
 // Add to the `all` array in identity_required_syscalls_are_gated:
 SyscallNumber::TryRecvMsg,
 
-// Extend the range in all_syscall_numbers_covered:
-for i in 0..=37u64 { … }
+// Add the number and its name to PINNED, which all_syscall_numbers_covered reads:
+(37, "try-recv-msg"),
 ```
-*Skipping:* the new variant isn't exercised by `all_syscall_numbers_covered` (test passes vacuously) and isn't checked against the exempt set (test passes because the check iterates `all`, not the enum). Both tests are *cooperative* — they only catch omissions when you also maintain the arrays. This is by design; treat it as a prompt to think about coverage.
+*Skipping:* a missing `PINNED` row fails `all_syscall_numbers_covered`, which refuses any number that decodes and has no row; the row then has to agree with the variant's number and with its `NAMES` entry. A `PINNED` row is never edited afterwards: it is the second copy that keeps a number from moving. The `all` array has no such check. The new variant isn't checked against the exempt set (the test passes because it iterates `all`, not the enum), so that test is *cooperative*: it only catches an omission when you also maintain the array.
 
 **(6) Dispatch the call** — [src/syscalls/dispatcher.rs](../../src/syscalls/dispatcher.rs), in `dispatch`'s match on the number.
 ```rust
