@@ -11,6 +11,8 @@ description = "CambiOS regression probe — reruns the reproductions of fixed ke
 [dependencies]
 cambios-libsys = { path = "../libsys" }
 cambios-libsys-rt = { path = "../libsys-rt" }
+# fs-service's request and status bytes, for the fs-delete stage.
+cambios-libfs-proto = { path = "../libfs-proto" }
 
 [profile.release]
 opt-level = "s"

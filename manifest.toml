@@ -279,10 +279,13 @@ lifetime = "on-demand"
 # try-recv-msg: regress-victim reports there that it is listening.
 # revoke-capability: the ep-rights stage's call must reach the capability
 # check and be refused there, not by the policy service before it.
+# depends_on fs-service: the fs-delete stage sends it requests, and its
+# seeded objects exist once it has reported ready.
 [[service]]
 name = "regression-probe"
 syscalls = ["get-principal", "get-time", "map-mmio", "print", "register-endpoint", "revoke-capability", "spawn", "try-recv-msg", "wait-task", "write"]
 endpoints = [59]
+depends_on = ["fs-service"]
 system = ["create-process"]
 lifetime = "one-shot"
 profile = ["regress"]

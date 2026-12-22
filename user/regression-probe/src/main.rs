@@ -124,10 +124,20 @@
 //!   0. The `exit` half is carried by every stage that waits for
 //!   `regress-victim`'s exit code: an `exit` that were refused would leave
 //!   the child spinning and the wait would never return.
+//! - **fs-delete** (a finding in a service, not the kernel: fs-service
+//!   passed every DELETE to the kernel, which sees fs-service as the owner
+//!   of all it stores, so any client could delete any object stored
+//!   through it; found 2026-12-16). The probe asks fs-service to delete
+//!   the object behind the seeded name `readme.txt`, which fs-service
+//!   stored itself: refused, and the object still reads back. It then
+//!   stores the same bytes and asks again: the hash comes back, the right
+//!   to delete does not. The control stores an object of the probe's own
+//!   and deletes it.
 
 #![no_std]
 #![no_main]
 
+use cambios_libfs_proto as fsp;
 use cambios_libsys as sys;
 
 cambios_libsys_rt::service_main! {
@@ -187,6 +197,18 @@ const REVOKE_TARGET_SLOTS: u64 = 4;
 /// HARDWARE: `SyscallError::InvalidArg` as a program sees it (the syscall
 /// ABI's error code, `cambios-abi`).
 const INVALID_ARG: i64 = -1;
+
+/// TUNING: ticks (2 s at 100 Hz) the probe waits for fs-service to answer
+/// one request. An answer takes a few ticks under QEMU; the first request
+/// after boot may also wait for the kernel's block-driver handshake.
+const FS_REPLY_TICKS: u64 = 200;
+
+/// A name fs-service binds at boot to an object it stores itself
+/// (`seed_demo_objects` in `user/fs-service`; keep the two in step).
+const SEEDED_NAME: &[u8] = b"readme.txt";
+
+/// The first bytes of the object the fs-delete stage stores as its own.
+const OWN_OBJECT_TAG: &[u8] = b"regression-probe fs-delete ";
 
 /// TUNING: ticks (5 s at 100 Hz) the probe waits for regress-victim to
 /// report that it is listening before the stage fails. A spawn and the
@@ -966,6 +988,159 @@ fn stage_unasked(t: &mut Tally) {
     t.record(rc == 0, b"unasked", what);
 }
 
+/// fs-service's answer to one request: `len` bytes, at least the status
+/// byte.
+struct FsReply {
+    buf: [u8; 256],
+    len: usize,
+}
+
+impl FsReply {
+    /// The status byte of the answer.
+    fn status(&self) -> u8 {
+        self.buf[0]
+    }
+
+    /// The answer after its status byte.
+    fn body(&self) -> &[u8] {
+        &self.buf[1..self.len]
+    }
+
+    /// The 32-byte hash that follows the status byte in the answers to
+    /// PUT and STAT.
+    fn hash(&self) -> Option<[u8; 32]> {
+        let bytes = self.body().get(..32)?;
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(bytes);
+        Some(hash)
+    }
+}
+
+/// Send `cmd` followed by `data` to fs-service, to be answered on
+/// [`PROBE_ENDPOINT`], and wait (bounded) for the answer. `None`: the
+/// request was not sent, or no answer came within [`FS_REPLY_TICKS`]. A
+/// message on the probe's endpoint that fs-service did not send is
+/// dropped.
+fn fs_call(cmd: u8, data: &[u8]) -> Option<FsReply> {
+    let mut req = [0u8; 256];
+    if data.len() >= req.len() {
+        return None;
+    }
+    req[0] = cmd;
+    req[1..1 + data.len()].copy_from_slice(data);
+    if sys::write_from(fsp::FS_ENDPOINT, PROBE_ENDPOINT, &req[..1 + data.len()]) < 0 {
+        return None;
+    }
+    let deadline = sys::get_time() + FS_REPLY_TICKS;
+    // 36 bytes of header before the payload (libsys `recv_msg`).
+    let mut buf = [0u8; 36 + 256];
+    loop {
+        if let Some(msg) = sys::try_recv_verified(PROBE_ENDPOINT, &mut buf) {
+            let payload = msg.payload();
+            let fits = !payload.is_empty() && payload.len() <= 256;
+            if msg.from_endpoint() == fsp::FS_ENDPOINT && fits {
+                let mut reply = FsReply { buf: [0; 256], len: payload.len() };
+                reply.buf[..payload.len()].copy_from_slice(payload);
+                return Some(reply);
+            }
+        }
+        if sys::get_time() > deadline {
+            return None;
+        }
+        sys::yield_now();
+    }
+}
+
+/// The status byte of an answer as a number to print; 255 for no answer
+/// (no fs-service status is that high).
+fn fs_status(reply: &Option<FsReply>) -> u64 {
+    match reply {
+        Some(r) => r.status() as u64,
+        None => 255,
+    }
+}
+
+/// Whether `reply` is an answer with status `want`.
+fn fs_is(reply: &Option<FsReply>, want: u8) -> bool {
+    matches!(reply, Some(r) if r.status() == want)
+}
+
+/// The fs-delete stage: fs-service deletes an object only for the
+/// Principal that stored it. The target is the object behind the seeded
+/// name `readme.txt`, which fs-service stored itself; this process has a
+/// different Principal.
+fn stage_fs_delete(t: &mut Tally) {
+    let id: &[u8] = b"fs-delete";
+    let mut name_arg = [0u8; 1 + SEEDED_NAME.len()];
+    name_arg[0] = SEEDED_NAME.len() as u8;
+    name_arg[1..].copy_from_slice(SEEDED_NAME);
+    let stat = fs_call(fsp::CMD_STAT, &name_arg);
+    let Some(seeded) = stat.as_ref().filter(|r| r.status() == fsp::STATUS_OK).and_then(FsReply::hash)
+    else {
+        Line::new().text(b"[REGRESS] fs-delete: STAT of the seeded name status=")
+            .dec(fs_status(&stat)).emit();
+        t.record(false, id, b"fs-service did not answer for its seeded object, so the stage proved nothing");
+        return;
+    };
+    // The object's bytes, read before anything is asked to delete it.
+    let content = fs_call(fsp::CMD_GET, &seeded);
+
+    // Another Principal's object, by its hash.
+    let foreign_delete = fs_call(fsp::CMD_DELETE, &seeded);
+    let after_foreign = fs_call(fsp::CMD_GET, &seeded);
+
+    // The same bytes stored again by this process: the hash comes back,
+    // the right to delete does not.
+    let restore = match &content {
+        Some(c) if c.status() == fsp::STATUS_OK => fs_call(fsp::CMD_PUT, c.body()),
+        _ => None,
+    };
+    let restore_delete = fs_call(fsp::CMD_DELETE, &seeded);
+    let after_restore = fs_call(fsp::CMD_GET, &seeded);
+
+    // An object of this process's own. The tick makes its bytes new to
+    // the store on every run: an object left behind by a run that stopped
+    // early would otherwise be in the store already, with no record of
+    // who stored it, and the control would fail for that reason.
+    let mut own = [0u8; OWN_OBJECT_TAG.len() + 8];
+    own[..OWN_OBJECT_TAG.len()].copy_from_slice(OWN_OBJECT_TAG);
+    own[OWN_OBJECT_TAG.len()..].copy_from_slice(&sys::get_time().to_le_bytes());
+    let own_put = fs_call(fsp::CMD_PUT, &own);
+    let own_hash = own_put.as_ref().filter(|r| r.status() == fsp::STATUS_OK).and_then(FsReply::hash);
+    let (own_delete, after_own) = match own_hash {
+        Some(hash) => (fs_call(fsp::CMD_DELETE, &hash), fs_call(fsp::CMD_GET, &hash)),
+        None => (None, None),
+    };
+
+    Line::new().text(b"[REGRESS] fs-delete: another Principal's object: delete status=")
+        .dec(fs_status(&foreign_delete)).text(b", then get=").dec(fs_status(&after_foreign))
+        .text(b"; after storing the same bytes: put=").dec(fs_status(&restore))
+        .text(b", delete=").dec(fs_status(&restore_delete))
+        .text(b", then get=").dec(fs_status(&after_restore)).emit();
+    Line::new().text(b"[REGRESS] fs-delete: own object: put status=").dec(fs_status(&own_put))
+        .text(b", delete=").dec(fs_status(&own_delete))
+        .text(b", then get=").dec(fs_status(&after_own)).emit();
+
+    let foreign_kept = fs_is(&foreign_delete, fsp::STATUS_DENIED) && fs_is(&after_foreign, fsp::STATUS_OK);
+    let restore_gave_hash = matches!(&restore, Some(r) if r.status() == fsp::STATUS_OK && r.hash() == Some(seeded));
+    let restore_kept = restore_gave_hash
+        && fs_is(&restore_delete, fsp::STATUS_DENIED)
+        && fs_is(&after_restore, fsp::STATUS_OK);
+    let own_deleted = fs_is(&own_put, fsp::STATUS_OK)
+        && fs_is(&own_delete, fsp::STATUS_OK)
+        && fs_is(&after_own, fsp::STATUS_NOT_FOUND);
+    let what: &[u8] = if !foreign_kept {
+        b"fs-service deleted, or did not refuse to delete, an object another Principal stored"
+    } else if !restore_kept {
+        b"storing the same bytes again gave the caller the right to delete another Principal's object"
+    } else if !own_deleted {
+        b"a client could not store and then delete its own object, so the refusals above prove nothing"
+    } else {
+        b"fs-service deletes an object only for the Principal that stored it, also after another stores the same bytes"
+    };
+    t.record(foreign_kept && restore_kept && own_deleted, id, what);
+}
+
 /// Load `pattern` into v0-v31, FPCR and FPSR, hold it across spins,
 /// `get-time` and `yield` syscalls until the tick counter reaches
 /// `deadline`, then store the registers into `out`. One assembly block,
@@ -1148,6 +1323,7 @@ fn run() -> ! {
     stage_registration_rights(&mut t);
     stage_denials(&mut t);
     stage_unasked(&mut t);
+    stage_fs_delete(&mut t);
     #[cfg(target_arch = "aarch64")]
     stage_fp(&mut t);
     stage_reaper(&mut t);

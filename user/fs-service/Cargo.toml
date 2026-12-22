@@ -11,6 +11,10 @@ license = "AGPL-3.0-or-later"
 cambios-libsys = { path = "../libsys" }
 cambios-libsys-rt = { path = "../libsys-rt" }
 cambios-libfs-proto = { path = "../libfs-proto" }
+# The service computes an object's address before it stores it, to ask
+# the store whether the object is already there (src/owners.rs). The
+# crate and features fde-mount and key-store-service already build with.
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 
 [profile.release]
 opt-level = "s"        # Size-optimized (small ELF)
