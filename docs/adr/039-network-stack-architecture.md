@@ -10,7 +10,7 @@
 
 This ADR decides how networking is structured in CambiOS: which processes exist, what crosses between them and over which primitive, what the protocol engine is and how it is held to its specification, and in what order the work is cut. It is the record the collaboration on PR #9 and the maintainer's parallel design merge into; the requirements format in § 7 is PR #9's.
 
-The body was amended on 2026-11-28, before its first landing on `main`, with the four items of the PR #10 review (2026-11-03) and the rulings from the review of slice 1 (javruben/CambiOS#1, the pinned sample `b0d162b`, 2026-11-18). Because nothing had landed, the body is current and there is no Divergence appendix yet; the open items are in § Open Questions with their triggers. On 2026-12-01 it was accepted, and § 5 gained the definition of "clean-room" that the title and § 5's heading had used without one; no earlier wording was superseded, so there is still no appendix.
+The body was amended on 2026-11-28, before its first landing on `main`, with the four items of the PR #10 review (2026-11-03) and the rulings from the review of slice 1 (javruben/CambiOS#1, the pinned sample `b0d162b`, 2026-11-18). Because nothing had landed, the body was current and there was no Divergence appendix yet; the open items are in § Open Questions with their triggers. On 2026-12-01 it was accepted, and § 5 gained the definition of "clean-room" that the title and § 5's heading had used without one; no earlier wording was superseded, so there was still no appendix. The first entry, of 2026-12-21, closes the open question about the boot stall.
 
 | Concern | Owner |
 |---|---|
@@ -325,7 +325,6 @@ In order, each tri-arch green before the next. The kernel steps land on `main` b
   2. *Socket contract, R-1 to R-4.* Open; the ep 34 table is proposed (§ 3). **Revisit when:** `libnet` is about to exist, or a second client beyond `net-probe` wants ep 34; the decision lands as a body edit here and one table in `cambios-net-proto`.
   3. *Timers, challenge-ACK, bounds: R-5, R-6, R-9.* Open (§ 5.2, § 8); slice 1 carries each as one constant. **Revisit when:** the slice's constants are tagged into ASSUMPTIONS.md, which is the joint bounds pass.
   4. *Requirements and provenance: R-7, R-8, R-10, R-12.* R-10 decided (MSS only in the core, § 5.2; SACK first in § 5.3). R-12 decided (§ Why Not, the `spec/` tree). R-7: the core carries an interface id on every socket and ARP entry and selects by on-link prefix, else the first interface's gateway; a metric-bearing route table is § 5.3 work. R-8: fragments stay § 5.3 work with PR #9's two bounds as the starting values and its overlap rejection as the policy. Pathways / Aqua: its own record, above.
-- **One extra frame per process at spawn stalled the boot wave on KVM** (slice 1, build1-3571: `frame_alloc.allocate()` per process, 6 of 6 boots stop after `[POLICY] ready`; `scratch_phys = 0` boots; the heap-page placement boots). Either a confounded experiment (2 CPUs, 60 s timeout, one host) or a real fault in the frame cache or the spawn path. The scratch frame's placement does not depend on the answer. **Revisit when:** the experiment is rerun on `main` under TCG and KVM with the serial log instrumented at the stall; a reproduction becomes a kernel issue.
 
 ## Cross-References
 
@@ -338,3 +337,20 @@ In order, each tri-arch green before the next. The kernel steps land on `main` b
 - PR #9, `spec/crates/net.md` + `spec/claims/net.md` (the requirements source; ids cited throughout).
 - RFC 9293, 791, 1122, 826, 768, 2131, 5961, 6298, 5681, 4022; RFC 8200, 4861, 4862, 4443 for the IPv6 work.
 - Netsem (Bishop et al., "Rigorous specification and conformance testing techniques for network protocols, as applied to TCP, UDP, and Sockets") as the one prior rigorous TCP specification effort; read for what it chose to model.
+
+## Divergence
+
+The body above reflects the current design. Wordings it replaced are preserved here, with the date and the commit that made them stale.
+
+### 2026-12-21 — The boot stall with one extra frame per process did not recur on `main` (rerun at 388faf4, no code)
+
+**What changed.** § Open Questions carried a stall seen on the collaborator's host build1 on 2026-11-11. On slice 1's tree, one extra frame-allocator allocation per process stopped the boot wave after `[POLICY] ready` in every boot under KVM (Kernel-based Virtual Machine) that made it: 6 of 6 with the frame zeroed, which is the count the bullet gave, and 2 of 2 for each of two variants, one that did not zero the frame and one that took it with `allocate_contiguous(1)` (javruben/CambiOS#1, the collaborator's comment of 2026-11-18). The same tree without the allocation settled in 2 of 2. The bullet's trigger was a rerun on `main` under KVM and under TCG (QEMU's software emulation). Both halves are done and no boot stalled, so the bullet is removed.
+
+- TCG, 2026-11-29: 7 boots of `main` (`bc42efe`) with the allocation and 9 boots of slice 1's own tree (`b0d162b`) with it. All settled.
+- KVM, 2026-12-21: `main` at `388faf4` with the allocation (after the heap, not zeroed, never freed, as build1's not-zeroed variant made it), on an AMD EPYC (Zen 2) host under nested KVM, QEMU 8.2.2. 15 boots with a 1 GiB guest and 35 with a 4 GiB guest, which is build1's guest size: the object tables take the same sizing rule (`unconstrained`) and the process heaps start within 1 MiB of where build1's logs put them. The configurations were `-cpu host` with two CPUs and with one, `qemu64,+smep,+smap,+umip` with two, and, for five of the 4 GiB boots, QEMU's default CPU model with two, which is the model build1's boots used. The boot wave settled in all 50. In one boot on the default model the display did not connect, because a virtio-gpu command in the scanout driver timed out; that boot's wave settled and its shell came up, so it is not this stall.
+
+Not shown: a KVM boot on an Intel host (build1's CPU is not recorded) and slice 1's tree under KVM. The cause of the stall on that tree was never found. Between it and the KVM rerun, `main` gained the KVM timer calibration (`726b1a3`) and the task-migration fixes (`38e2fc8`, `802d2e9`); no run tells whether one of them removed a real fault or the experiment was confounded. A stall that appears again is a kernel issue with its own evidence, not this question reopened.
+
+**Unchanged.** The scratch frame's placement in the process heap ([ADR-007](007-capability-revocation-and-telemetry.md) § Divergence 8), which never depended on the answer.
+
+**Prior wording (for the record).** § Open Questions: "- **One extra frame per process at spawn stalled the boot wave on KVM** (slice 1, build1-3571: `frame_alloc.allocate()` per process, 6 of 6 boots stop after `[POLICY] ready`; `scratch_phys = 0` boots; the heap-page placement boots). Either a confounded experiment (2 CPUs, 60 s timeout, one host) or a real fault in the frame cache or the spawn path. The scratch frame's placement does not depend on the answer. **Revisit when:** the experiment is rerun on `main` under TCG and KVM with the serial log instrumented at the stall; a reproduction becomes a kernel issue." The amendment paragraph under § Scope Boundary: "the body is current and there is no Divergence appendix yet" and "so there is still no appendix."
