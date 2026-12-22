@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-04-10
 - **Depends on:** [ADR-000](000-zta-and-cap.md) (Zero-Trust + Capabilities), [ADR-002](002-three-layer-enforcement-pipeline.md) (Three-Layer Enforcement Pipeline)
-- **Related:** [ADR-005](005-ipc-primitives-control-and-bulk.md) (IPC Primitives), [ADR-007](007-capability-revocation-and-telemetry.md) (Capability Revocation + Telemetry)
+- **Related:** [ADR-005](005-ipc-primitives-control-and-bulk.md) (IPC Primitives), [ADR-007](007-capability-revocation-and-telemetry.md) (Capability Revocation + Telemetry), [ADR-038](038-sandboxed-guest-processes.md) (Sandboxed Guest Processes: its syscall ceiling has the same two exceptions as the policy check)
 - **Context:** Moving policy decisions out of kernel code so they can evolve, be observed, and (eventually) be AI-informed without ever giving the AI kernel privileges
 
 ## Problem
@@ -109,7 +109,7 @@ The set of policy questions the policy service answers (full list, expandable as
 
 | Question | When asked | Default policy (v0) |
 |---|---|---|
-| `should_allow_syscall(process, syscall_number)` | On every syscall via the existing `on_syscall` hook | Allow if `syscall_number` is in the process's profile (initially: a permissive profile derived from the process's stated capabilities at load time) |
+| `should_allow_syscall(process, syscall_number)` | On every syscall but `Exit` and `Yield` (§ Failure modes), via the existing `on_syscall` hook | Allow if `syscall_number` is in the process's profile (initially: a permissive profile derived from the process's stated capabilities at load time) |
 | `should_allow_ipc_send(sender, target_endpoint, message_summary)` | On every IPC send | Allow if sender holds send rights (existing capability check is the source of truth — policy adds optional rate limiting, anomaly detection) |
 | `should_allow_capability_grant(grantor, grantee, capability)` | On `RegisterEndpoint`, on delegation | Allow if grantor is permitted to grant this capability under current rules |
 | `should_allow_capability_revoke(revoker, target, capability)` | On `SYS_REVOKE_CAPABILITY` (see [ADR-007](007-capability-revocation-and-telemetry.md)) | Allow if revoker holds the revoke authority (initially: only the bootstrap Principal) |
@@ -227,7 +227,7 @@ What happens if the policy service crashes?
 
 | Failure | Detection | Response |
 |---|---|---|
-| Policy service crashes (process exit) | Init's supervision (ADR-018 / ADR-019) sees the exit | `POLICY_SERVICE_READY` stays set: enforcement does not switch off because the enforcer died. Every cache-miss query times out and is **denied**, audited as `SyscallDenied`, and not cached; cached Allow entries keep working until their TTL. Init restarts the policy service under its restart budget; the first query after the restart is answered normally. The user sees the denials (audit-tail, the console) — degradation is loud, never silent permission. |
+| Policy service crashes (process exit) | Init's supervision (ADR-018 / ADR-019) sees the exit | `POLICY_SERVICE_READY` stays set: enforcement does not switch off because the enforcer died. Every cache-miss query times out and is **denied**, audited as `SyscallDenied`, and not cached; cached Allow entries keep working until their TTL. Init restarts the policy service under its restart budget; the first query after the restart is answered normally. The user sees the denials (audit-tail, the console) — degradation is loud, never silent permission. A process can still exit and yield meanwhile: those two calls are not asked. |
 | Policy service hangs (responsive but slow) | Kernel times out after `POLICY_TIMEOUT_TICKS` waiting for a response | Specific query is **denied**, uncached; the caller may retry and is answered if the service has recovered. Cached entries continue to work. Repeated hangs are init's restart decision. |
 | Policy service returns a malformed response | Kernel drops the response, treats as no-decision | Same as a hang — the query expires to Deny. |
 | Pending-query table or query queue full | `policy_check` cannot submit the query | **Denied**, audited, uncached. Each task has at most one query in flight, so the table (`MAX_PENDING_QUERIES`) is sized against the task count, not against load. |
@@ -237,6 +237,8 @@ What happens if the policy service crashes?
 **Enforcement fails closed; availability degrades loudly.** Any path on which the kernel cannot obtain a decision — the service is dead, slow, malformed, or the query could not be submitted — is a Deny with an audit record, never cached, so the next attempt asks again. Feature availability may degrade (a service whose syscall is denied retries, or exits and is restarted by init); permission may not. The kernel does not crash and does not refuse to run: it refuses to *permit* what nobody authorized, and says so where the user can see it. The division of labor is the usual one — the kernel denies and audits; init (ADR-018 supervision, ADR-019 restart) decides whether to restart the service or run a degraded profile; the user always sees the failure.
 
 The one structural exception is the window before the policy service exists. Init is then the only user task and there is nobody to ask, so `policy_check` allows until `handle_spawn` identifies the policy service by its manifest name and sets `POLICY_SERVICE_READY`. The flag is never cleared: a dead policy service leaves enforcement on, not off.
+
+**Two calls are not asked: `Exit` and `Yield`.** Neither is an authorization. `Exit` gives up everything the process holds and `Yield` gives up the CPU, so a refusal withholds authority from no one. A refusal does have a cost. A query that cannot be submitted is denied at once (the table above), and `Exit` is made once per process, so the process has no earlier answer cached for it. A refused `Exit` returns to a process with nothing left to do: libsys follows the call with `loop {}`, and the process spins, holding its capabilities for as long as it does. A denial there keeps alive the very process that wants to stop. So the dispatcher calls `policy_check` for every syscall but these two. The set is `SyscallNumber::never_refused` in `cambios-abi`, where a test holds it to exactly these two and to calls the identity gate already exempts. This is not a second exception to failing closed: no decision is assumed, because none is sought. No manifest row lists `exit` or `yield`, and `build-manifest` rejects a row that does, so every bit of a row's set is a call the policy service decides. `make run-regress` holds the dispatcher to this: `regression-probe` requires that a `yield` its row does not list returns 0, and its stages wait on a child whose row does not list `exit`. [ADR-038](038-sandboxed-guest-processes.md) § 5 gives a guest's syscall ceiling the same two exceptions, for the same reason.
 
 Why not fail open, as this ADR originally decided: a security-first OS cannot have a mode in which the enforcer's absence grants permission. The 2026-10-27 finding made the cost concrete — a delivery bug kept every query from ever reaching the service, every gated syscall waited out the timeout and was allowed, and months of "working" boots were boots with enforcement off, invisible because the outcome was always Allow. Fail-open hides exactly the failure it is meant to survive. The single-point-of-failure argument is answered by supervision (restart), not by permission.
 
@@ -248,7 +250,7 @@ Why not fail open, as this ADR originally decided: a security-first OS cannot ha
 
 **With caching:** the steady state is one hash lookup per syscall plus the existing capability check. The upcall happens only on the first instance of each (process, decision) pair, plus cache misses on TTL expiry. Measured against current CambiOS workloads (~24 syscalls, simple control patterns), the steady-state overhead is sub-microsecond. The first call from a new process pays the upcall cost once.
 
-**For high-frequency syscalls** (`SYS_YIELD`, `SYS_GET_PID`), the cache should never miss in the steady state — these are the most-repeated patterns. The TTL of 1 second means the upcall happens at most once per second per (process, syscall) pair, which is negligible.
+**For high-frequency syscalls** (`SYS_GET_TIME`, `SYS_GET_PID`), the cache should never miss in the steady state — these are the most-repeated patterns. `SYS_YIELD`, the most frequent call of all, is not asked. The TTL of 1 second means the upcall happens at most once per second per (process, syscall) pair, which is negligible.
 
 **Future optimization:** for known-trivial decisions (`SYS_GET_PID` is always allowed for any process), the cache can be pre-populated at process creation. Also out of scope for v0.
 
@@ -437,3 +439,13 @@ Once queries were delivered, the service's profile table — keyed by ProcessId 
 **What closed it.** f2a9991 (2026-11-22): every message has exactly one sender, fixed at construction, and the kernel's is `Sender::Kernel` (on the wire `cambios_abi::KERNEL_ORIGIN_SENDER`), which only `send_from_kernel` builds and no process can be bound to. The policy service and the block drivers accept kernel instructions only from that origin (`recv_kernel`), and the verified receive user-facing services use refuses it. No message is unstamped and none carries the bootstrap Principal.
 
 **Why it is recorded here, late.** Neither commit wrote an ADR entry; the window was in STATUS.md's 2026-11-22 landing entry and the commit messages only. It surfaced again on 2026-12-16 while tracing three vestigial kernel process entries that were bound to the same Principal ([ADR-008](008-boot-time-sized-object-tables.md) § Divergence, 2026-12-16).
+
+### 2026-12-21 — `Exit` and `Yield` are not asked (with this change)
+
+**What changed.** The dispatcher called `policy_check` for every syscall. It now skips the call for `Exit` and `Yield` (`SyscallNumber::never_refused`), and § Failure modes says why: neither call confers authority, and a refused `Exit` leaves a process that cannot stop. The case that made it concrete was found by reading on 2026-12-21, in review of [ADR-038](038-sandboxed-guest-processes.md), and the full queue was not reproduced: `policy_check` denies at once, with no retry, when the 32-entry pending table or the 16-message query queue is full, `Exit` is made once per process and so has no cached answer of its own, and libsys follows the call with `loop {}`. A process that exited at such a moment would spin until something else ended it, and nothing can: there is no kill. ADR-038's guests, spawned and reaped in quick succession, make a full queue more likely than the boot wave does. What a refusal does was observed: with the skip removed and no row listing either call, `fde-mount` was refused its `exit` and `make run-regress` stopped at the first stage that waits for a child to exit.
+
+**Unchanged.** Every other syscall is asked, and every path that cannot obtain an answer denies, audits and does not cache. The structural window before the policy service exists. The identity gate, which exempted both calls already.
+
+**The manifest.** Every row listed both calls until this change, 27 rows in all. They are removed and `build-manifest` now rejects them, so the bits cannot drift from what the kernel asks.
+
+**Prior wording (for the record).** "What the policy service decides": "On every syscall via the existing `on_syscall` hook". Performance considerations: "**For high-frequency syscalls** (`SYS_YIELD`, `SYS_GET_PID`), the cache should never miss in the steady state — these are the most-repeated patterns." The failure table's first row ended at "never silent permission.", and § Failure modes had no paragraph on the two calls.

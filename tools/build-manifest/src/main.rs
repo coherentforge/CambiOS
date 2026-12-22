@@ -124,16 +124,25 @@ struct ServiceDef {
 }
 
 /// Resolve a `syscalls = [...]` list to the wire bitmap, rejecting any
-/// name cambios-abi does not know (the list of valid names is printed).
+/// name cambios-abi does not know (the list of valid names is printed)
+/// and the two names no list carries, `exit` and `yield`.
 fn syscall_mask(owner: &str, names: &[String]) -> [u64; cambios_manifest::SYSCALL_MASK_WORDS] {
     use cambios_abi::SyscallNumber;
     let mut mask = [0u64; cambios_manifest::SYSCALL_MASK_WORDS];
     if names.is_empty() {
-        eprintln!("{}: `syscalls` is empty — a process that may make no syscall cannot even exit", owner);
+        eprintln!("{}: `syscalls` is empty: such a process could only exit and yield, the two calls no list names", owner);
         exit(1);
     }
     for n in names {
         match SyscallNumber::from_name(n) {
+            // The kernel asks the policy service about neither `exit` nor
+            // `yield` (ADR-006 § Failure modes), so a bit for one would be
+            // read by nothing. Rejecting the name keeps every list a list
+            // of calls the policy service decides.
+            Some(sc) if sc.never_refused() => {
+                eprintln!("{}: `syscalls` names '{}', which every process may call and no list names (ADR-006 § Failure modes). Remove it.", owner, n);
+                exit(1);
+            }
             Some(sc) => cambios_manifest::syscall_mask_set(&mut mask, sc as u32),
             None => {
                 eprintln!("{}: unknown syscall name '{}'. Valid names:", owner, n);

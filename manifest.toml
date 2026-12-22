@@ -84,29 +84,32 @@ endpoint = 1
 # Canonical syscall names (cambios-abi `SyscallNumber::NAMES`). The policy
 # service enforces exactly this set per entry; a syscall not listed is
 # denied and audited. Lists were seeded from each crate's actual calls.
-syscalls = ["spawn", "recv-msg", "try-recv-msg", "write", "print", "exit", "get-time", "wait-task", "yield", "get-pid", "register-endpoint", "get-principal"]
+# No list names `exit` or `yield`: the kernel asks the policy service about
+# neither (ADR-006 § Failure modes), so every process may make both, and
+# build-manifest rejects a list that names one.
+syscalls = ["spawn", "recv-msg", "try-recv-msg", "write", "print", "get-time", "wait-task", "get-pid", "register-endpoint", "get-principal"]
 
 # --- storage + identity chain ------------------------------------------------
 
 [[service]]
 name = "policy-service"
-syscalls = ["exit", "get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write", "yield"]
+syscalls = ["get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write"]
 endpoints = [22, 23]
 
 [[service]]
 name = "key-store-service"
-syscalls = ["exit", "get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "write", "yield"]
+syscalls = ["get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "write"]
 endpoints = [17]
 
 [[service]]
 name = "fs-service"
-syscalls = ["exit", "get-pid", "get-principal", "get-time", "obj-delete", "obj-get", "obj-list", "obj-put", "print", "recv-msg", "register-endpoint", "write", "yield"]
+syscalls = ["get-pid", "get-principal", "get-time", "obj-delete", "obj-get", "obj-list", "obj-put", "print", "recv-msg", "register-endpoint", "write"]
 endpoints = [16]
 depends_on = ["key-store-service"]
 
 [[service]]
 name = "virtio-blk"
-syscalls = ["alloc-dma", "device-info", "exit", "get-pid", "get-principal", "get-time", "map-mmio", "port-io", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write", "yield"]
+syscalls = ["alloc-dma", "device-info", "get-pid", "get-principal", "get-time", "map-mmio", "port-io", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write"]
 endpoints = [24, 25, 26]
 # One block driver serves the seam (endpoints 24/25/26) per image; the
 # profile picks it. virtio-blk is QEMU's; the bare-metal profiles spawn
@@ -119,14 +122,14 @@ profile = ["default"]
 # the Makefile staging for it).
 [[service]]
 name = "nvme"
-syscalls = ["alloc-dma", "device-info", "exit", "get-pid", "get-principal", "get-time", "map-mmio", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write", "yield"]
+syscalls = ["alloc-dma", "device-info", "get-pid", "get-principal", "get-time", "map-mmio", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write"]
 endpoints = [24, 25, 26]
 profile = ["headless", "framebuffer-fallback"]
 arch = ["x86_64"]
 
 [[service]]
 name = "fde-mount"
-syscalls = ["exit", "get-pid", "get-principal", "get-time", "install-master-key", "print", "read-volume-header", "recv-msg", "register-endpoint", "verify-volume-header", "write", "yield"]
+syscalls = ["get-pid", "get-principal", "get-time", "install-master-key", "print", "read-volume-header", "recv-msg", "register-endpoint", "verify-volume-header", "write"]
 endpoints = [32]
 # unlock-volume gates SYS_READ_VOLUME_HEADER + SYS_INSTALL_MASTER_KEY
 # (replaces the bootstrap-equality check those handlers used pre-cutover).
@@ -141,12 +144,12 @@ depends_on_endpoints = [26]
 
 [[service]]
 name = "virtio-net"
-syscalls = ["alloc-dma", "device-info", "exit", "get-pid", "get-principal", "get-time", "map-mmio", "print", "recv-msg", "register-endpoint", "virtio-modern-caps", "write", "yield"]
+syscalls = ["alloc-dma", "device-info", "get-pid", "get-principal", "get-time", "map-mmio", "print", "recv-msg", "register-endpoint", "virtio-modern-caps", "write"]
 endpoints = [20]
 
 [[service]]
 name = "udp-stack"
-syscalls = ["exit", "get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "set-wallclock", "write", "yield"]
+syscalls = ["get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "set-wallclock", "write"]
 endpoints = [21]
 system = ["set-wallclock"]
 depends_on = ["virtio-net"]
@@ -158,7 +161,7 @@ depends_on = ["virtio-net"]
 # scanout-limine (below) under `framebuffer-fallback`.
 [[service]]
 name = "scanout-virtio-gpu"
-syscalls = ["alloc-dma", "channel-create", "cluster-join", "device-info", "exit", "get-pid", "get-principal", "get-time", "map-mmio", "print", "recv-msg", "register-endpoint", "virtio-modern-caps", "write", "yield"]
+syscalls = ["alloc-dma", "channel-create", "cluster-join", "device-info", "get-pid", "get-principal", "get-time", "map-mmio", "print", "recv-msg", "register-endpoint", "virtio-modern-caps", "write"]
 endpoints = [27]
 system = ["create-channel"]
 # GUI stack ships on x86_64 + aarch64 only — riscv64 has no scanout
@@ -170,7 +173,7 @@ profile = ["default"]
 
 [[service]]
 name = "compositor"
-syscalls = ["audit-emit-input-focus", "channel-attach", "channel-begin-teardown", "channel-close", "channel-complete-teardown", "channel-create", "channel-info", "cluster-create", "cluster-join", "exit", "get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write", "yield"]
+syscalls = ["audit-emit-input-focus", "channel-attach", "channel-begin-teardown", "channel-close", "channel-complete-teardown", "channel-create", "channel-info", "cluster-create", "cluster-join", "get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write"]
 endpoints = [28, 30]
 # create-cluster: the compositor creates the rendering-limb cluster once
 # it has paired with the scanout driver (ADR-027 § Divergence 3).
@@ -184,14 +187,14 @@ profile = ["default", "framebuffer-fallback"]
 
 [[service]]
 name = "virtio-input"
-syscalls = ["alloc-dma", "device-info", "exit", "get-pid", "get-principal", "get-time", "map-mmio", "print", "recv-msg", "register-endpoint", "virtio-modern-caps", "write", "yield"]
+syscalls = ["alloc-dma", "device-info", "get-pid", "get-principal", "get-time", "map-mmio", "print", "recv-msg", "register-endpoint", "virtio-modern-caps", "write"]
 depends_on = ["compositor"]
 arch = ["x86_64", "aarch64"]
 profile = ["default"]
 
 [[service]]
 name = "terminal-window"
-syscalls = ["channel-attach", "channel-close", "console-read", "exit", "get-pid", "get-principal", "get-time", "get-wallclock", "print", "recv-msg", "register-endpoint", "set-wallclock", "spawn", "try-recv-msg", "wait-task", "write", "yield"]
+syscalls = ["channel-attach", "channel-close", "console-read", "get-pid", "get-principal", "get-time", "get-wallclock", "print", "recv-msg", "register-endpoint", "set-wallclock", "spawn", "try-recv-msg", "wait-task", "write"]
 endpoints = [15]
 system = ["create-process", "set-wallclock"]
 depends_on = ["compositor"]
@@ -208,7 +211,7 @@ profile = ["default", "framebuffer-fallback"]
 # `manifest-gop` / image target that stages scanout-limine.elf).
 [[service]]
 name = "scanout-limine"
-syscalls = ["channel-create", "cluster-join", "exit", "get-pid", "get-principal", "get-time", "map-framebuffer", "print", "recv-msg", "register-endpoint", "write", "yield"]
+syscalls = ["channel-create", "cluster-join", "get-pid", "get-principal", "get-time", "map-framebuffer", "print", "recv-msg", "register-endpoint", "write"]
 endpoints = [27]
 system = ["create-channel", "map-framebuffer"]
 profile = ["framebuffer-fallback"]
@@ -218,7 +221,7 @@ arch = ["x86_64", "aarch64"]
 
 [[service]]
 name = "tree"
-syscalls = ["channel-attach", "channel-close", "exit", "get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write", "yield"]
+syscalls = ["channel-attach", "channel-close", "get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write"]
 endpoints = [61]
 lifetime = "on-demand"
 arch = ["x86_64", "aarch64"]
@@ -226,7 +229,7 @@ profile = ["default", "framebuffer-fallback"]
 
 [[service]]
 name = "worm"
-syscalls = ["channel-attach", "channel-close", "exit", "get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write", "yield"]
+syscalls = ["channel-attach", "channel-close", "get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write"]
 endpoints = [62]
 lifetime = "on-demand"
 arch = ["x86_64", "aarch64"]
@@ -234,7 +237,7 @@ profile = ["default", "framebuffer-fallback"]
 
 [[service]]
 name = "sprouty"
-syscalls = ["allocate", "channel-attach", "channel-close", "exit", "get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write", "yield"]
+syscalls = ["allocate", "channel-attach", "channel-close", "get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write"]
 endpoints = [63]
 lifetime = "on-demand"
 arch = ["x86_64", "aarch64"]
@@ -242,7 +245,7 @@ profile = ["default", "framebuffer-fallback"]
 
 [[service]]
 name = "ping"
-syscalls = ["channel-attach", "channel-close", "exit", "get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write", "yield"]
+syscalls = ["channel-attach", "channel-close", "get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write"]
 endpoints = [19]
 lifetime = "on-demand"
 arch = ["x86_64", "aarch64"]
@@ -251,7 +254,7 @@ profile = ["default", "framebuffer-fallback"]
 # hello-window — the canonical libgui client / regression canary.
 [[service]]
 name = "hello-window"
-syscalls = ["channel-attach", "channel-close", "exit", "get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write", "yield"]
+syscalls = ["channel-attach", "channel-close", "get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write"]
 endpoints = [29]
 lifetime = "on-demand"
 arch = ["x86_64", "aarch64"]
@@ -262,7 +265,7 @@ profile = ["default", "framebuffer-fallback"]
 # No endpoints; send-only grants (the readiness ping).
 [[service]]
 name = "faultme"
-syscalls = ["exit", "get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "write", "yield"]
+syscalls = ["get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "write"]
 lifetime = "on-demand"
 
 # Kernel regression probe (user/regression-probe): reruns, from ring 3,
@@ -278,7 +281,7 @@ lifetime = "on-demand"
 # check and be refused there, not by the policy service before it.
 [[service]]
 name = "regression-probe"
-syscalls = ["exit", "get-principal", "get-time", "map-mmio", "print", "register-endpoint", "revoke-capability", "spawn", "try-recv-msg", "wait-task", "write", "yield"]
+syscalls = ["get-principal", "get-time", "map-mmio", "print", "register-endpoint", "revoke-capability", "spawn", "try-recv-msg", "wait-task", "write"]
 endpoints = [59]
 system = ["create-process"]
 lifetime = "one-shot"
@@ -290,11 +293,13 @@ profile = ["regress"]
 # instruction under sstatus.FS = Off, ADR-041 § 4), or on aarch64 the
 # FP/SIMD fill and the fresh-registers report of ADR-041's stages. Same
 # add-on profile. get-time: the syscall the trap-flag, GS and fill modes
-# make; yield: the nested-task and fill modes' yielding syscall; allocate:
-# the riscv64 tp mode maps memory so its reap spans timer ticks.
+# make; allocate: the riscv64 tp mode maps memory so its reap spans timer
+# ticks. Its modes also yield and exit, which no list names: the probe's
+# stages that wait for its exit code are the check that an unlisted `exit`
+# is not refused.
 [[service]]
 name = "regress-victim"
-syscalls = ["allocate", "exit", "get-time", "print", "recv-msg", "register-endpoint", "write", "yield"]
+syscalls = ["allocate", "get-time", "print", "recv-msg", "register-endpoint", "write"]
 endpoints = [60]
 lifetime = "on-demand"
 profile = ["regress"]
@@ -304,12 +309,12 @@ arch = ["x86_64", "aarch64", "riscv64"]
 
 [[service]]
 name = "usb-host"
-syscalls = ["alloc-dma", "device-info", "exit", "get-pid", "get-principal", "get-time", "map-mmio", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write", "yield"]
+syscalls = ["alloc-dma", "device-info", "get-pid", "get-principal", "get-time", "map-mmio", "print", "recv-msg", "register-endpoint", "try-recv-msg", "write"]
 endpoints = [31]
 
 [[service]]
 name = "ccid"
-syscalls = ["exit", "get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "write", "yield"]
+syscalls = ["get-pid", "get-principal", "get-time", "print", "recv-msg", "register-endpoint", "write"]
 endpoints = [33]
 depends_on = ["usb-host"]
 
@@ -317,7 +322,7 @@ depends_on = ["usb-host"]
 
 [[service]]
 name = "audit-tail"
-syscalls = ["audit-attach", "exit", "get-pid", "get-principal", "get-process-principal", "get-time", "print", "recv-msg", "register-endpoint", "write", "yield"]
+syscalls = ["audit-attach", "get-pid", "get-principal", "get-process-principal", "get-time", "print", "recv-msg", "register-endpoint", "write"]
 system = ["audit-consumer"]
 # Not in the headless (bare-metal bring-up) profile: with no scrollback
 # and no keyboard yet, its event stream pushes the driver bring-up lines
@@ -326,7 +331,7 @@ profile = ["default", "framebuffer-fallback"]
 
 [[service]]
 name = "shell"
-syscalls = ["console-read", "exit", "get-pid", "get-principal", "get-time", "get-wallclock", "print", "recv-msg", "register-endpoint", "spawn", "verify-volume-header", "wait-task", "write", "yield"]
+syscalls = ["console-read", "get-pid", "get-principal", "get-time", "get-wallclock", "print", "recv-msg", "register-endpoint", "spawn", "verify-volume-header", "wait-task", "write"]
 endpoints = [18]
 system = ["create-process"]
 depends_on = ["fs-service"]
@@ -341,7 +346,7 @@ profile = ["default", "framebuffer-fallback"]
 # (the Dell 3630, 2026-10-31: prompt drawn, every keystroke dropped).
 [[service]]
 name = "shell"
-syscalls = ["console-read", "exit", "get-pid", "get-principal", "get-time", "get-wallclock", "print", "recv-msg", "register-endpoint", "spawn", "try-recv-msg", "verify-volume-header", "wait-task", "write", "yield"]
+syscalls = ["console-read", "get-pid", "get-principal", "get-time", "get-wallclock", "print", "recv-msg", "register-endpoint", "spawn", "try-recv-msg", "verify-volume-header", "wait-task", "write"]
 endpoints = [18, 30]
 system = ["create-process"]
 depends_on = ["fs-service"]

@@ -467,6 +467,10 @@ unsafe impl Sync for PolicyCacheCell {}
 /// for the given (process, syscall) pair. May block the calling task if a
 /// cache miss triggers an upcall to the user-space policy service.
 ///
+/// The dispatcher does not call this for `Exit` or `Yield`
+/// (`SyscallNumber::never_refused`, ADR-006 § Failure modes): neither
+/// confers authority, so there is nothing to decide.
+///
 /// # Fast-path bypasses (no locks)
 ///
 /// - `POLICY_SERVICE_READY` is false → Allow. Structural: until the

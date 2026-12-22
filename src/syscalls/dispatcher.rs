@@ -273,8 +273,8 @@ fn read_user_message(
 impl SyscallDispatcher {
     /// Dispatch a syscall to its handler
     ///
-    /// Pipeline: parse number → resolve principal → policy check →
-    /// identity gate → handler dispatch.
+    /// Pipeline: parse number → resolve principal → identity gate →
+    /// policy check (every call but `Exit` and `Yield`) → handler dispatch.
     pub fn dispatch(
         syscall_num: u64,
         args: SyscallArgs,
@@ -313,7 +313,13 @@ impl SyscallDispatcher {
         // May block the calling task on a cache miss (upcall to user-space
         // policy service). Denies when no decision can be obtained —
         // fail closed; see `policy::policy_check`.
-        {
+        //
+        // `Exit` and `Yield` are not asked (ADR-006 § Failure modes).
+        // Neither confers authority, so a refusal protects nothing, and a
+        // refused `Exit` returns to a process that has nothing left to do:
+        // libsys spins. A query that cannot be submitted is denied at
+        // once, so a full query queue could strand an exiting process.
+        if !num.never_refused() {
             use crate::ipc::interceptor::InterceptDecision;
             let decision = crate::policy::policy_check(
                 ctx.process_id,

@@ -115,6 +115,15 @@
 //!   `make run-regress` requires the two lines audit-tail prints for the
 //!   records (`cap.denied … endpoint=41`, `enforce.syscall_denied …
 //!   syscall=25`).
+//! - **unasked** (a refused `exit` returns to a program with nothing left
+//!   to do, and the policy check refused at once when its pending table or
+//!   the query queue was full; ADR-006 § Failure modes). No gate refuses
+//!   `exit` or `yield`, and no manifest row lists either, so under an
+//!   enforcing policy service a `yield` that were asked about would come
+//!   back `PermissionDenied`. The probe issues one directly and requires
+//!   0. The `exit` half is carried by every stage that waits for
+//!   `regress-victim`'s exit code: an `exit` that were refused would leave
+//!   the child spinning and the wait would never return.
 
 #![no_std]
 #![no_main]
@@ -942,6 +951,21 @@ fn stage_denials(t: &mut Tally) {
     t.record(refused, b"denial-record", what);
 }
 
+/// The unasked stage: one `yield` issued directly, so its result is read
+/// (libsys `yield_now` discards it). This program's manifest row does not
+/// list `yield`, and no row does, so 0 here means the dispatcher did not
+/// put the call to the policy service (`SyscallNumber::never_refused`).
+fn stage_unasked(t: &mut Tally) {
+    let rc = raw_syscall3(sys::SyscallNumber::Yield as u64, 0, 0, 0);
+    Line::new().text(b"[REGRESS] unasked: yield rc=").hex(rc as u64).emit();
+    let what: &[u8] = if rc == 0 {
+        b"a yield no manifest row lists was not refused: the policy service is not asked about it"
+    } else {
+        b"a yield was refused; no gate may refuse exit or yield"
+    };
+    t.record(rc == 0, b"unasked", what);
+}
+
 /// Load `pattern` into v0-v31, FPCR and FPSR, hold it across spins,
 /// `get-time` and `yield` syscalls until the tick counter reaches
 /// `deadline`, then store the registers into `out`. One assembly block,
@@ -1123,6 +1147,7 @@ fn run() -> ! {
     stage_from(&mut t);
     stage_registration_rights(&mut t);
     stage_denials(&mut t);
+    stage_unasked(&mut t);
     #[cfg(target_arch = "aarch64")]
     stage_fp(&mut t);
     stage_reaper(&mut t);

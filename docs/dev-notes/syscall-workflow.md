@@ -75,8 +75,9 @@ pub fn try_recv_msg(endpoint: u32, buf: &mut [u8]) -> i64 {
 
 **(9) Allow it in the manifest** — [manifest.toml](../../manifest.toml). Add the name from step 4 to the `syscalls` list of each entry that makes the call. `[init]` has its own list.
 ```toml
-syscalls = ["exit", …, "try-recv-msg", "write", "yield"]
+syscalls = ["get-pid", …, "try-recv-msg", "write"]
 ```
+No list names `exit` or `yield`: the kernel asks the policy service about neither ([ADR-006](../adr/006-policy-service.md) § Failure modes), and `build-manifest` rejects a list that names one.
 *Skipping:* the policy service allows an entry exactly the syscalls its list names. The call returns `PermissionDenied`, the refusal is audited, and the policy service prints once per entry that the entry may not make the call and that the name belongs in its `syscalls`. A syscall no entry calls yet needs no list change. The list becomes a bitmap of `cambios_manifest::SYSCALL_MASK_WORDS` words; a number past its last bit cannot be allowed until that constant grows.
 
 **Verification:** `make test` (the kernel library, which holds step 7's recording-helper test) + `make test-user` (step 5's two tests are in `cambios-abi`; `make host-test-cambios-abi` runs that crate alone) + `make check-all` + `make check-user` (every user crate builds against the changed libsys). A bare `cargo test --lib` fails: the default cargo target is bare metal. **Flow-specific stop-and-ask:** syscall in exempt set? (default: no). New capability-check kind? (unread-subsystem gate on `src/ipc/capability.rs`). New arch backend helper? (all three arches).

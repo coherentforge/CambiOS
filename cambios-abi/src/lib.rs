@@ -982,6 +982,18 @@ impl SyscallNumber {
         )
     }
 
+    /// Returns `true` for the two syscalls no gate refuses: `Exit` and
+    /// `Yield`. Neither confers authority. One gives up everything the
+    /// process holds and the other gives up the CPU, so a refusal protects
+    /// nothing, and a refused `Exit` leaves a process that cannot stop.
+    ///
+    /// The identity gate exempts both (`requires_identity`), and the
+    /// dispatcher asks the policy service about neither (ADR-006 § Failure
+    /// modes). A handler can still fail; no gate ahead of it can.
+    pub const fn never_refused(&self) -> bool {
+        matches!(self, Self::Exit | Self::Yield)
+    }
+
     /// Convert a u64 to a syscall number. `None` for a number this enum does
     /// not hold: never assigned, retired, or reserved by an ADR ahead of its code.
     pub fn from_u64(val: u64) -> Option<Self> {
@@ -1908,6 +1920,24 @@ mod tests {
         // way round: the loop above resolved each pinned name.
         assert_eq!(SyscallNumber::NAMES.len(), PINNED.len(),
             "NAMES and PINNED disagree on how many syscalls there are");
+    }
+
+    #[test]
+    fn only_exit_and_yield_are_never_refused() {
+        for &(number, name) in PINNED {
+            let syscall = SyscallNumber::from_u64(number)
+                .unwrap_or_else(|| panic!("{number} is pinned as `{name}` and does not decode"));
+            assert_eq!(
+                syscall.never_refused(),
+                matches!(name, "exit" | "yield"),
+                "`{name}`: only exit and yield may skip the policy check",
+            );
+            // A call no gate refuses cannot be one the identity gate holds.
+            if syscall.never_refused() {
+                assert!(!syscall.requires_identity(),
+                    "`{name}` is never refused and requires identity");
+            }
+        }
     }
 
     #[test]
