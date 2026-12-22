@@ -277,10 +277,13 @@ make run-quiet                   # x86_64 via tools/qemu-run-quiet.py. Exit 0 = 
 make run-regress                 # run-quiet with the `regress` manifest profile added: user/regression-probe reruns the reproductions of fixed kernel findings from ring 3 and must print `[REGRESS] done: N pass, 0 fail`, and the `[sched]` line must show reaper pending and high-water ≤ 1. Other arches: build their image with MANIFEST_PROFILES=default,regress.
 make run-aarch64                 # AArch64 (FAT image); serial-only, no GPU: the compositor runs headless (run-aarch64-gui attaches one)
 make run-riscv64                 # RISC-V (OpenSBI)
+make run-quiet-aarch64           # run-aarch64 under tools/qemu-run-quiet.py, run-quiet's exit codes. Required lines: RUN_QUIET_REQUIRES_AARCH64 in the Makefile (they include the headless compositor pairing).
+make run-quiet-riscv64           # run-riscv64 the same way; RUN_QUIET_REQUIRES_RISCV64. The boot-smoke workflow runs all three quiet boots nightly.
 make iso                         # x86_64 ISO only
 make img-aarch64                 # AArch64 FAT image only
 make disk-img                    # 64 MiB raw backing for the block driver (idempotent; `make run` depends on it)
 make run-quiet DISK_BUS=nvme     # same disk image behind a QEMU NVMe controller instead of virtio-blk-pci
+make run-quiet QEMU_ACCEL_X86=kvm QEMU_CPU_X86=host QEMU_SMP_X86=1   # x86_64 Linux host with /dev/kvm only: hardware virtualization, the host's CPU model, one CPU (default 2). No development Mac can run it; the boot-smoke workflow's KVM job does, nightly and on dispatch, on an Intel or an AMD runner as GitHub chooses (issue #82).
 make distclean                   # clean, plus every other build output and the disk image; keeps this checkout's bootstrap key
 
 # Symbol index for AI-assisted navigation. .symbols is gitignored: a fresh clone has none until this
