@@ -60,10 +60,10 @@ pub struct SchedulerEntry {
     _private: (),
 }
 
-/// Why a scheduler entry point halts its CPU instead of continuing.
+/// Why the scheduler halts its CPU instead of continuing.
 ///
 /// Each variant is a broken kernel invariant, not a state to continue
-/// from; the entry points report and halt the CPU (ADR-040 § 4: a broken
+/// from; the scheduler reports and halts the CPU (ADR-040 § 4: a broken
 /// kernel invariant is a decision).
 ///
 /// `ScheduleFailed`, `NoTaskRecord` and `NoSavedFrame`: the task
@@ -75,8 +75,9 @@ pub struct SchedulerEntry {
 /// CPU disagreeing about which task runs: the interrupted task executing
 /// under the other one's records, Ready and queued while it runs.
 ///
-/// `YieldUnmasked`: a precondition of the yield path failed before any
-/// scheduler state changed.
+/// `YieldUnmasked` and `YieldHoldingSpinlock`: a precondition of the yield
+/// path failed before any scheduler state changed. `BlockUnmasked`: a
+/// precondition of a block failed, before the scheduler lock was taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrokenSwitch {
     /// `schedule()` failed. The idle task is always Ready or Running, so
@@ -93,17 +94,31 @@ pub enum BrokenSwitch {
     /// path (ADR-001 § Task Migration). Checked before the scheduler lock
     /// is taken, so nothing has changed.
     YieldUnmasked,
+    /// `on_voluntary_yield` was entered while this CPU's `PREEMPT_DEPTH` is
+    /// non-zero: the yielding task holds a plain `Spinlock`. Switching away
+    /// would park the lock with a task that is not running, the state the
+    /// holder-progress rule exists to rule out (ADR-001 § Lock Ordering).
+    /// Checked before the scheduler lock is taken, so nothing has changed.
+    YieldHoldingSpinlock,
+    /// [`lock_local_to_block`] was called with interrupts enabled: the
+    /// blocking site did not mask before taking the scheduler lock. The
+    /// lock's guard restores the state it found, so interrupts would come
+    /// back on between the block and the yield, and a timer interrupt there
+    /// finds the current task Blocked before the yield has saved its
+    /// context (the Blocking pattern, .claude/rules/scheduling.md). Checked
+    /// before the lock is taken, so nothing has changed.
+    BlockUnmasked,
 }
 
 /// Report a broken switch and halt this CPU.
 ///
-/// The entry points call this with no scheduler guard held: a CPU that
+/// Every caller calls this with no scheduler guard held: a CPU that
 /// halted holding its scheduler lock would leave every other CPU's wake
 /// path spinning on that lock, silently. Interrupts are masked first:
-/// `YieldUnmasked` is reported precisely when they are live, and a timer
-/// tick during the report could switch this CPU away before it halts.
-/// Then `try_print`, never a spin on a console the interrupted code may
-/// hold.
+/// `YieldUnmasked` and `BlockUnmasked` are reported precisely when they
+/// are live, and a timer tick during the report could switch this CPU away
+/// before it halts. Then `try_print`, never a spin on a console the
+/// interrupted code may hold.
 fn broken_switch_halt(broken: BrokenSwitch) -> ! {
     // Never restored: `halt` follows.
     let _ = crate::arch::irq_save_disable();
@@ -112,12 +127,59 @@ fn broken_switch_halt(broken: BrokenSwitch) -> ! {
         | BrokenSwitch::NoTaskRecord { .. }
         | BrokenSwitch::NoSavedFrame { .. } => "the scheduler made current a task it cannot resume",
         BrokenSwitch::YieldUnmasked => "a voluntary yield entered the scheduler with interrupts enabled",
+        BrokenSwitch::YieldHoldingSpinlock => "a voluntary yield entered the scheduler with a plain spinlock held",
+        BrokenSwitch::BlockUnmasked => "a task was about to block with interrupts enabled",
     };
     crate::io::try_print(format_args!(
         "\n!!! KERNEL FAULT !!!\n  Type: {} (ADR-040 § 4)\n  Detail: {:?}\n",
         what, broken
     ));
     crate::halt()
+}
+
+/// A hold of the calling CPU's scheduler lock that was taken with
+/// interrupts already masked: the only route to blocking a task.
+///
+/// The Blocking pattern (.claude/rules/scheduling.md) is mask, lock, block,
+/// unlock, yield. The mask has to precede the lock: the lock's guard
+/// restores the interrupt state it found, so a site that masked first has
+/// interrupts off from the block to the yield's own mask, and a site that
+/// did not has them on there, where a timer interrupt finds the current
+/// task Blocked before the yield has saved its context. Under the lock
+/// that state is not visible (interrupts are off for every holder), so
+/// [`lock_local_to_block`] reads it before it takes the lock, and
+/// `Scheduler::block_task` is reachable only through the hold it returns.
+///
+/// The site keeps the hold across its re-check of the condition it waits
+/// for and takes any further lock that check needs under it (SCHEDULER is
+/// position 1, so every other lock is downward). Not in the type: that the
+/// site still yields without unmasking once the hold drops.
+pub struct BlockingHold<'a> {
+    guard: crate::arch::spinlock::IrqSpinlockGuard<'a, Option<Box<Scheduler>>>,
+}
+
+/// Take the calling CPU's scheduler lock in order to block the calling
+/// task. Halts the CPU through [`BrokenSwitch::BlockUnmasked`] when
+/// interrupts are enabled: one flag read per block, in every build, before
+/// the lock is taken. Host stub of the flag read returns false.
+pub fn lock_local_to_block() -> BlockingHold<'static> {
+    if crate::arch::interrupts_enabled() {
+        broken_switch_halt(BrokenSwitch::BlockUnmasked);
+    }
+    BlockingHold { guard: crate::local_scheduler().lock() }
+}
+
+impl BlockingHold<'_> {
+    /// Block `task_id` on this CPU's scheduler: Running or Ready to
+    /// Blocked. The switch away is the caller's yield, after this hold
+    /// drops. `Err(ScheduleError::NoScheduler)` when this CPU has no
+    /// scheduler installed; otherwise as `Scheduler::block_task`.
+    pub fn block_task(&mut self, task_id: TaskId, reason: BlockReason) -> Result<(), ScheduleError> {
+        match self.guard.as_mut() {
+            Some(sched) => sched.block_task(task_id, reason),
+            None => Err(ScheduleError::NoScheduler),
+        }
+    }
 }
 
 /// Outcome of [`Scheduler::arm_quiesce`] (ADR-027 Phase 1).
@@ -417,9 +479,13 @@ pub fn on_resched_ipi(current_sp: u64) -> (u64, Option<ContextSwitchHint>) {
 pub fn on_voluntary_yield(current_sp: u64) -> (u64, Option<ContextSwitchHint>) {
     // Yielding while holding a plain spinlock would park the lock with a
     // task that is not running — the deadlock PREEMPT_DEPTH exists to
-    // rule out. Every caller drops its locks first (CLAUDE.md Blocking
-    // pattern); this names the invariant where it is relied upon.
-    debug_assert!(!crate::preemption_held(), "voluntary yield with a plain spinlock held");
+    // rule out. Every caller drops its locks first (the Blocking pattern,
+    // .claude/rules/scheduling.md). Checked on every yield, in the release
+    // builds every boot runs: one per-CPU counter read. Host stub returns
+    // false.
+    if crate::preemption_held() {
+        broken_switch_halt(BrokenSwitch::YieldHoldingSpinlock);
+    }
     // The trampoline masked interrupts before calling here, and that mask,
     // not the scheduler guard, is what keeps them off from the switch
     // decision to the stack switch: the guard restores the state it found
@@ -1228,16 +1294,12 @@ impl Scheduler {
     /// CRITICAL: Idle task (TaskId::0) MUST remain ready at all times.
     /// Blocking the idle task is a fatal error—it cuts off the fallback
     /// task that schedule() relies on to avoid NoReadyTasks.
-    pub fn block_task(&mut self, task_id: TaskId, reason: BlockReason) -> Result<(), ScheduleError> {
-        // Blocking pattern invariant (CLAUDE.md § Timer / Preemptive
-        // Scheduling): interrupts must be disabled before block_task, or
-        // the timer ISR can see Blocked state before yield saves the
-        // correct context. Host stub returns false so this passes under
-        // `cargo test --lib`.
-        debug_assert!(
-            !crate::arch::interrupts_enabled(),
-            "block_task called with interrupts enabled — see CLAUDE.md blocking pattern",
-        );
+    ///
+    /// Private: kernel code blocks through [`BlockingHold::block_task`],
+    /// whose lock was taken with interrupts already masked
+    /// ([`lock_local_to_block`]). Nothing here checks the mask: under the
+    /// scheduler lock interrupts are off whatever the caller did before it.
+    fn block_task(&mut self, task_id: TaskId, reason: BlockReason) -> Result<(), ScheduleError> {
         // Safety check: never block idle task
         if task_id.is_idle() {
             return Err(ScheduleError::InvalidTaskState);
@@ -1963,6 +2025,45 @@ mod tests {
     #[test]
     fn test_host_interrupt_stub_reports_masked() {
         assert!(!crate::arch::interrupts_enabled());
+    }
+
+    /// `on_voluntary_yield` halts when `preemption_held()` says the caller
+    /// holds a plain spinlock, in every build. The host stub must report
+    /// none held, or every host test that yields would halt.
+    #[test]
+    fn test_host_preemption_stub_reports_not_held() {
+        assert!(!crate::preemption_held());
+    }
+
+    /// A hold over a CPU with no scheduler installed blocks nothing and
+    /// says so: `SYS_RECV_MSG` reads this answer as "do not yield".
+    #[test]
+    fn test_blocking_hold_without_a_scheduler_says_so() {
+        let lock: crate::IrqSpinlock<Option<Box<Scheduler>>> = crate::IrqSpinlock::new(None);
+        let mut hold = BlockingHold { guard: lock.lock() };
+        assert_eq!(
+            hold.block_task(TaskId::IDLE, BlockReason::IoWait(1)),
+            Err(ScheduleError::NoScheduler)
+        );
+    }
+
+    #[test]
+    fn test_blocking_hold_blocks_on_the_scheduler_it_holds() {
+        let mut sched = Scheduler::new_boxed();
+        sched.init(test_idle_stack()).unwrap();
+        let tid = create_admitted(&mut sched, 1, 0x1000, 0x2000, Priority::NORMAL);
+        let lock = crate::IrqSpinlock::new(Some(sched));
+        let mut hold = BlockingHold { guard: lock.lock() };
+        assert_eq!(hold.block_task(tid, BlockReason::IoWait(1)), Ok(()));
+        // The idle task stays refused through the hold, as under it.
+        assert_eq!(
+            hold.block_task(TaskId::IDLE, BlockReason::IoWait(1)),
+            Err(ScheduleError::InvalidTaskState)
+        );
+        drop(hold);
+        let guard = lock.lock();
+        let state = guard.as_ref().unwrap().get_task_pub(tid).unwrap().state();
+        assert_eq!(state, TaskState::Blocked(BlockReason::IoWait(1)));
     }
 
     #[test]

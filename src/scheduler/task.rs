@@ -657,6 +657,10 @@ pub enum ScheduleError {
     /// running may hold a per-CPU value on its stack, so migration refuses
     /// it (ADR-001 § Task Migration). A caller may try again later.
     PreemptedInKernel,
+    /// The calling CPU has no scheduler installed (boot, before its
+    /// `Scheduler::init`), so there is no task to block. Returned by
+    /// `BlockingHold::block_task`.
+    NoScheduler,
 }
 
 impl fmt::Display for ScheduleError {
@@ -669,6 +673,7 @@ impl fmt::Display for ScheduleError {
             ScheduleError::SlotOccupied => write!(f, "Task slot already occupied"),
             ScheduleError::StillOnCpu => write!(f, "Task's kernel stack may still be in use by its CPU"),
             ScheduleError::PreemptedInKernel => write!(f, "Task was preempted in kernel mode and has not returned to user mode"),
+            ScheduleError::NoScheduler => write!(f, "No scheduler installed on this CPU"),
         }
     }
 }
