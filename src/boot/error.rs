@@ -89,6 +89,25 @@ pub enum BootError {
     /// Site: `arch::x86_64::gdt::allocate_ist_stacks`.
     IstStackCpuOutOfRange,
 
+    // ── Per-CPU idle stacks, ADR-001 § Task Migration ──
+
+    /// The kernel heap could not supply a CPU's idle stack. The BSP
+    /// allocates every CPU's, its own before `Scheduler::init` and each
+    /// AP's before waking it, so the failure surfaces here and never on
+    /// an AP.
+    /// Site: `allocate_idle_stack` in `src/microkernel/main.rs`.
+    IdleStackAllocFailed,
+
+    /// A CPU index at or past `MAX_CPUS` asked for an idle stack.
+    /// Site: `allocate_idle_stack` in `src/microkernel/main.rs`.
+    IdleStackCpuOutOfRange,
+
+    /// Before its first interrupt enable, the boot CPU's stack pointer is
+    /// not in the idle stack its scheduler recorded: it switched to a
+    /// different stack than its scheduler was given, or none.
+    /// Site: the BSP's idle-stack check in `src/microkernel/main.rs`.
+    IdleStackMismatch,
+
     // ── Control registers, ADR-040 § 6 ──
 
     /// The boot CPU's CR4 as found has PAE clear.
@@ -217,6 +236,12 @@ pub fn boot_failed(err: BootError) -> ! {
             "no frames for a CPU's emergency (IST) stack",
         BootError::IstStackCpuOutOfRange =>
             "CPU index out of range for emergency (IST) stacks",
+        BootError::IdleStackAllocFailed =>
+            "the kernel heap could not supply a CPU's idle stack",
+        BootError::IdleStackCpuOutOfRange =>
+            "CPU index out of range for idle stacks",
+        BootError::IdleStackMismatch =>
+            "boot CPU is not on the idle stack its scheduler recorded",
         BootError::Cr4PaeClear =>
             "CR4 as found has PAE clear",
         BootError::Cr4La57Set =>
@@ -276,6 +301,9 @@ mod tests {
             BootError::GicRedistributorUnmapped,
             BootError::IstStackAllocFailed,
             BootError::IstStackCpuOutOfRange,
+            BootError::IdleStackAllocFailed,
+            BootError::IdleStackCpuOutOfRange,
+            BootError::IdleStackMismatch,
             BootError::Cr4PaeClear,
             BootError::Cr4La57Set,
             BootError::Cr4PcideSet,
@@ -320,6 +348,9 @@ mod tests {
             BootError::GicRedistributorUnmapped,
             BootError::IstStackAllocFailed,
             BootError::IstStackCpuOutOfRange,
+            BootError::IdleStackAllocFailed,
+            BootError::IdleStackCpuOutOfRange,
+            BootError::IdleStackMismatch,
             BootError::Cr4PaeClear,
             BootError::Cr4La57Set,
             BootError::Cr4PcideSet,

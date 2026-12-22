@@ -380,6 +380,60 @@ impl fmt::Display for BlockReason {
     }
 }
 
+/// A kernel stack, by its bounds: one `KERNEL_STACK_SIZE` kernel-heap
+/// allocation, `base .. top`.
+///
+/// Every stack the scheduler records is one of these, each CPU's idle
+/// task's included (ADR-001 § Task Migration): there is one source, so the
+/// bounds are always `top - KERNEL_STACK_SIZE .. top`, the layout
+/// `loader::allocate_kernel_stack` allocates and `reaper::free_kernel_stack`
+/// frees.
+///
+/// # Invariants (for formal verification)
+///
+/// - `base < top`, `top - base == KERNEL_STACK_SIZE`, `top % 16 == 0`,
+///   `base != 0`. The fields are private and [`KernelStack::from_top`] is
+///   the only constructor, so no value breaks them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelStack {
+    base: u64,
+    top: u64,
+}
+
+impl KernelStack {
+    /// The stack whose allocation ends at `top`.
+    ///
+    /// `None` when no `KERNEL_STACK_SIZE` allocation aligned to 16 bytes
+    /// could end there: `top` unaligned, or `top - KERNEL_STACK_SIZE`
+    /// underflowing or reaching address 0.
+    pub fn from_top(top: u64) -> Option<Self> {
+        if !top.is_multiple_of(16) {
+            return None;
+        }
+        let base = top.checked_sub(crate::loader::KERNEL_STACK_SIZE as u64)?;
+        if base == 0 {
+            return None;
+        }
+        Some(KernelStack { base, top })
+    }
+
+    /// Lowest address of the stack (the allocation's start).
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// One past the highest address of the stack (the allocation's end),
+    /// where an empty stack's pointer sits.
+    pub fn top(&self) -> u64 {
+        self.top
+    }
+
+    /// Whether `addr` lies in the stack: `base <= addr < top`.
+    pub fn contains(&self, addr: u64) -> bool {
+        self.base <= addr && addr < self.top
+    }
+}
+
 /// Task metadata and state.
 ///
 /// # Invariants (for formal verification)
@@ -388,7 +442,9 @@ impl fmt::Display for BlockReason {
 /// - A task has a block reason exactly when it is Blocked: the reason is
 ///   the payload of `TaskState::Blocked`, not a separate field.
 /// - `in_ready_queue == true` iff the task's ID is present in a scheduler VecDeque.
-/// - `kernel_stack_top == 0` only for the idle task (uses boot stack).
+/// - `kernel_stack_top` is the top of a [`KernelStack`] for every task the
+///   kernel runs, each CPU's idle task included (its idle stack). Only
+///   host-test fixtures built with `Task::new` carry 0.
 /// - `page_table_root == 0` means the task uses the kernel page table (no per-process table).
 /// - `saved_sp == 0` means the task is currently executing (no saved context).
 /// - `saved_sp != 0` points to a valid `SavedContext` on this task's kernel stack.
@@ -415,7 +471,8 @@ pub struct Task {
     /// stack: where the next switch onto the task resumes. 0 = the task is
     /// currently running (no saved state yet).
     pub saved_sp: u64,
-    /// Top of allocated kernel stack (0 = boot stack / not heap-allocated)
+    /// Top of the task's kernel stack, a [`KernelStack`] (0 only in
+    /// host-test fixtures built with `Task::new`).
     pub kernel_stack_top: u64,
     /// Owning process. None = kernel task.
     pub process_id: Option<ProcessId>,
@@ -453,9 +510,11 @@ pub struct Task {
 }
 
 impl Task {
-    /// Create a task record with no saved context: the idle task, which is
-    /// already running when its scheduler is initialised, and test
-    /// fixtures. `saved_sp` is 0 until the first switch away from it.
+    /// Create a task record with no saved context and no kernel stack
+    /// (`kernel_stack_top == 0`). **Test-only fixture**: every task the
+    /// kernel runs has a [`KernelStack`] and is built with
+    /// [`Task::new_with_stack`], each CPU's idle task included.
+    #[cfg(test)]
     pub fn new(id: TaskId, priority: Priority) -> Self {
         Task {
             id,

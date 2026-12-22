@@ -186,8 +186,11 @@ pub fn reap_process(
                     .transition_to(crate::scheduler::TaskState::Terminated)
                     .is_ok();
                 task.exit_code = code as u32;
-                // kernel_stack_top is 0 for the idle task (boot stack);
-                // user tasks carry a heap-allocated stack to free.
+                // Every task carries a heap-allocated kernel stack to free;
+                // 0 marks "nothing to free" for a call that did not win.
+                // The idle task's stack (its CPU's idle stack) is never
+                // freed: the idle task never exits, and the enqueue below
+                // refuses it anyway.
                 let kstack = if won { task.kernel_stack_top } else { 0 };
                 (task.parent_task, kstack, won)
             } else {

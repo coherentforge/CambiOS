@@ -14,7 +14,7 @@ use crate::ipc::ProcessId;
 use crate::memory::frame_allocator::{FrameAllocator, PAGE_SIZE};
 use crate::memory::paging;
 use crate::process::ProcessTable;
-use crate::scheduler::{Priority, Scheduler, TaskId};
+use crate::scheduler::{KernelStack, Priority, Scheduler, TaskId};
 use elf::{ElfBinary, ElfError, SegmentLoad};
 
 extern crate alloc;
@@ -46,6 +46,23 @@ use alloc::alloc::{alloc, Layout};
 /// when freeing a terminated task's stack (ADR-034 Phase A) — the deferred
 /// free must use the same size this allocation used.
 pub const KERNEL_STACK_SIZE: usize = 32 * 1024;
+
+/// Allocate one kernel stack: `KERNEL_STACK_SIZE` bytes of kernel heap,
+/// 16-byte aligned. Every stack the scheduler records comes from here, a
+/// task's and each CPU's idle stack alike, in the layout
+/// `reaper::free_kernel_stack` frees. `None` when the heap cannot supply it.
+pub fn allocate_kernel_stack() -> Option<KernelStack> {
+    let layout = Layout::from_size_align(KERNEL_STACK_SIZE, 16).ok()?;
+    // SAFETY: `layout` has a non-zero size (KERNEL_STACK_SIZE) and a
+    // power-of-two alignment, all that `alloc` requires.
+    let base = unsafe { alloc(layout) };
+    if base.is_null() {
+        return None;
+    }
+    // A non-null, 16-aligned base always yields a stack; were it not to,
+    // the allocation would leak, never panic.
+    KernelStack::from_top(base as u64 + KERNEL_STACK_SIZE as u64)
+}
 
 /// SCAFFOLDING: default user stack 16 pages (64 KiB).
 /// Why: conservative default that fits all current services.
@@ -840,19 +857,14 @@ fn map_user_image(
 /// the top, so the first switch to the task returns to `entry_point` in
 /// user mode on the default user stack.
 ///
-/// Returns `(kernel_stack_top, saved_context_address)`. The block is
-/// freed by `reaper::free_kernel_stack(kernel_stack_top)`.
+/// Returns `(kernel_stack_top, saved_context_address)`. The block comes
+/// from [`allocate_kernel_stack`], the one allocator of kernel stacks
+/// (the idle stacks are allocated through it too), and is freed by
+/// `reaper::free_kernel_stack(kernel_stack_top)`.
 fn alloc_kernel_stack(entry_point: u64) -> Result<(u64, u64), LoaderError> {
-    // --- Allocate kernel stack + SavedContext ---
-    let kstack_layout = Layout::from_size_align(KERNEL_STACK_SIZE, 16)
-        .map_err(|_| LoaderError::KernelStackAllocationFailed)?;
-
-    // SAFETY: Layout is valid (KERNEL_STACK_SIZE=32768, align=16).
-    let kstack_base = unsafe { alloc(kstack_layout) };
-    if kstack_base.is_null() {
-        return Err(LoaderError::KernelStackAllocationFailed);
-    }
-    let kstack_top = kstack_base as u64 + KERNEL_STACK_SIZE as u64;
+    let kstack_top = allocate_kernel_stack()
+        .ok_or(LoaderError::KernelStackAllocationFailed)?
+        .top();
 
     // Set up SavedContext at the top of the kernel stack.
     // On AArch64, the timer ISR stub uses a 288-byte frame (272-byte SavedContext

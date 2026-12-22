@@ -166,6 +166,68 @@ pub fn irq_save_disable() -> usize {
 #[inline]
 pub fn irq_restore(_token: usize) {}
 
+/// Move this CPU onto the stack that ends at `top` and call `entry(arg)`
+/// there. Never returns.
+///
+/// Masks IRQs first, so no exception is taken on a half-switched stack.
+/// Leaves the CPU on SP_EL1 (SPSel = 1) with SP_EL1 = `top`, so each
+/// exception frame lands below the running code's frames
+/// ([`halt_unless_on_sp_el1`]). x29 is zeroed so a frame-record walk
+/// stops there; `entry` is entered with `blr`, so if it returns the CPU
+/// halts. Each CPU's boot context moves onto its idle stack this way
+/// before its first interrupt enable (ADR-001 § Task Migration).
+///
+/// # Safety
+/// - `top` is the 16-byte-aligned top of mapped kernel memory that is not
+///   freed while this CPU runs on it.
+/// - Nothing on the stack this CPU runs on now is used after the call:
+///   `arg` is a value, or points into static or heap memory, never into
+///   the current stack, and `entry` reads nothing else from it.
+#[cfg(target_os = "none")]
+pub unsafe fn run_on_stack(top: u64, entry: extern "C" fn(u64) -> !, arg: u64) -> ! {
+    // SAFETY: by the caller's contract `top` is the 16-aligned top of
+    // mapped memory this CPU may run on, and nothing on the stack it
+    // leaves is used again, so abandoning that stack is sound. IRQs are
+    // masked first, so no exception enters while SPSel and SP change.
+    // `msr spsel, #1` then `mov sp` writes SP_EL1 (`msr sp_el1` is not
+    // available at EL1). x29 is not an operand; it is written only because
+    // control never returns to code that relies on it.
+    unsafe {
+        core::arch::asm!(
+            "msr daifset, #2",
+            "msr spsel, #1",
+            "mov sp, {top}",
+            "mov x29, xzr",
+            "blr {entry}",
+            "2:",
+            "msr daifset, #0xf",
+            "wfi",
+            "b 2b",
+            top = in(reg) top,
+            entry = in(reg) entry,
+            in("x0") arg,
+            options(noreturn),
+        );
+    }
+}
+
+/// The stack pointer this code runs on (`sp`: SP_EL1 once on the idle
+/// stack).
+#[cfg(target_os = "none")]
+#[inline(always)]
+pub fn current_stack_pointer() -> u64 {
+    let sp: u64;
+    // SAFETY: a pure read of sp; no memory operand, NZCV untouched.
+    unsafe {
+        core::arch::asm!(
+            "mov {}, sp",
+            out(reg) sp,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    sp
+}
+
 /// Enable FP/Advanced-SIMD at EL0 and EL1 on the calling CPU and keep
 /// SVE and SME off: CPACR_EL1.FPEN = 0b11, ZEN = 0b00, SMEN = 0b00,
 /// written explicitly (ARM DDI 0487 D17.2.30; ADR-041 § 4).
@@ -964,12 +1026,13 @@ fn timer_tick(current_sp: u64) -> u64 {
         // general-purpose registers (the stub restores those after we
         // return). Interrupts are masked: this is the IRQ handler.
         fpsimd::fp_switch_in(hint.task_slot);
-        // Recorded for every switch, 0 included (the idle task, whose
-        // frames are never EL0): a stale top from the previous task would
-        // let the EL0-return frame check pass on that task's frame.
+        // Recorded for every switch, a switch to the idle task included
+        // (its top is its CPU's idle stack, and its frames are never EL0):
+        // a stale top from the previous task would let the EL0-return
+        // frame check pass on that task's frame.
         // SAFETY: Called from IRQ handler at EL1 with interrupts masked.
-        // hint.kernel_stack_top is the top of the next task's kernel stack
-        // (0 for idle); set_kernel_stack only records it in PerCpu.
+        // hint.kernel_stack_top is the top of the next task's kernel
+        // stack; set_kernel_stack only records it in PerCpu.
         unsafe { gdt::set_kernel_stack(hint.kernel_stack_top); }
         if hint.page_table_root != 0 {
             let current_ttbr0: u64;

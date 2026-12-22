@@ -54,8 +54,9 @@ pub struct ReclaimItem {
     /// task) and there is nothing to free.
     pub root_phys: u64,
     /// Top (highest address) of the task's heap-allocated kernel stack, as
-    /// stored in `Task::kernel_stack_top`. `0` means the task ran on the boot
-    /// stack (the idle task) and there is nothing to free.
+    /// stored in `Task::kernel_stack_top`. `0` means there is nothing to
+    /// free (`reap_process` lost the Running -> Terminated transition). No
+    /// item names an idle task, so no CPU's idle stack is ever freed.
     pub kstack_top: u64,
     /// The terminated task whose scheduler slot is to be reclaimed (ADR-034
     /// Phase B). Carries the full `(slot, generation)` so the reaper frees the
@@ -362,8 +363,9 @@ fn drain_one() -> bool {
 
 /// Free a heap-allocated kernel stack given its top address.
 ///
-/// The stack was allocated by `loader::build_process` via the global
-/// allocator with `Layout::from_size_align(KERNEL_STACK_SIZE, 16)`, and
+/// The stack was allocated by `loader::allocate_kernel_stack` (from
+/// `loader::build_process`) via the global allocator with
+/// `Layout::from_size_align(KERNEL_STACK_SIZE, 16)`, and
 /// `kernel_stack_top == base + KERNEL_STACK_SIZE`, so the base pointer handed
 /// back to `dealloc` is exactly `kstack_top - KERNEL_STACK_SIZE`.
 ///
@@ -379,6 +381,7 @@ pub(crate) fn free_kernel_stack(kstack_top: u64) {
     // skip the free on the impossible error (a bounded leak, not a panic).
     if let Ok(layout) = Layout::from_size_align(crate::loader::KERNEL_STACK_SIZE, 16) {
         // SAFETY: `base` is the exact pointer `alloc(layout)` returned in
+        // `loader::allocate_kernel_stack` for this task, from
         // `loader::build_process` (kstack_top = base + KERNEL_STACK_SIZE,
         // same layout). No CPU's RSP/SP is within the region and no live
         // reference remains, by one of three routes. Built, never placed:
