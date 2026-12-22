@@ -3,15 +3,18 @@
 
 # CambiOS CI — Tier C: QEMU boot smoke.
 #
-# Boots the kernel headless under QEMU and asserts it reaches the shell. This
-# catches the one regression class the Tier A build gate and Tier B proofs
-# cannot: a kernel that compiles + proves clean but triple-faults or hangs at
-# boot. `make run-quiet` builds the ISO (kernel + signed user modules), creates
-# the virtio-blk backing image, boots qemu-system-x86_64, and streams serial
-# through tools/qemu-run-quiet.py, which exits 0 (shell sentinel seen) / 1
-# (panic/exception) / 2 (hang or timeout).
+# Boots the kernel headless under QEMU on each architecture and asserts it
+# reaches the shell. This catches the one regression class the Tier A build
+# gate and Tier B proofs cannot: a kernel that compiles + proves clean but
+# triple-faults or hangs at boot. `make run-quiet` builds the ISO (kernel +
+# signed user modules), creates the virtio-blk backing image, boots
+# qemu-system-x86_64, and streams serial through tools/qemu-run-quiet.py,
+# which exits 0 (shell sentinel seen) / 1 (panic/exception) / 2 (hang or
+# timeout). `make run-quiet-aarch64` and `make run-quiet-riscv64` are the same
+# check on the machines `make run-aarch64` and `make run-riscv64` boot; the
+# lines each one requires are beside its Makefile target.
 #
-# Nightly cadence (not per-push): a full ISO build + TCG boot is the slowest
+# Nightly cadence (not per-push): a full image build + TCG boot is the slowest
 # job in CI, and A+B already gate every push. workflow_dispatch is enabled so a
 # run can be triggered on demand (e.g. to validate a change to the boot path).
 #
@@ -24,6 +27,14 @@
 #     committed, so each run's kernel trusts only that run's key.
 #   * x86_64 run-quiet boots via SeaBIOS + the BIOS-CD ISO, so no UEFI firmware
 #     is needed (the /opt/homebrew edk2 lookup is only in the run-uefi path).
+#   * aarch64 boots Limine from UEFI firmware. The Ubuntu QEMU packages carry
+#     none, so the job installs `qemu-efi-aarch64`, whose image the Makefile's
+#     EFI_FW_AARCH64 lookup finds; the run targets stop before the build
+#     when it finds nothing.
+#   * riscv64 boots through OpenSBI (`-bios default`), which the `opensbi`
+#     package supplies. Ubuntu moved qemu-system-riscv64 out of
+#     `qemu-system-misc` into `qemu-system-riscv`; the job installs whichever
+#     the runner's release has.
 #
 # The KVM job (`x86_64-kvm`) boots the same image under the runner's hardware
 # virtualization. It exists because x86_64 faults in ring 0 under KVM on the
@@ -34,12 +45,6 @@
 # Why: until the cause of issue #82 is found, a red KVM boot every night would
 # say nothing the issue does not.
 # Revisit when: a dispatch of this job passes every boot on `main`.
-#
-# riscv64 and aarch64 boot-smoke jobs are the planned follow-ups (host-triple
-# detection already covers their mkinitrd/sign-elf builds; riscv adds an
-# initrd + the qemu-run-quiet wrapper, aarch64 adds an OS-conditional firmware
-# path + mtools). x86_64 lands first to validate the pipeline before aarch64's
-# TCG-vs-hvf boot-speed unknown.
 
 name: Boot smoke (QEMU)
 
@@ -106,6 +111,62 @@ jobs:
         run: >
           make run-quiet TIMEOUT=180 QEMU_CPU_X86=qemu64
           EXTRA_REQUIRES="--require 'CR0/CR4 owned \(SMEP false, SMAP false, UMIP false'"
+
+  aarch64:
+    name: boot-smoke (aarch64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install QEMU + boot-media tooling
+        # mtools builds the FAT image; qemu-efi-aarch64 is the UEFI firmware.
+        # libpcsclite-dev: see the x86_64 job.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-arm qemu-efi-aarch64 mtools build-essential libpcsclite-dev
+          qemu-system-aarch64 --version | head -1
+      - name: Install pinned toolchain + bare-metal targets (rust-toolchain.toml)
+        # Two triples: the kernel is soft-float, the user crates are not
+        # (ADR-041 § 1).
+        run: |
+          rustup show
+          rustup target add aarch64-unknown-none-softfloat aarch64-unknown-none
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: boot-smoke-aarch64
+      - name: Boot to shell under QEMU (headless, signed with this run's key)
+        # No GPU on this machine: the required lines (Makefile,
+        # RUN_QUIET_REQUIRES_AARCH64) include the compositor pairing with a
+        # scanout driver that has no display.
+        run: make run-quiet-aarch64 TIMEOUT=180
+
+  riscv64:
+    name: boot-smoke (riscv64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install QEMU + OpenSBI
+        # libpcsclite-dev: see the x86_64 job.
+        run: |
+          sudo apt-get update
+          qemu_riscv=qemu-system-misc
+          if apt-cache show qemu-system-riscv >/dev/null 2>&1; then
+            qemu_riscv=qemu-system-riscv
+          fi
+          sudo apt-get install -y --no-install-recommends \
+            "$qemu_riscv" opensbi build-essential libpcsclite-dev
+          qemu-system-riscv64 --version | head -1
+      - name: Install pinned toolchain + bare-metal target (rust-toolchain.toml)
+        run: |
+          rustup show
+          rustup target add riscv64gc-unknown-none-elf
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: boot-smoke-riscv64
+      - name: Boot to shell under QEMU (headless, signed with this run's key)
+        run: make run-quiet-riscv64 TIMEOUT=180
 
   x86_64-kvm:
     name: boot-smoke (x86_64, KVM)

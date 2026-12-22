@@ -283,7 +283,7 @@ else
   $(error SIGN_MODE=$(SIGN_MODE): the signing modes are software (the default) and yubikey)
 endif
 
-.PHONY: manifest-profile all kernel iso run run-gui run-uefi test clean distclean symbols img-x86 run-img-x86 img-usb run-img-usb usb verify-usb disk-img kernel-aarch64 img-aarch64 run-aarch64 run-aarch64-gui kernel-riscv64 img-riscv64 run-riscv64 check-all check-stable check-x86 check-clippy check-clippy-x86 check-rustdoc check-adrs new-adr check-doc-refs update-doc-refs-baseline check-lists check-env check-elf-link check-dco install-hooks audit-taxonomy check-audit-taxonomy check-index-isolation check-deferrals update-deferrals-baseline check-fail-open update-fail-open-baseline check-sched-entries claude-preflight claude-rm sync-site sync-site-check user-elf user-elf-aarch64 sign-tool manifest manifest-headless manifest-aarch64 manifest-riscv64 mkinitrd gen-bootstrap-key format-volume bake-font bootstrap-key check-tracked-keys key-store-service-dev-piv iso-dev-piv run-quiet-dev-piv run-regress
+.PHONY: manifest-profile all kernel iso run run-gui run-uefi test clean distclean symbols img-x86 run-img-x86 img-usb run-img-usb usb verify-usb disk-img kernel-aarch64 img-aarch64 run-aarch64 run-quiet-aarch64 run-aarch64-gui kernel-riscv64 img-riscv64 run-riscv64 run-quiet-riscv64 check-all check-stable check-x86 check-clippy check-clippy-x86 check-rustdoc check-adrs new-adr check-doc-refs update-doc-refs-baseline check-lists check-env check-elf-link check-dco install-hooks audit-taxonomy check-audit-taxonomy check-index-isolation check-deferrals update-deferrals-baseline check-fail-open update-fail-open-baseline check-sched-entries claude-preflight claude-rm sync-site sync-site-check user-elf user-elf-aarch64 sign-tool manifest manifest-headless manifest-aarch64 manifest-riscv64 mkinitrd gen-bootstrap-key format-volume bake-font bootstrap-key check-tracked-keys key-store-service-dev-piv iso-dev-piv run-quiet-dev-piv run-regress
 
 all: iso
 
@@ -1400,8 +1400,7 @@ img-aarch64: kernel-aarch64 init-aarch64 manifest-aarch64 $(addsuffix $(SUFFIX_a
 # settles and the shell comes up on the serial console. This is the
 # no-display machine, kept deliberately — `run-aarch64-gui` attaches
 # the GPU.
-run-aarch64: img-aarch64
-	qemu-system-aarch64 \
+QEMU_ARGS_AARCH64 = \
 		-machine virt,gic-version=3 \
 		-cpu cortex-a72 \
 		-smp 2 \
@@ -1414,12 +1413,44 @@ run-aarch64: img-aarch64
 		-bios $(EFI_FW_AARCH64) \
 		-drive file=$(IMG_AARCH64),format=raw
 
+# First prerequisite of the aarch64 run targets, so a machine with no
+# firmware stops here and not after the build: with EFI_FW_AARCH64 empty,
+# `-bios` takes the next flag as its file and QEMU's error names that.
+.PHONY: efi-fw-aarch64
+efi-fw-aarch64:
+	@test -n "$(EFI_FW_AARCH64)" && test -r "$(EFI_FW_AARCH64)" || { \
+		echo "ERROR: no aarch64 UEFI firmware (EFI_FW_AARCH64='$(EFI_FW_AARCH64)'). Install QEMU's edk2 image or the qemu-efi-aarch64 package, or set EFI_FW_AARCH64; 'make check-env' prints what the lookup finds."; \
+		exit 1; }
+
+run-aarch64: efi-fw-aarch64 img-aarch64
+	qemu-system-aarch64 $(QEMU_ARGS_AARCH64)
+
+# `run-aarch64` under tools/qemu-run-quiet.py (exit codes: `run-quiet`,
+# above), the boot CI's aarch64 job runs. Both recipes take the machine from
+# QEMU_ARGS_AARCH64, so the boot that is checked is the boot a developer
+# runs. Beyond the wave settling with nothing failed, the run must show the
+# compositor paired with a scanout driver that has no display, and the
+# driver joining the rendering-limb cluster: this machine has no GPU on
+# purpose, and no other automated boot takes the zero-display path
+# (ADR-014 § Fallback rules). The `[sched]` line is x86_64-only, so the
+# policy counters CI requires of x86_64 cannot be required here.
+RUN_QUIET_REQUIRES_AARCH64 ?= --require 'boot wave settled: [0-9]+ ready, 0 spawn-failed, 0 dep-failed' \
+	--require 'COMPOSITOR\] paired with scanout-driver; headless until a display connects' \
+	--require '\[ClusterJoin\] pid=[0-9]+ cluster=0x[0-9a-f]+ role=Scanout'
+
+run-quiet-aarch64: efi-fw-aarch64 img-aarch64
+	python3 tools/qemu-run-quiet.py \
+		$(if $(TIMEOUT),--timeout $(TIMEOUT),) \
+		$(if $(SUCCESS),--success "$(SUCCESS)",) \
+		$(RUN_QUIET_REQUIRES_AARCH64) $(EXTRA_REQUIRES) \
+		-- qemu-system-aarch64 $(QEMU_ARGS_AARCH64)
+
 # GUI-on-aarch64 run: attaches virtio-gpu-pci as the scanout carrier and
 # virtio-keyboard-pci as an input carrier. The kernel's ECAM enumerator
 # (src/pci/mod.rs `mod ecam`) discovers both; scanout-virtio-gpu +
 # virtio-input + compositor + worm bind through them. The window
 # backend is QEMU_GUI_DISPLAY (see the host-triples block at the top).
-run-aarch64-gui: img-aarch64
+run-aarch64-gui: efi-fw-aarch64 img-aarch64
 	qemu-system-aarch64 \
 		-machine virt,gic-version=3 \
 		-cpu cortex-a72 \
@@ -1485,8 +1516,7 @@ img-riscv64: init-riscv64 manifest-riscv64 $(addsuffix $(SUFFIX_riscv64),$(STAGE
 
 # Boot the RISC-V kernel in QEMU virt under OpenSBI, with the R-6
 # signed boot modules delivered through -initrd.
-run-riscv64: kernel-riscv64 img-riscv64
-	qemu-system-riscv64 \
+QEMU_ARGS_RISCV64 = \
 		-machine virt \
 		-cpu rv64 \
 		-smp 2 \
@@ -1499,6 +1529,23 @@ run-riscv64: kernel-riscv64 img-riscv64
 		-bios default \
 		-kernel $(KERNEL_RISCV64) \
 		-initrd $(INITRD_RISCV64)
+
+run-riscv64: kernel-riscv64 img-riscv64
+	qemu-system-riscv64 $(QEMU_ARGS_RISCV64)
+
+# `run-riscv64` under tools/qemu-run-quiet.py (exit codes: `run-quiet`,
+# above), the boot CI's riscv64 job runs; the machine is QEMU_ARGS_RISCV64
+# in both recipes. The display stack is not in the initrd
+# (UNSTAGED_riscv64), so the wave settling with nothing failed is the one
+# required line; the `[sched]` line is x86_64-only.
+RUN_QUIET_REQUIRES_RISCV64 ?= --require 'boot wave settled: [0-9]+ ready, 0 spawn-failed, 0 dep-failed'
+
+run-quiet-riscv64: kernel-riscv64 img-riscv64
+	python3 tools/qemu-run-quiet.py \
+		$(if $(TIMEOUT),--timeout $(TIMEOUT),) \
+		$(if $(SUCCESS),--success "$(SUCCESS)",) \
+		$(RUN_QUIET_REQUIRES_RISCV64) $(EXTRA_REQUIRES) \
+		-- qemu-system-riscv64 $(QEMU_ARGS_RISCV64)
 
 # ---------------------------------------------------------------------------
 # Tri-architecture regression gate. Any commit that breaks any arch is

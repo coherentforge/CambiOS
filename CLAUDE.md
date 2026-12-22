@@ -277,6 +277,8 @@ make run-quiet                   # x86_64 via tools/qemu-run-quiet.py. Exit 0 = 
 make run-regress                 # run-quiet with the `regress` manifest profile added: user/regression-probe reruns the reproductions of fixed kernel findings from ring 3 and must print `[REGRESS] done: N pass, 0 fail`, and the `[sched]` line must show reaper pending and high-water ≤ 1. Other arches: build their image with MANIFEST_PROFILES=default,regress.
 make run-aarch64                 # AArch64 (FAT image); serial-only, no GPU: the compositor runs headless (run-aarch64-gui attaches one)
 make run-riscv64                 # RISC-V (OpenSBI)
+make run-quiet-aarch64           # run-aarch64 under tools/qemu-run-quiet.py, run-quiet's exit codes. Required lines: RUN_QUIET_REQUIRES_AARCH64 in the Makefile (they include the headless compositor pairing).
+make run-quiet-riscv64           # run-riscv64 the same way; RUN_QUIET_REQUIRES_RISCV64. The boot-smoke workflow runs all three quiet boots nightly.
 make iso                         # x86_64 ISO only
 make img-aarch64                 # AArch64 FAT image only
 make disk-img                    # 64 MiB raw backing for the block driver (idempotent; `make run` depends on it)

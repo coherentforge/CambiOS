@@ -21,7 +21,7 @@ make check-env        # what this machine has and lacks, and how to get it
 
 `make check-env` separates what the checks need (it fails if any of that is missing) from what building and booting images needs and what proofs and fuzzing need.
 
-Not proven on Linux: the QEMU (Quick Emulator) run targets that use UEFI firmware (`make run-aarch64`, `make run-uefi`, `make run-img-x86`), whose firmware lookup only knows where QEMU itself installs the images, and `make usb`, which calls a macOS disk tool. `make run-quiet` (x86_64, BIOS boot) runs on Linux nightly in CI (continuous integration).
+Not proven on Linux: the x86_64 QEMU (Quick Emulator) run targets that use UEFI firmware (`make run-uefi`, `make run-img-x86`), whose firmware lookup only knows where QEMU itself installs the images, and `make usb`, which calls a macOS disk tool. The quiet boots of all three architectures (`make run-quiet` for x86_64 from a BIOS boot, `make run-quiet-aarch64`, `make run-quiet-riscv64`) run on Linux nightly in CI (continuous integration).
 
 ## What checks a change
 
@@ -48,7 +48,7 @@ Never bypass a hook or signing (`--no-verify`, `--no-gpg-sign`). If a hook is wr
 
 ### On the pull request
 
-The workflows under [.github/workflows/](.github/workflows/) run on every pull request: the kernel build for three architectures, the kernel unit tests, clippy, the kernel's rustdoc build, the lints (including the sign-off on every commit the pull request adds), the user-crate builds and host tests, the fuzz-target build, and the Kani proof jobs (Kani is the model checker the proofs under `verification/` use). Every cargo command runs with `--locked`, so a `Cargo.lock` that no longer matches its `Cargo.toml` fails. Branch protection on `main` names the checks that must pass before a merge. A nightly job boots x86_64 under QEMU to the shell.
+The workflows under [.github/workflows/](.github/workflows/) run on every pull request: the kernel build for three architectures, the kernel unit tests, clippy, the kernel's rustdoc build, the lints (including the sign-off on every commit the pull request adds), the user-crate builds and host tests, the fuzz-target build, and the Kani proof jobs (Kani is the model checker the proofs under `verification/` use). Every cargo command runs with `--locked`, so a `Cargo.lock` that no longer matches its `Cargo.toml` fails. Branch protection on `main` names the checks that must pass before a merge. A nightly workflow boots each of the three architectures under QEMU to the shell.
 
 A pull request is judged by the checks as they stand on `main` when it is opened and updated. The history of the gates is the history of `.github/`, `.githooks/`, `tools/` and the `Makefile`.
 
