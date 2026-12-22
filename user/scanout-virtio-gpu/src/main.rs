@@ -592,7 +592,11 @@ fn handle_frame_ready(
     if let Err(e) = submit_nodata(&setup.transport, &mut setup.queue, setup.notify_off,
         &setup.cmd_buf, cmd_len, &setup.resp_buf)
     {
-        print_gpu_err(b"TRANSFER_TO_HOST_2D", e);
+        // A retired queue was reported once, by the command that
+        // retired it. Every later frame lands here; say nothing more.
+        if e != gpu::GpuError::QueueRetired {
+            print_gpu_err(b"TRANSFER_TO_HOST_2D", e);
+        }
         return;
     }
 
@@ -702,7 +706,11 @@ fn print_gpu_err(cmd: &[u8], e: gpu::GpuError) {
     sys::print(cmd);
     sys::print(b" failed: ");
     match e {
-        gpu::GpuError::Timeout => sys::print(b"timeout\r\n"),
+        gpu::GpuError::Timeout => sys::print(b"timeout; control queue retired\r\n"),
+        gpu::GpuError::StrayCompletion => {
+            sys::print(b"completion for a chain not posted; control queue retired\r\n")
+        }
+        gpu::GpuError::QueueRetired => sys::print(b"not sent, control queue retired\r\n"),
         gpu::GpuError::DeviceError { resp_type } => {
             sys::print(b"resp_type=");
             print_hex_raw(resp_type as u64);

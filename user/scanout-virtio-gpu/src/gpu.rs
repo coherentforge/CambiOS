@@ -192,8 +192,14 @@ pub fn build_resource_flush(
 /// Errors from a single command round-trip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuError {
-    /// Device never produced a used-ring entry within the yield budget.
+    /// The device produced no used-ring entry for the command within
+    /// `COMMAND_BUDGET_TICKS`. The control queue is retired with it.
     Timeout,
+    /// The device completed a chain other than the one posted. The
+    /// control queue is retired with it.
+    StrayCompletion,
+    /// Not posted: an earlier command retired the control queue.
+    QueueRetired,
     /// Response type was in the error range (0x1200..) or otherwise
     /// not the expected success type.
     DeviceError { resp_type: u32 },
@@ -201,15 +207,64 @@ pub enum GpuError {
 
 pub const VGPU_CONTROLQ: u16 = 0;
 
-/// SCAFFOLDING: poll iteration budget for a single command completion.
-/// Virtio-gpu handles commands synchronously in QEMU TCG (one tick),
-/// but the cost of overshooting is milliseconds of wasted yields, not
-/// correctness. 2000 yields @ 10ms/tick caps the wait at 20s which
-/// is enough to survive a QEMU pause/resume without spurious timeout.
-/// Replace when: a real-hardware backend shows a queue latency
-/// distribution where 2000 yields is either wasteful (lower bound) or
-/// insufficient (higher bound).
-pub const COMMAND_WAIT_BUDGET: u32 = 2000;
+/// TUNING: wall-clock budget for one control-queue command (posted,
+/// completed, response read), in scheduler ticks at 100 Hz: 3 s. QEMU
+/// answers a control command from its main loop, in microseconds to
+/// milliseconds when the host is idle and for as long as the host keeps
+/// that loop off a CPU when it is not. The budget is the block driver's
+/// (`REQUEST_BUDGET_TICKS` in `user/virtio-blk`) for the same reason: a
+/// host that has not run the device model for 3 s is not going to. It
+/// is below the 5 s the compositor allows a driver to pair
+/// (`SCANOUT_DRIVER_HANDSHAKE_TIMEOUT`, ADR-014). Measured in ticks,
+/// never in yields (`sys::Deadline`). Trades how long a hung device
+/// stalls the driver's message loop against tolerance for a loaded host.
+pub const COMMAND_BUDGET_TICKS: u64 = 300;
+
+/// Post one command chain and wait for the device to complete it.
+///
+/// The wait was 2000 yields, written down as 20 s. A yield with nothing
+/// else runnable returns in microseconds, so it was no particular
+/// length of time, and under KVM on a loaded host it was shorter than
+/// the device: 2 of 35 boots logged a command timeout (2026-12-21), one
+/// of them at `RESOURCE_ATTACH_BACKING`, which left the compositor
+/// without a display. The abandoned completion then sat in the used
+/// ring for the next command to pop as its own.
+///
+/// A command that is not completed in the budget, or a completion for a
+/// chain that was not the one posted, retires the queue: the response
+/// buffer is the one every command uses, so nothing posted afterwards
+/// could tell its answer from the late one (`ModernVirtQueue::abandon`).
+fn post_and_wait(
+    transport: &ModernTransport,
+    queue: &mut ModernVirtQueue,
+    notify_off: u16,
+    cmd: Segment,
+    resp: Segment,
+) -> Result<(), GpuError> {
+    let Some(head) = queue.submit_two(cmd, resp) else {
+        return Err(GpuError::QueueRetired);
+    };
+    transport.notify(VGPU_CONTROLQ, notify_off);
+
+    let mut deadline = sys::Deadline::for_ticks(COMMAND_BUDGET_TICKS);
+    loop {
+        if let Some(completed) = queue.poll_used() {
+            if completed != u32::from(head) {
+                // One chain is posted at a time, so this is not ours
+                // and ours is still out. Same position as a timeout.
+                queue.abandon();
+                return Err(GpuError::StrayCompletion);
+            }
+            return Ok(());
+        }
+        if !deadline.tick() {
+            break;
+        }
+        sys::yield_now();
+    }
+    queue.abandon();
+    Err(GpuError::Timeout)
+}
 
 /// Issue a command that expects a 24-byte no-data response. Returns
 /// `Ok(())` iff the response header's type is `VIRTIO_GPU_RESP_OK_NODATA`.
@@ -223,27 +278,23 @@ pub fn submit_nodata(
     cmd_len: u32,
     resp_buf: &DmaBuffer,
 ) -> Result<(), GpuError> {
-    queue.submit_two(
+    post_and_wait(
+        transport,
+        queue,
+        notify_off,
         Segment { paddr: cmd_buf.paddr, len: cmd_len, device_writable: false },
         Segment { paddr: resp_buf.paddr, len: CTRL_HDR_SIZE as u32, device_writable: true },
-    );
-    transport.notify(VGPU_CONTROLQ, notify_off);
+    )?;
 
-    for _ in 0..COMMAND_WAIT_BUDGET {
-        if queue.poll_used().is_some() {
-            // Inspect response header type.
-            let mut hdr = [0u8; CTRL_HDR_SIZE];
-            resp_buf.read(&mut hdr, CTRL_HDR_SIZE);
-            let resp_type = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-            if resp_type == VIRTIO_GPU_RESP_OK_NODATA {
-                return Ok(());
-            } else {
-                return Err(GpuError::DeviceError { resp_type });
-            }
-        }
-        sys::yield_now();
+    // Inspect response header type.
+    let mut hdr = [0u8; CTRL_HDR_SIZE];
+    resp_buf.read(&mut hdr, CTRL_HDR_SIZE);
+    let resp_type = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    if resp_type == VIRTIO_GPU_RESP_OK_NODATA {
+        Ok(())
+    } else {
+        Err(GpuError::DeviceError { resp_type })
     }
-    Err(GpuError::Timeout)
 }
 
 /// Issue GET_DISPLAY_INFO and copy the 408-byte response into `out`.
@@ -268,23 +319,19 @@ pub fn submit_get_display_info(
     build_get_display_info(&mut tmp);
     cmd_buf.write(&tmp);
 
-    queue.submit_two(
+    post_and_wait(
+        transport,
+        queue,
+        notify_off,
         Segment { paddr: cmd_buf.paddr, len: cmd_len, device_writable: false },
         Segment { paddr: resp_buf.paddr, len: RESP_SIZE as u32, device_writable: true },
-    );
-    transport.notify(VGPU_CONTROLQ, notify_off);
+    )?;
 
-    for _ in 0..COMMAND_WAIT_BUDGET {
-        if queue.poll_used().is_some() {
-            resp_buf.read(out, RESP_SIZE);
-            let resp_type = u32::from_le_bytes([out[0], out[1], out[2], out[3]]);
-            if resp_type == VIRTIO_GPU_RESP_OK_DISPLAY_INFO {
-                return Ok(());
-            } else {
-                return Err(GpuError::DeviceError { resp_type });
-            }
-        }
-        sys::yield_now();
+    resp_buf.read(out, RESP_SIZE);
+    let resp_type = u32::from_le_bytes([out[0], out[1], out[2], out[3]]);
+    if resp_type == VIRTIO_GPU_RESP_OK_DISPLAY_INFO {
+        Ok(())
+    } else {
+        Err(GpuError::DeviceError { resp_type })
     }
-    Err(GpuError::Timeout)
 }

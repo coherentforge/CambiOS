@@ -71,6 +71,17 @@ pub struct Segment {
     pub device_writable: bool,
 }
 
+/// Whether the queue may still be used.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueState {
+    /// Every chain posted so far has been completed and popped, or is
+    /// the one chain being waited for.
+    Live,
+    /// A posted chain was given up on (`ModernVirtQueue::abandon`).
+    /// Nothing is posted or popped again.
+    Abandoned,
+}
+
 pub struct ModernVirtQueue {
     base_vaddr: u64,
     base_paddr: u64,
@@ -78,6 +89,7 @@ pub struct ModernVirtQueue {
     avail_idx: u16,
     /// Last `used.idx` the driver has observed.
     last_used_idx: u16,
+    state: QueueState,
 }
 
 impl ModernVirtQueue {
@@ -99,6 +111,7 @@ impl ModernVirtQueue {
             base_paddr,
             avail_idx: 0,
             last_used_idx: 0,
+            state: QueueState::Live,
         })
     }
 
@@ -140,8 +153,12 @@ impl ModernVirtQueue {
     /// consumes two descriptors, so the effective queue depth is
     /// `QUEUE_SIZE / 2` chains in flight. The avail ring still has
     /// QUEUE_SIZE slots, indexed by `avail_idx % QUEUE_SIZE` per spec.
-    /// Returns the head descriptor index.
-    pub fn submit_two(&mut self, req: Segment, rsp: Segment) -> u16 {
+    /// Returns the head descriptor index, or `None` without touching
+    /// the rings if the queue has been abandoned.
+    pub fn submit_two(&mut self, req: Segment, rsp: Segment) -> Option<u16> {
+        if self.state == QueueState::Abandoned {
+            return None;
+        }
         // Pick a pair of free descriptor slots. Synchronous use: the
         // pair at offset `(avail_idx % (QUEUE_SIZE / 2)) * 2` in the
         // 16-entry descriptor table never overlaps itself within
@@ -192,12 +209,34 @@ impl ModernVirtQueue {
             let _ = self.avail_flags_ptr();
         }
 
-        head
+        Some(head)
     }
 
-    /// Poll the used ring for a completion. Returns `Some(used_len)`
-    /// when a new entry appears, `None` otherwise.
+    /// Stop using the queue because a posted chain will not be waited
+    /// for any longer.
+    ///
+    /// A chain the device has not completed is still the device's: it
+    /// may write the chain's response buffer at any later time, and its
+    /// used-ring entry arrives whenever it does. This driver posts every
+    /// command from one command buffer and one response buffer, so a
+    /// second command posted now would share them with the first, and
+    /// the first's late response and used-ring entry would be read as
+    /// the second's. The queue is dead from here: `submit_two` and
+    /// `poll_used` return `None`. The same rule as `VirtQueue::abandon`
+    /// in `user/virtio-blk`.
+    pub fn abandon(&mut self) {
+        self.state = QueueState::Abandoned;
+    }
+
+    /// Poll the used ring for a completion. Returns the used element's
+    /// id when a new entry appears: the head descriptor index of the
+    /// chain the device completed, for the caller to compare with what
+    /// `submit_two` returned. `None` otherwise, and always `None` once
+    /// the queue has been abandoned.
     pub fn poll_used(&mut self) -> Option<u32> {
+        if self.state == QueueState::Abandoned {
+            return None;
+        }
         // SAFETY: used_idx is the 2-byte field at USED_OFFSET + 2.
         let device_idx = unsafe { core::ptr::read_volatile(self.used_idx_ptr()) };
         if device_idx == self.last_used_idx {
@@ -208,7 +247,7 @@ impl ModernVirtQueue {
         // keeps the read inside the allocated 512-byte used region.
         let elem = unsafe { core::ptr::read_volatile(self.used_ring_ptr().add(slot)) };
         self.last_used_idx = self.last_used_idx.wrapping_add(1);
-        Some(elem.len)
+        Some(elem.id)
     }
 }
 
