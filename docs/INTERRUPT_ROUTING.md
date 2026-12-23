@@ -150,7 +150,7 @@ handle_wait_irq() in syscalls/dispatcher.rs
    INTERRUPT_ROUTER.lock() → register(irq, task_id, priority=128)
     |
     v
-3. Pin task to current CPU (task.pinned = true)
+3. Pin task to current CPU (task.affinity = CpuAffinity::Pinned)
     |
     v
 4. Re-route I/O APIC entry to this CPU
@@ -158,7 +158,8 @@ handle_wait_irq() in syscalls/dispatcher.rs
     |
     v
 5. Block calling task
-   local_scheduler().lock() → block_task(task_id, BlockReason::IoWait(irq))
+   mask interrupts → scheduler::lock_local_to_block() → hold.block_task(task_id, BlockReason::IoWait(irq))
+   → yield_save_and_switch()
     |
     v
 Task transitions: Running → Blocked(IoWait(irq))
@@ -252,11 +253,11 @@ Each CPU has its own scheduler (`PER_CPU_SCHEDULER[cpu_id]`). Without IRQ affini
 ### IRQ Affinity (Implemented)
 
 When a driver calls `SYS_WAIT_IRQ`, the syscall handler:
-1. Pins the task to the current CPU (`task.pinned = true`)
+1. Pins the task to the current CPU (`task.affinity = CpuAffinity::Pinned`)
 2. Re-routes the I/O APIC entry to deliver the interrupt to this CPU (`set_irq_destination`)
 3. The device ISR uses `INTERRUPT_ROUTER` + `TASK_CPU_MAP` for a targeted single-CPU wake
 
-This eliminates the cross-CPU wake scan entirely. The load balancer (`pick_migratable_task`) respects the `pinned` flag and will not migrate affine tasks.
+This eliminates the cross-CPU wake scan entirely. The load balancer does not migrate a pinned task: `pick_migratable_task` skips it and `remove_task` refuses it, through the same predicate (`migration_refusal`).
 
 ### Cross-CPU Wake Latency
 
