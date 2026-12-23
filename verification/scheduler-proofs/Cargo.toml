@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2024-2026 Jason Ricca and CambiOS contributors
+
+# Standalone proof crate for the scheduler's entry check (ADR-001 § Task
+# Migration, src/scheduler/entry.rs). Excluded from the kernel workspace
+# (see root Cargo.toml). Builds under Kani's bundled toolchain via
+# `cargo kani` from this directory.
+#
+# The proven source is the kernel's `src/scheduler/entry.rs`, included
+# verbatim via `#[path = ...]`: no copy, no fork. The file names two
+# things outside itself, `super::task::TaskId` and
+# `crate::loader::KERNEL_STACK_SIZE`; `src/scheduler.rs` and `src/lib.rs`
+# supply stand-ins for them at the same paths.
+
+[package]
+name = "scheduler-proofs"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

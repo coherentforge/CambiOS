@@ -254,7 +254,12 @@ pub enum TokenRefused {
 ///   re-pick leaves it clear, a switch sets it.
 /// - `leaving`, when `Some`, names a task that has not been reaped:
 ///   [`EntryState::reap`] clears it.
-/// - `leaving` never names the task `on_cpu` names.
+/// - `leaving` never names the task `on_cpu` names, given that no switch
+///   decision makes current the dying task it leaves. This file does not
+///   enforce that: [`EntryState::switch_to`] takes any task. The scheduler
+///   picks from its ready queues, which a purged task is in none of, or
+///   else the idle task, which does not exit. Were it broken, that task's
+///   stack would stay covered, as the task `on_cpu` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryState {
     /// Index of the CPU this scheduler belongs to.
@@ -282,6 +287,22 @@ impl EntryState {
             off_stack_total: 0,
             off_stack_run: 0,
         }
+    }
+
+    /// Any state, for the proof crate (`verification/scheduler-proofs`),
+    /// compiled only under Kani. The fields are private so that kernel
+    /// code reaches a state only through the methods below. The harnesses
+    /// start from every combination of field values instead, so what they
+    /// show does not depend on which states those methods reach.
+    #[cfg(kani)]
+    pub fn for_proof(
+        cpu: usize,
+        on_cpu: OnCpu,
+        leaving: Option<TaskId>,
+        off_stack_total: u64,
+        off_stack_run: u32,
+    ) -> Self {
+        EntryState { cpu, on_cpu, leaving, off_stack_total, off_stack_run }
     }
 
     /// The scheduler of CPU `cpu` starts with `idle` running: the idle
