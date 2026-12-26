@@ -87,7 +87,7 @@ jobs:
     outputs:
       proofs: ${{ steps.decide.outputs.proofs }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Only push and pull_request have a base to diff against; on a
       # scheduled or dispatched run the filter is skipped and `decide`
       # below answers for it.
@@ -161,7 +161,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Restore Kani toolchain + verifier binaries
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -214,7 +214,7 @@ jobs:
       - name: No proof-relevant changes — skip (report success)
         if: needs.changes.outputs.proofs != 'true'
         run: echo "No proof-relevant paths changed; skipping Kani for ${{ matrix.crate }}."
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.changes.outputs.proofs == 'true'
       - name: Restore Kani toolchain + verifier binaries
         if: needs.changes.outputs.proofs == 'true'

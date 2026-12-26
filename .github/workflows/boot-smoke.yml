@@ -72,7 +72,7 @@ jobs:
     env:
       QEMU_DISPLAY: -display none
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install QEMU + boot-media tooling
         # libpcsclite-dev: sign-elf depends on card-backend-pcsc (its YubiKey
         # backend) unconditionally, which links the system libpcsclite. macOS
@@ -124,7 +124,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install QEMU + boot-media tooling
         # mtools builds the FAT image; qemu-efi-aarch64 is the UEFI firmware.
         # ipxe-qemu: the `virt` machine attaches a virtio-net card by
@@ -162,7 +162,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install QEMU + OpenSBI
         # libpcsclite-dev: see the x86_64 job.
         run: |
@@ -196,7 +196,7 @@ jobs:
       QEMU_DISPLAY: -display none
       KVM_BOOTS: ${{ inputs.kvm_boots || '5' }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Open /dev/kvm to the runner user, and say what the host is
         # The job is evidence only if the boots ran under KVM, so a runner
         # without a usable /dev/kvm fails here, on the schedule too: a job
