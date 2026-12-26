@@ -110,6 +110,14 @@ jobs:
         run: >
           make run-quiet TIMEOUT=180 QEMU_CPU_X86=qemu64
           EXTRA_REQUIRES="--require 'CR0/CR4 owned \(SMEP false, SMAP false, UMIP false'"
+      - name: Regression probe (the `regress` manifest profile)
+        # The same machine with user/regression-probe in the boot wave: it
+        # reruns the reproductions of fixed kernel findings from ring 3, and
+        # the run fails on any failed stage. The required lines are
+        # REGRESS_REQUIRES in the Makefile. Where a stage turns on a
+        # difference between CPU vendors (trap-SS-sysret), software
+        # emulation takes Intel's side, so this boot does not test AMD's.
+        run: make run-regress TIMEOUT=180
 
   aarch64:
     name: boot-smoke (aarch64)
@@ -143,6 +151,11 @@ jobs:
         # RUN_QUIET_REQUIRES_AARCH64) include the compositor pairing with a
         # scanout driver that has no display.
         run: make run-quiet-aarch64 TIMEOUT=180
+      - name: Regression probe (the `regress` manifest profile)
+        # See the x86_64 job. Required lines: REGRESS_REQUIRES_COMMON in
+        # the Makefile. The probe's trap stages are per architecture; the
+        # FP/SIMD stages (ADR-041) run only here.
+        run: make run-regress-aarch64 TIMEOUT=180
 
   riscv64:
     name: boot-smoke (riscv64)
@@ -170,6 +183,10 @@ jobs:
           key: boot-smoke-riscv64
       - name: Boot to shell under QEMU (headless, signed with this run's key)
         run: make run-quiet-riscv64 TIMEOUT=180
+      - name: Regression probe (the `regress` manifest profile)
+        # See the x86_64 job. Required lines: REGRESS_REQUIRES_COMMON in
+        # the Makefile. The probe's trap stages are per architecture.
+        run: make run-regress-riscv64 TIMEOUT=180
 
   x86_64-kvm:
     name: boot-smoke (x86_64, KVM)
