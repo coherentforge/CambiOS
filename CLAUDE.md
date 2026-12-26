@@ -251,7 +251,7 @@ make check-assumptions       # Convention 8 tags on numeric consts (CI)
 make check-deferrals         # Convention 9 Revisit-when triggers (CI)
 make check-boot-panics       # ADR-021: no panic paths in boot init (CI)
 make check-fail-open         # enforcement fails closed: no fail-open phrase (CI, hook)
-make check-sched-entries     # ADR-001 § Task Migration: note_entry and scheduler entry-point callers match tools/sched-entry-sites.txt; edit the list by hand (CI)
+make check-sched-entries     # ADR-001 § Task Migration: the callers of the scheduler's three entry points match tools/sched-entry-sites.txt; edit the list by hand (CI)
 make check-aarch64-fpsimd    # ADR-041 § 1: no FP/SIMD instruction in the aarch64 kernel binary; fails closed on undecodable words (CI; inside check-aarch64)
 make check-doc-refs          # ASSUMPTIONS.md file.rs#Lnnn refs still name their symbol (CI, hook)
 make check-banned-paths      # tools/banned-paths.txt entries absent (CI, hook)
@@ -274,7 +274,7 @@ CAMBIOS_TIER=tier1 cargo build --target x86_64-unknown-none --release
 # QEMU
 make run                         # x86_64 (ISO, rebuilds kernel + modules)
 make run-quiet                   # x86_64 via tools/qemu-run-quiet.py. Exit 0 = shell banner reached and every required line seen, 1 = panic or exception, 2 = hang or a required line missing. Required lines: RUN_QUIET_REQUIRES in the Makefile, plus EXTRA_REQUIRES="--require '…'"; `SUCCESS="virtio-net ready" TIMEOUT=90` for pre-shell testing.
-make run-regress                 # run-quiet with the `regress` manifest profile added: user/regression-probe reruns the reproductions of fixed kernel findings from ring 3 and must print `[REGRESS] done: N pass, 0 fail`, and the `[sched]` line must show reaper pending and high-water ≤ 1. Other arches: build their image with MANIFEST_PROFILES=default,regress.
+make run-regress                 # run-quiet with the `regress` manifest profile added: user/regression-probe reruns the reproductions of fixed kernel findings from ring 3 and must print `[REGRESS] done: N pass, 0 fail`, and the `[sched]` line must show reaper pending and high-water ≤ 1 and no scheduler entry refused (`off-stack entries/cpu [0, 0]`). Other arches: build their image with MANIFEST_PROFILES=default,regress.
 make run-aarch64                 # AArch64 (FAT image); serial-only, no GPU: the compositor runs headless (run-aarch64-gui attaches one)
 make run-riscv64                 # RISC-V (OpenSBI)
 make run-quiet-aarch64           # run-aarch64 under tools/qemu-run-quiet.py, run-quiet's exit codes. Required lines: RUN_QUIET_REQUIRES_AARCH64 in the Makefile (they include the headless compositor pairing).

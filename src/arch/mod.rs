@@ -13,14 +13,24 @@
 //! 2. Add a `#[cfg(target_arch = "<target>")]` block below
 //! 3. Implement: SavedContext, a trap exit that restores the SavedContext
 //!    its handler returned, yield_save_and_switch, privilege setup, syscall entry
-//! 4. Keep the scheduler's masking precondition (ADR-001 § Task Migration):
-//!    interrupts stay masked from each call to `on_timer_isr`,
-//!    `on_resched_ipi` or `on_voluntary_yield` until the stack switch onto
-//!    the frame it returns, and no trap that ignores the mask (NMI, machine
-//!    check, double fault, a kernel-mode synchronous exception) calls the
-//!    scheduler. No check proves this; `make check-sched-entries` fails on
-//!    each new caller until its mask is checked and it is added by hand to
-//!    `tools/sched-entry-sites.txt`.
+//! 4. Hand each scheduler entry the real frame (ADR-001 § Task Migration):
+//!    `on_timer_isr`, `on_resched_ipi` and `on_voluntary_yield` take the
+//!    address of the frame the trap or the yield trampoline just pushed, on
+//!    the stack the CPU is running on. The scheduler refuses an entry whose
+//!    frame is not on the kernel stack of the task it records the CPU as
+//!    running, and counts the refusal.
+//! 5. Keep interrupts masked from each of those calls until the stack
+//!    switch onto the frame it returns, and call the scheduler from no trap
+//!    that ignores the mask (NMI, machine check, double fault, a kernel-mode
+//!    synchronous exception). Two reasons: the entry check does not cover
+//!    the exit path that runs after the call returns, and such a trap would
+//!    spin on the scheduler lock if its CPU held it. `make
+//!    check-sched-entries` fails on each new caller until it is checked
+//!    against both and added by hand to `tools/sched-entry-sites.txt`.
+//! 6. Provide `run_on_stack`, and move each CPU's boot context onto its
+//!    idle stack with it before that CPU first enables interrupts: every
+//!    stack the scheduler records is a `KERNEL_STACK_SIZE` kernel-heap
+//!    allocation, never a bootloader's stack.
 
 // Portable modules (no architecture-specific code)
 pub mod mmio;

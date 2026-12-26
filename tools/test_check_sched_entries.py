@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2024-2026 Jason Ricca and CambiOS contributors
 """Host tests for tools/check-sched-entries.py: which mentions of the
-scheduler entry names count as sites, and under which function (ADR-001
-§ Task Migration).
+scheduler entry points' names count as sites, and under which function
+(ADR-001 § Task Migration).
 
 The gate is a lexer and a brace walker, not a Rust parser, so the cases
 that could hide a site from it (a name after a string holding a brace, a
@@ -30,9 +30,9 @@ def sites(src):
 class Lexer(unittest.TestCase):
     def test_comments_and_literals_hide_names(self):
         src = (
-            "// note_entry()\n"
+            "// on_timer_isr()\n"
             "/* outer /* on_timer_isr() */ still a comment */\n"
-            "/// [`Scheduler::note_entry`]\n"
+            "/// [`crate::scheduler::on_voluntary_yield`]\n"
             'fn f() { let s = "on_resched_ipi"; let r = r#"on_voluntary_yield "quoted""#; }\n'
         )
         self.assertEqual(sites(src), [])
@@ -57,14 +57,14 @@ class Lexer(unittest.TestCase):
 class Attribution(unittest.TestCase):
     def test_multi_line_signature_with_a_semicolon(self):
         src = (
-            "pub fn on_timer_isr(\n"
+            "extern \"C\" fn timer_isr_inner(\n"
             "    rsp: u64,\n"
             "    buf: [u8; 4],\n"
             ") -> (u64, Option<u8>) {\n"
-            "    let entry = sched.note_entry();\n"
+            "    crate::scheduler::on_timer_isr(rsp)\n"
             "}\n"
         )
-        self.assertEqual(sites(src), [("on_timer_isr", "note_entry")])
+        self.assertEqual(sites(src), [("timer_isr_inner", "on_timer_isr")])
 
     def test_declaration_without_body_is_not_a_scope(self):
         src = (
@@ -76,11 +76,17 @@ class Attribution(unittest.TestCase):
         self.assertEqual(sites(src), [("yield_inner", "on_voluntary_yield")])
 
     def test_closure_belongs_to_its_function(self):
-        src = "fn f() { let g = || { s.note_entry(); }; g(); }\n"
-        self.assertEqual(sites(src), [("f", "note_entry")])
+        src = "fn f() { let g = || { on_resched_ipi(0); }; g(); }\n"
+        self.assertEqual(sites(src), [("f", "on_resched_ipi")])
 
     def test_definition_is_not_a_site(self):
-        src = "impl S { pub fn note_entry(&mut self) -> E { E {} } }\n"
+        src = "pub fn on_timer_isr(sp: u64) -> (u64, Option<u8>) { (sp, None) }\n"
+        self.assertEqual(sites(src), [])
+
+    def test_note_entry_is_not_pinned(self):
+        # One call per entry is kept by the scheduler itself, not by this
+        # list: a check after a switch is refused, and so is every write.
+        src = "fn f() { let a = s.note_entry(0); let b = s.note_entry(0); }\n"
         self.assertEqual(sites(src), [])
 
     def test_alias_and_function_pointer_are_sites(self):
@@ -95,7 +101,7 @@ class HostOnly(unittest.TestCase):
     def test_test_module_and_host_stubs_are_skipped(self):
         src = (
             "#[cfg(test)]\n"
-            "mod tests { fn t() { s.note_entry(); on_timer_isr(0); } }\n"
+            "mod tests { fn t() { on_voluntary_yield(0); on_timer_isr(0); } }\n"
             "#[cfg(any(test, fuzzing))]\n"
             "fn stub() { on_resched_ipi(0); }\n"
             "#[cfg(fuzzing)]\n"
@@ -132,15 +138,18 @@ class HostOnly(unittest.TestCase):
 
 class ListAndCompare(unittest.TestCase):
     def test_compare_reports_both_directions(self):
-        found = [gate.Site("a.rs", "f", "on_timer_isr", 3), gate.Site("a.rs", "g", "note_entry", 9),
-                 gate.Site("a.rs", "g", "note_entry", 12)]
-        listed = Counter({"a.rs:g:note_entry": 1, "a.rs:h:on_resched_ipi": 1})
+        found = [gate.Site("a.rs", "f", "on_timer_isr", 3), gate.Site("a.rs", "g", "on_voluntary_yield", 9),
+                 gate.Site("a.rs", "g", "on_voluntary_yield", 12)]
+        listed = Counter({"a.rs:g:on_voluntary_yield": 1, "a.rs:h:on_resched_ipi": 1})
         new, gone = gate.compare(found, listed)
-        self.assertEqual(new, Counter({"a.rs:f:on_timer_isr": 1, "a.rs:g:note_entry": 1}))
+        self.assertEqual(new, Counter({"a.rs:f:on_timer_isr": 1, "a.rs:g:on_voluntary_yield": 1}))
         self.assertEqual(gone, Counter({"a.rs:h:on_resched_ipi": 1}))
 
     def test_malformed_list_is_refused(self):
-        for bad in ["src/a.rs:f", "src/a.rs:f:not_a_pinned_name", "src/a.rs::note_entry"]:
+        # The last is a line of the retired `note_entry` pin: a list that
+        # still carries one is refused, not read as a site that went.
+        for bad in ["src/a.rs:f", "src/a.rs:f:not_a_pinned_name", "src/a.rs::on_timer_isr",
+                    "src/scheduler/mod.rs:on_timer_isr:note_entry"]:
             with tempfile.TemporaryDirectory() as d:
                 p = Path(d) / "sites.txt"
                 p.write_text("# header\n" + bad + "\n", encoding="utf-8")

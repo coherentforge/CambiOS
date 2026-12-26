@@ -380,15 +380,28 @@ impl fmt::Display for BlockReason {
     }
 }
 
+/// The kernel-stack top a host-test fixture task in `slot` is given
+/// ([`Task::new`]): one stack per slot, apart from each other, so a test
+/// can tell a frame on one task's stack from a frame on another's. Nothing
+/// runs on them; the scheduler only compares their bounds.
+#[cfg(test)]
+pub fn test_stack_top(slot: u32) -> u64 {
+    0x5000_0000 + u64::from(slot) * 0x10_0000
+}
+
 /// Task metadata and state.
 ///
 /// # Invariants (for formal verification)
 ///
-/// - If `state == Running`, this task is `current_task` on exactly one CPU.
+/// - If `state == Running`, this task is the current task
+///   (`OnCpu::Task`) on exactly one CPU.
 /// - A task has a block reason exactly when it is Blocked: the reason is
 ///   the payload of `TaskState::Blocked`, not a separate field.
 /// - `in_ready_queue == true` iff the task's ID is present in a scheduler VecDeque.
-/// - `kernel_stack_top == 0` only for the idle task (uses boot stack).
+/// - `kernel_stack_top` is the top of a [`super::KernelStack`] for every task the
+///   kernel runs, each CPU's idle task included (its idle stack). A
+///   host-test fixture built with `Task::new` carries its slot's fixture
+///   stack.
 /// - `page_table_root == 0` means the task uses the kernel page table (no per-process table).
 /// - `saved_sp == 0` means the task is currently executing (no saved context).
 /// - `saved_sp != 0` points to a valid `SavedContext` on this task's kernel stack.
@@ -415,7 +428,7 @@ pub struct Task {
     /// stack: where the next switch onto the task resumes. 0 = the task is
     /// currently running (no saved state yet).
     pub saved_sp: u64,
-    /// Top of allocated kernel stack (0 = boot stack / not heap-allocated)
+    /// Top of the task's kernel stack, a [`super::KernelStack`].
     pub kernel_stack_top: u64,
     /// Owning process. None = kernel task.
     pub process_id: Option<ProcessId>,
@@ -453,9 +466,11 @@ pub struct Task {
 }
 
 impl Task {
-    /// Create a task record with no saved context: the idle task, which is
-    /// already running when its scheduler is initialised, and test
-    /// fixtures. `saved_sp` is 0 until the first switch away from it.
+    /// Create a task record with no saved context, on its slot's fixture
+    /// stack ([`test_stack_top`]). **Test-only fixture**: every task the
+    /// kernel runs is built with [`Task::new_with_stack`] on a stack the
+    /// kernel allocated, each CPU's idle task included.
+    #[cfg(test)]
     pub fn new(id: TaskId, priority: Priority) -> Self {
         Task {
             id,
@@ -465,7 +480,7 @@ impl Task {
             time_remaining: slice_for(priority),
             schedule_count: 0,
             saved_sp: 0,
-            kernel_stack_top: 0,
+            kernel_stack_top: test_stack_top(id.slot()),
             process_id: None,
             page_table_root: 0,
             home_cpu: 0,
@@ -598,6 +613,10 @@ pub enum ScheduleError {
     /// running may hold a per-CPU value on its stack, so migration refuses
     /// it (ADR-001 § Task Migration). A caller may try again later.
     PreemptedInKernel,
+    /// The calling CPU has no scheduler installed (boot, before its
+    /// `Scheduler::init`), so there is no task to block. Returned by
+    /// `BlockingHold::block_task`.
+    NoScheduler,
 }
 
 impl fmt::Display for ScheduleError {
@@ -610,6 +629,7 @@ impl fmt::Display for ScheduleError {
             ScheduleError::SlotOccupied => write!(f, "Task slot already occupied"),
             ScheduleError::StillOnCpu => write!(f, "Task's kernel stack may still be in use by its CPU"),
             ScheduleError::PreemptedInKernel => write!(f, "Task was preempted in kernel mode and has not returned to user mode"),
+            ScheduleError::NoScheduler => write!(f, "No scheduler installed on this CPU"),
         }
     }
 }

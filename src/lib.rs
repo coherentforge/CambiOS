@@ -566,9 +566,10 @@ pub fn per_cpu_live() -> bool {
     PREEMPT_DEPTH_LIVE.load(core::sync::atomic::Ordering::Acquire)
 }
 
+/// This CPU's logical index (0 = the BSP), read from its per-CPU block.
 #[cfg(not(test))]
 #[inline(always)]
-fn local_cpu_index() -> usize {
+pub fn local_cpu_index() -> usize {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: only called once PREEMPT_DEPTH_LIVE is set, i.e. after
     // this CPU's GS base was initialized (BSP in init_bsp; every AP in

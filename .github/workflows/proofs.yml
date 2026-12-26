@@ -3,7 +3,7 @@
 
 # CambiOS CI — Tier B: Kani formal-verification proofs.
 #
-# Runs `make verify-all`'s six proof crates (verification/*-proofs), one job
+# Runs `make verify-all`'s seven proof crates (verification/*-proofs), one job
 # each, in parallel. Each crate is workspace-excluded and includes kernel
 # source verbatim via #[path], so the proofs cover the live code; the job is
 # just `cd verification/<crate> && cargo kani`, exactly as the Makefile does.
@@ -18,7 +18,7 @@
 #     parameter, capability-proofs stopped compiling, and the six solver
 #     checks reported success on every later run because they skipped.
 #   * A weekly scheduled run (and any manual dispatch) executes the full
-#     solve for all six crates, path filter ignored.
+#     solve for every crate, path filter ignored.
 #
 # The solver jobs are path-gated. A proof's only inputs are the single kernel file it #[path]-
 # includes plus the proof crate's own harnesses/stubs under verification/, so
@@ -27,8 +27,10 @@
 # required status checks, so they must always report a conclusion) but skip the
 # expensive `setup` + `cargo kani` steps when nothing relevant changed,
 # reporting success as a no-op. A workflow-level `paths:` filter would skip the
-# jobs ENTIRELY, leaving the six required checks pending forever and blocking
-# every unrelated PR — hence the in-job gate instead.
+# jobs ENTIRELY, leaving the required checks pending forever and blocking
+# every unrelated PR — hence the in-job gate instead. A new crate's job is
+# required only once its name is added to the branch's required checks, a
+# repository setting the maintainer changes after the job has run green.
 #
 # Per-crate input map (kept in lockstep with each crate's #[path] include):
 #   buddy-proofs       src/memory/buddy_allocator.rs
@@ -38,7 +40,8 @@
 #                      cambios-abi/ (path dependency)
 #   userslice-proofs   src/syscalls/user_slice.rs
 #   dtb-proofs         src/boot/riscv.rs
-# A change to any of these (or to verification/ or this file) re-runs all six;
+#   scheduler-proofs   src/scheduler/entry.rs
+# A change to any of these (or to verification/ or this file) re-runs them all;
 # adding a proof crate means adding its #[path] file, and any path dependency
 # as 'dir/**', to the filter below (`make check-lists` checks both). Locally
 # the pre-commit hook compiles the crates whose inputs are staged
@@ -102,6 +105,7 @@ jobs:
               - 'src/ipc/kernel_endpoint.rs'
               - 'src/syscalls/user_slice.rs'
               - 'src/boot/riscv.rs'
+              - 'src/scheduler/entry.rs'
               - 'cambios-abi/**'
               - '.github/workflows/proofs.yml'
       # A scheduled or manually dispatched run solves everything; only push
@@ -116,7 +120,7 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # Prime the Kani install (verifier binaries + bundled toolchain/CBMC) into a
-  # version-keyed cache so the six matrix jobs restore it rather than each
+  # version-keyed cache so the matrix jobs restore it rather than each
   # doing the full download. No checkout needed -- this job only installs Kani.
   # Skipped entirely when no proof-relevant path changed (not a required check).
   # ---------------------------------------------------------------------------
@@ -186,8 +190,8 @@ jobs:
   # each must report a conclusion on every PR) via `!cancelled()` — this also
   # lets it run when `setup` was skipped. When proof-relevant paths changed it
   # restores the primed cache and runs the harnesses; otherwise it reports
-  # success as a no-op. fail-fast off so one regression still reports the other
-  # five.
+  # success as a no-op. fail-fast off so one regression still reports the
+  # others.
   # ---------------------------------------------------------------------------
   kani:
     name: kani (${{ matrix.crate }})
@@ -205,6 +209,7 @@ jobs:
           - capability-proofs
           - userslice-proofs
           - dtb-proofs
+          - scheduler-proofs
     steps:
       - name: No proof-relevant changes — skip (report success)
         if: needs.changes.outputs.proofs != 'true'

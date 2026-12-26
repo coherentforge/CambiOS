@@ -36,7 +36,8 @@ use limine::request::{
 use x86_64::instructions::hlt;
 use cambios_core::println;
 use cambios_core::BOOT_MODULE_REGISTRY;
-use cambios_core::scheduler::{Scheduler, Timer, TimerConfig, Priority, TaskId};
+use cambios_core::scheduler::{Scheduler, Timer, TimerConfig, Priority, TaskId, KernelStack};
+use cambios_core::boot::error::BootError;
 use cambios_core::ipc::IpcManager;
 
 // Use the global statics from the library crate
@@ -475,16 +476,11 @@ unsafe extern "C" fn kmain() -> ! {
         }
         println!();
 
-        // SAFETY: All subsystems initialized. HHDM offset is set.
-        // ADR-021: typed BootError propagation from the interrupts
-        // subsystem (APIC init, IST stack alloc, APIC calibration).
-        // kmain returns `!` so no `?`; dispatch to boot_failed for
-        // the single typed halt path.
-        unsafe {
-            cambios_core::interrupts::init_hardware_interrupts(100, rsdp_phys)
-                .unwrap_or_else(|err| cambios_core::boot::boot_failed(err));
-        }
-        println!("✓ APIC-driven scheduling active");
+        // Interrupts first come on inside `init_hardware_interrupts`, so
+        // the boot CPU moves onto its idle stack here and the rest of boot
+        // (controller setup, AP bring-up, the hand-off, the idle loop) runs
+        // on it (ADR-001 § Task Migration).
+        bsp_enter_idle_stack(bsp_x86_64_on_idle_stack, rsdp_phys);
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -648,6 +644,44 @@ unsafe extern "C" fn kmain() -> ! {
         println!();
     }
 
+    // x86_64 left above, onto its idle stack.
+    #[cfg(not(target_arch = "x86_64"))]
+    boot_tail();
+}
+
+/// The boot CPU's continuation on its idle stack (x86_64). It never
+/// returns, so the typed errors raised on this side of the switch cannot
+/// propagate to `kmain`'s caller: [`bsp_x86_64_after_switch`] returns them
+/// and this shim hands them to `boot_failed` (ADR-021), then runs the rest
+/// of boot.
+#[cfg(target_arch = "x86_64")]
+extern "C" fn bsp_x86_64_on_idle_stack(rsdp_phys: u64) -> ! {
+    if let Err(err) = bsp_x86_64_after_switch(rsdp_phys) {
+        cambios_core::boot::boot_failed(err);
+    }
+    boot_tail()
+}
+
+/// Check the stack against the one the scheduler recorded, then bring up
+/// the interrupt controllers (interrupts first come on in there).
+#[cfg(target_arch = "x86_64")]
+fn bsp_x86_64_after_switch(rsdp_phys: u64) -> Result<(), BootError> {
+    bsp_idle_stack_check()?;
+    // SAFETY: All subsystems initialized. HHDM offset is set, and the ACPI
+    // regions were mapped before the switch (`rsdp_phys` is the value
+    // `map_acpi_regions` used). ADR-021: typed BootError propagation from
+    // the interrupts subsystem (APIC init, IST stack alloc, APIC
+    // calibration).
+    unsafe { cambios_core::interrupts::init_hardware_interrupts(100, rsdp_phys) }?;
+    println!("✓ APIC-driven scheduling active");
+    Ok(())
+}
+
+/// The boot CPU's last boot work on x86_64 and aarch64, once its interrupt
+/// controller is up: AP bring-up, task distribution, the hand-off, then the
+/// idle loop. On x86_64 it runs on the boot CPU's idle stack; aarch64
+/// switches in `microkernel_loop`, before its first interrupt enable.
+fn boot_tail() -> ! {
     // ================================================================
     // Start Application Processors (SMP)
     // ================================================================
@@ -987,6 +1021,22 @@ unsafe extern "C" fn kmain_riscv64(hart_id: u64, dtb_phys: u64) -> ! {
     cambios_core::arch::riscv64::tlb::mark_self_online(hart_id);
     let _ = cambios_core::arch::riscv64::tlb::probe_ipi_extension();
 
+    // Interrupts first come on in the continuation, so the boot hart moves
+    // onto its idle stack here and the rest of boot (AP bring-up, the
+    // hand-off, the idle loop) runs on it (ADR-001 § Task Migration).
+    bsp_enter_idle_stack(bsp_riscv64_on_idle_stack, 0);
+}
+
+/// The boot hart's continuation on its idle stack (riscv64): check the
+/// stack against the one its scheduler recorded, enable interrupts, wake
+/// the APs, hand off, idle. It never returns, so a typed error from the
+/// check goes to `boot_failed` here (ADR-021).
+#[cfg(target_arch = "riscv64")]
+extern "C" fn bsp_riscv64_on_idle_stack(_arg: u64) -> ! {
+    if let Err(err) = bsp_idle_stack_check() {
+        cambios_core::boot::boot_failed(err);
+    }
+
     // SAFETY: trap handler is live, per-hart state is initialized,
     // the timer is armed, the scheduler holds the idle task, and (if
     // the DTB reported them) PLIC + console IRQ are wired. Safe to
@@ -1044,8 +1094,13 @@ unsafe extern "C" fn kmain_riscv64(hart_id: u64, dtb_phys: u64) -> ! {
 /// `/chosen` walker), then installs it into `PER_CPU_SCHEDULER[0]`.
 #[cfg(target_arch = "riscv64")]
 fn scheduler_init_riscv64() {
+    // The idle task is this boot context; it moves onto its idle stack
+    // before this hart's first interrupt enable (`bsp_enter_idle_stack`).
+    let idle_stack = allocate_idle_stack(0)
+        .unwrap_or_else(|e| cambios_core::boot::boot_failed(e));
     let mut scheduler = Scheduler::new_boxed();
-    if let Err(e) = scheduler.init() {
+    // CPU 0: the slot of `PER_CPU_SCHEDULER` it is installed in below.
+    if let Err(e) = scheduler.init(idle_stack, 0) {
         println!("✗ Scheduler init failed: {:?}", e);
         cambios_core::halt();
     }
@@ -1128,55 +1183,25 @@ unsafe extern "C" fn kmain_riscv64_ap(cpu_index: u64, hart_id: u64) -> ! {
     // after its trap vector is installed (step 2).
     let _reload = unsafe { cambios_core::arch::riscv64::timer::init(100) };
 
-    // Step 4: per-hart scheduler + Timer. `local_scheduler()` /
-    // `local_timer()` index PER_CPU_SCHEDULER / PER_CPU_TIMER by
-    // `current_percpu().cpu_id()` — which we just set in init_ap.
-    {
-        use cambios_core::scheduler::{Scheduler, Timer, TimerConfig};
-
-        let mut scheduler = Scheduler::new_boxed();
-        if scheduler.init().is_err() {
-            println!("⚠ AP cpu_idx={} hart={}: scheduler.init() failed", cpu_idx, hart_id);
-        } else {
-            cambios_core::set_task_cpu(0, cpu_idx as u16);
-            *PER_CPU_SCHEDULER[cpu_idx].lock() = Some(scheduler);
+    // Step 4: per-hart Timer. `local_timer()` indexes PER_CPU_TIMER by
+    // `current_percpu().cpu_id()`, which we just set in init_ap.
+    match Timer::new(TimerConfig::HZ_100) {
+        Ok(mut timer) => {
+            let _ = timer.init();
+            *PER_CPU_TIMER[cpu_idx].lock() = Some(timer);
         }
-
-        match Timer::new(TimerConfig::HZ_100) {
-            Ok(mut timer) => {
-                let _ = timer.init();
-                *PER_CPU_TIMER[cpu_idx].lock() = Some(timer);
-            }
-            Err(e) => println!(
-                "⚠ AP cpu_idx={} hart={}: Timer::new failed: {}",
-                cpu_idx, hart_id, e,
-            ),
-        }
+        Err(e) => println!(
+            "⚠ AP cpu_idx={} hart={}: Timer::new failed: {}",
+            cpu_idx, hart_id, e,
+        ),
     }
 
-    // Step 5: mark this hart in the TLB-shootdown online mask. Must
-    // happen before `enable_interrupts` so a shootdown IPI fired by
-    // the BSP (mid-boot) lands on a ready handler — though in
-    // practice shootdowns are rare during bring-up.
-    cambios_core::arch::riscv64::tlb::mark_self_online(hart_id);
-
-    // Step 6: signal BSP that this AP has fully initialized.
-    AP_READY_COUNT.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-    cambios_core::ONLINE_CPU_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
-
-    println!("  ✓ AP hart={} cpu_idx={} online", hart_id, cpu_idx);
-
-    // Step 7: enable SIE + SSIE and enter idle wfi. The scheduler
-    // sits with just its idle task for now; task migration will
-    // fill it.
-    // SAFETY: trap vector installed; PerCpu/timer/scheduler all live.
-    unsafe { cambios_core::arch::riscv64::trap::enable_interrupts(); }
-    loop {
-        // ADR-034 §3: drain this hart's deferred-reclaim queue.
-        cambios_core::reaper::drain_local();
-        // SAFETY: wfi is always legal in S-mode with SIE set.
-        unsafe { core::arch::asm!("wfi", options(nostack, nomem, preserves_flags)); }
-    }
+    // Step 5: this hart's Scheduler (with idle task) on its idle stack, the
+    // move onto that stack, the check, then the TLB-shootdown online mark,
+    // the ready signal, the first interrupt enable and the idle loop
+    // (`ap_on_idle_stack`). The scheduler sits with just its idle task
+    // until task migration fills it.
+    ap_enter_idle_stack(cpu_idx)
 }
 
 // ============================================================================
@@ -1643,14 +1668,17 @@ fn map_acpi_regions(rsdp_phys: u64) {
 fn scheduler_init() {
     // Create and initialize scheduler — allocate directly on heap to avoid
     // large stack temporaries (Scheduler contains [Option<Task>; 32])
+    // The idle task (Task 0) is this boot context. It moves onto its idle
+    // stack before this CPU's first interrupt enable (`bsp_enter_idle_stack`);
+    // its saved_sp starts at 0 and is written at the first switch away.
+    let idle_stack = allocate_idle_stack(0)
+        .unwrap_or_else(|e| cambios_core::boot::boot_failed(e));
     let mut scheduler = Scheduler::new_boxed();
-    if let Err(e) = scheduler.init() {
+    // CPU 0: the slot of `PER_CPU_SCHEDULER` the BSP installs it in.
+    if let Err(e) = scheduler.init(idle_stack, 0) {
         println!("✗ Scheduler init failed: {:?}", e);
         cambios_core::halt();
     }
-
-    // Idle task (Task 0) uses the Limine boot stack (256KB). Its saved_sp
-    // starts at 0 and will be filled on the first timer interrupt.
 
     // Load ELF binaries from Limine boot modules (filesystem-free loading).
     // A present-but-invalid boot manifest is the only fatal outcome
@@ -2249,6 +2277,195 @@ fn object_store_init() {
 /// BSP polls this to know when all APs are ready.
 static AP_READY_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+// ============================================================================
+// Idle stacks (ADR-001 § Task Migration)
+// ============================================================================
+//
+// Each CPU's boot context is its idle task. Before the CPU first enables
+// interrupts it moves onto a KERNEL_STACK_SIZE kernel-heap stack, its idle
+// stack, so no scheduler entry ever runs on a bootloader's stack and every
+// stack the scheduler records comes from one allocator. The order on every
+// CPU: allocate (on the BSP), `Scheduler::init` with that stack, switch
+// (`arch::run_on_stack`), check, then the first interrupt enable.
+
+/// Each CPU's idle stack, by its top (0 = none yet), indexed by logical CPU
+/// index. Only the BSP writes it: its own entry before `Scheduler::init`,
+/// each AP's before waking that AP, so an allocation failure surfaces on
+/// the BSP through ADR-021, never on an AP. Each CPU reads its own entry to
+/// switch onto; the check before the first enable reads the scheduler's
+/// record instead, so a scheduler given another stack is caught.
+static IDLE_STACK_TOP: [core::sync::atomic::AtomicU64; cambios_core::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; cambios_core::MAX_CPUS];
+
+/// Allocate CPU `cpu`'s idle stack on the kernel heap and publish it for
+/// that CPU, unless one is already published (a riscv64 hart whose start
+/// failed leaves its index to the next hart). BSP only.
+fn allocate_idle_stack(cpu: usize) -> Result<KernelStack, BootError> {
+    if let Some(stack) = published_idle_stack(cpu) {
+        return Ok(stack);
+    }
+    let slot = IDLE_STACK_TOP.get(cpu).ok_or(BootError::IdleStackCpuOutOfRange)?;
+    let stack = cambios_core::loader::allocate_kernel_stack()
+        .ok_or(BootError::IdleStackAllocFailed)?;
+    slot.store(stack.top(), core::sync::atomic::Ordering::Release);
+    Ok(stack)
+}
+
+/// CPU `cpu`'s idle stack as the BSP published it; `None` when none was, or
+/// the index is out of range.
+fn published_idle_stack(cpu: usize) -> Option<KernelStack> {
+    let top = IDLE_STACK_TOP.get(cpu)?.load(core::sync::atomic::Ordering::Acquire);
+    KernelStack::from_top(top)
+}
+
+/// Whether this CPU runs on the idle stack `sched` recorded (read back from
+/// the scheduler). `Err` carries the stack pointer and the recorded stack's
+/// bounds (`None` if it recorded none), for the report.
+fn check_on_recorded_idle_stack(sched: &Scheduler) -> Result<(), (u64, Option<core::ops::Range<u64>>)> {
+    let sp = cambios_core::arch::current_stack_pointer();
+    match sched.idle_stack() {
+        Some(stack) if stack.contains(sp) => Ok(()),
+        recorded => Err((sp, recorded.map(|k| k.base()..k.top()))),
+    }
+}
+
+/// The boot CPU's idle-stack check, after its switch and before its first
+/// interrupt enable. A mismatch is a typed boot failure (ADR-021), returned
+/// to the continuation's shim (`bsp_*_on_idle_stack`), which hands it to
+/// `boot_failed`.
+fn bsp_idle_stack_check() -> Result<(), BootError> {
+    let sp_now = cambios_core::arch::current_stack_pointer();
+    let result = match PER_CPU_SCHEDULER[0].lock().as_ref() {
+        Some(sched) => check_on_recorded_idle_stack(sched),
+        None => Err((sp_now, None)),
+    };
+    match result {
+        Ok(()) => {
+            println!("  ✓ CPU 0 on its idle stack (sp {:#x})", sp_now);
+            Ok(())
+        }
+        Err((sp, recorded)) => {
+            println!("  ✗ CPU 0: sp {:#x} is not in its recorded idle stack {:x?}", sp, recorded);
+            Err(BootError::IdleStackMismatch)
+        }
+    }
+}
+
+/// Move the boot CPU onto its idle stack and continue in `entry(arg)`.
+fn bsp_enter_idle_stack(entry: extern "C" fn(u64) -> !, arg: u64) -> ! {
+    let Some(stack) = published_idle_stack(0) else {
+        println!("  ✗ CPU 0: no idle stack published");
+        cambios_core::boot::boot_failed(BootError::IdleStackMismatch);
+    };
+    // SAFETY: `stack` is a KERNEL_STACK_SIZE kernel-heap allocation with a
+    // 16-aligned top, never freed (it is the idle task's, and no reclaim
+    // item names an idle task). What crosses the switch: `arg` is a value
+    // (the RSDP physical address on x86_64, 0 elsewhere), and each `entry`
+    // reads only statics (the scheduler, the per-CPU tables, boot info),
+    // never the bootloader's stack, which nothing uses after this call.
+    unsafe { cambios_core::arch::run_on_stack(stack.top(), entry, arg) }
+}
+
+/// Park this AP for good, with a report, before its ready signal: the
+/// BSP's bounded wait reports it missing and boots without it, and with no
+/// scheduler installed no task can be moved onto it.
+fn ap_park(cpu: usize, why: core::fmt::Arguments) -> ! {
+    println!("  ✗ CPU {}: {}; CPU left halted", cpu, why);
+    cambios_core::halt()
+}
+
+/// Build this AP's scheduler on its idle stack and move onto that stack;
+/// the AP continues in [`ap_on_idle_stack`]. Interrupts are masked.
+fn ap_enter_idle_stack(cpu: usize) -> ! {
+    let Some(stack) = published_idle_stack(cpu) else {
+        ap_park(cpu, format_args!("no idle stack published"));
+    };
+    let mut scheduler = Scheduler::new_boxed();
+    if let Err(e) = scheduler.init(stack, cpu) {
+        ap_park(cpu, format_args!("scheduler init: {:?}", e));
+    }
+    let sched_ptr = alloc::boxed::Box::into_raw(scheduler) as u64;
+    // SAFETY: `stack` is a KERNEL_STACK_SIZE kernel-heap allocation with a
+    // 16-aligned top, never freed (the idle task's). What crosses the
+    // switch: `sched_ptr` points into the kernel heap (this AP's scheduler,
+    // unboxed above and reboxed once by `ap_on_idle_stack`), and the
+    // continuation reads otherwise only statics and this CPU's per-CPU
+    // block, never the stack Limine or OpenSBI gave this AP.
+    unsafe { cambios_core::arch::run_on_stack(stack.top(), ap_on_idle_stack, sched_ptr) }
+}
+
+/// An AP's continuation on its idle stack: check the stack against the one
+/// its scheduler recorded, then install the scheduler, signal ready, enable
+/// interrupts and idle. A mismatch parks the AP before any of that.
+extern "C" fn ap_on_idle_stack(sched_ptr: u64) -> ! {
+    let cpu = cambios_core::local_cpu_index();
+    if sched_ptr == 0 {
+        ap_park(cpu, format_args!("no scheduler across the stack switch"));
+    }
+    // SAFETY: `sched_ptr` is the pointer `Box::into_raw` returned in this
+    // AP's `ap_enter_idle_stack`, handed over once and reboxed only here.
+    let scheduler = unsafe { alloc::boxed::Box::from_raw(sched_ptr as *mut Scheduler) };
+    if let Err((sp, recorded)) = check_on_recorded_idle_stack(&scheduler) {
+        ap_park(cpu, format_args!("sp {:#x} is not in its recorded idle stack {:x?}", sp, recorded));
+    }
+    #[cfg(target_arch = "riscv64")]
+    cambios_core::set_task_cpu(0, cpu as u16);
+    *cambios_core::local_scheduler().lock() = Some(scheduler);
+
+    // Mark this hart in the TLB-shootdown online mask before interrupts
+    // come on, so a shootdown IPI fired by the BSP lands on a ready handler.
+    #[cfg(target_arch = "riscv64")]
+    {
+        // SAFETY: this hart's per-CPU block was set up in `init_ap`, before
+        // the switch; `apic_id` is its hart id.
+        let hart_id = unsafe { cambios_core::arch::riscv64::percpu::current_percpu().apic_id() } as u64;
+        cambios_core::arch::riscv64::tlb::mark_self_online(hart_id);
+    }
+
+    // Signal BSP that this AP is ready.
+    AP_READY_COUNT.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    cambios_core::ONLINE_CPU_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
+    #[cfg(target_arch = "riscv64")]
+    println!("  ✓ AP cpu_idx={} online", cpu);
+
+    // First interrupt enable, then idle.
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_64::instructions::interrupts::enable();
+        loop {
+            // ADR-034 §3: drain this CPU's deferred-reclaim queue.
+            cambios_core::reaper::drain_local();
+            hlt();
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: all AP-local interrupt state is initialized (VBAR_EL1,
+        // GIC, timer), and this CPU is on its idle stack on SP_EL1, so the
+        // first IRQ lands on a valid vector with its frame below this code.
+        unsafe { core::arch::asm!("msr daifclr, #2", options(nostack, nomem)); }
+        loop {
+            // Every resume of this loop must still be on SP_EL1.
+            cambios_core::arch::aarch64::halt_unless_on_sp_el1();
+            // ADR-034 §3: drain this CPU's deferred-reclaim queue.
+            cambios_core::reaper::drain_local();
+            cambios_core::wfi();
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // SAFETY: trap vector installed; per-CPU state, timer and
+        // scheduler all live.
+        unsafe { cambios_core::arch::riscv64::trap::enable_interrupts(); }
+        loop {
+            // ADR-034 §3: drain this hart's deferred-reclaim queue.
+            cambios_core::reaper::drain_local();
+            // SAFETY: wfi is always legal in S-mode with SIE set.
+            unsafe { core::arch::asm!("wfi", options(nostack, nomem, preserves_flags)); }
+        }
+    }
+}
+
 /// AP entry point — x86_64 (called by Limine when an AP is woken via `goto_address`).
 ///
 /// Each AP arrives in 64-bit long mode with its own 64KB stack (provided by Limine),
@@ -2315,38 +2532,16 @@ unsafe extern "C" fn ap_entry(cpu: &limine::mp::Cpu) -> ! {
     // SAFETY: BSP has completed configure_timer() and stored the initial count.
     unsafe { cambios_core::arch::x86_64::apic::configure_timer_ap() };
 
-    // Step 7: Initialize per-CPU scheduler and timer
-    // Each AP needs its own Scheduler (with idle task) so migrated tasks
-    // can be dispatched, and its own Timer for tick accounting.
-    {
-        use cambios_core::scheduler::{Scheduler, Timer, TimerConfig};
-
-        let mut scheduler = Scheduler::new_boxed();
-        if scheduler.init().is_err() {
-            // Non-fatal: AP will just idle without a scheduler
-        } else {
-            *PER_CPU_SCHEDULER[cpu_index].lock() = Some(scheduler);
-        }
-
-        if let Ok(mut timer) = Timer::new(TimerConfig::HZ_100) {
-            let _ = timer.init();
-            *PER_CPU_TIMER[cpu_index].lock() = Some(timer);
-        }
+    // Step 7: this CPU's Timer, for tick accounting.
+    if let Ok(mut timer) = Timer::new(TimerConfig::HZ_100) {
+        let _ = timer.init();
+        *PER_CPU_TIMER[cpu_index].lock() = Some(timer);
     }
 
-    // Step 8: Signal BSP that this AP is ready
-    AP_READY_COUNT.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-    cambios_core::ONLINE_CPU_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
-
-    // Step 9: Enable interrupts and enter idle loop
-    // SAFETY: All AP-local hardware is initialized.
-    x86_64::instructions::interrupts::enable();
-
-    loop {
-        // ADR-034 §3: drain this CPU's deferred-reclaim queue.
-        cambios_core::reaper::drain_local();
-        hlt();
-    }
+    // Step 8: this CPU's Scheduler (with idle task) on its idle stack, the
+    // move onto that stack, the check, then the ready signal, the first
+    // interrupt enable and the idle loop (`ap_on_idle_stack`).
+    ap_enter_idle_stack(cpu_index)
 }
 
 /// AP entry point — AArch64 (called by Limine when an AP is woken via `goto_address`).
@@ -2428,61 +2623,18 @@ unsafe extern "C" fn ap_entry(cpu: &limine::mp::Cpu) -> ! {
     let timer = unsafe { cambios_core::arch::aarch64::timer::init_ap() };
     timer.unwrap_or_else(|err| cambios_core::boot::boot_failed(err));
 
-    // Step 7: Initialize per-CPU scheduler and timer
-    {
-        use cambios_core::scheduler::{Scheduler, Timer, TimerConfig};
-
-        let mut scheduler = Scheduler::new_boxed();
-        if scheduler.init().is_err() {
-            // Non-fatal: AP will just idle without a scheduler
-        } else {
-            *PER_CPU_SCHEDULER[cpu_index].lock() = Some(scheduler);
-        }
-
-        if let Ok(mut timer) = Timer::new(TimerConfig::HZ_100) {
-            let _ = timer.init();
-            *PER_CPU_TIMER[cpu_index].lock() = Some(timer);
-        }
+    // Step 7: this CPU's Timer, for tick accounting.
+    if let Ok(mut timer) = Timer::new(TimerConfig::HZ_100) {
+        let _ = timer.init();
+        *PER_CPU_TIMER[cpu_index].lock() = Some(timer);
     }
 
-    // Step 8: Signal BSP that this AP is ready
-    AP_READY_COUNT.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-    cambios_core::ONLINE_CPU_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
-
-    // Step 9: move onto SP_EL1 and enable IRQs.
-    // From here on this AP runs on SP_EL1, at the current SP, so each
-    // interrupt frame lands below the live frames of whatever the idle
-    // loop is calling (the reasoning is at the same toggle in
-    // `microkernel_loop`).
-    // SAFETY: the SPSel toggle is valid at EL1; the current SP is this
-    // AP's Limine-provided stack (valid kernel memory) and stays the stack
-    // in use, with the same value, so every SP-relative address the
-    // compiler holds is unchanged; IRQs are still masked, so no exception
-    // can enter on a half-set SP_EL1.
-    unsafe {
-        core::arch::asm!(
-            "mov {tmp}, sp",
-            "msr spsel, #1",
-            "mov sp, {tmp}",
-            tmp = out(reg) _,
-            options(nostack),
-        );
-    }
-    // Unmask IRQ — timer was started by init_ap(), GIC is configured
-    // SAFETY: all AP-local interrupt state is initialized (VBAR_EL1 in
-    // step 3, GIC in steps 4-5, timer in step 6, SP_EL1 just above), so
-    // the first IRQ lands on a valid vector with a valid stack.
-    unsafe {
-        core::arch::asm!("msr daifclr, #2", options(nostack, nomem));
-    }
-
-    loop {
-        // Every resume of this loop must still be on SP_EL1 (step 9).
-        cambios_core::arch::aarch64::halt_unless_on_sp_el1();
-        // ADR-034 §3: drain this CPU's deferred-reclaim queue.
-        cambios_core::reaper::drain_local();
-        cambios_core::wfi();
-    }
+    // Step 8: this CPU's Scheduler (with idle task) on its idle stack, the
+    // move onto that stack (which leaves the CPU on SP_EL1, so each
+    // interrupt frame lands below the running code), the check, then the
+    // ready signal, the first IRQ unmask and the idle loop
+    // (`ap_on_idle_stack`).
+    ap_enter_idle_stack(cpu_index)
 }
 
 /// Distribute tasks from CPU 0 to APs for balanced scheduling.
@@ -2579,6 +2731,21 @@ unsafe fn start_application_processors() {
     // x86_64 + AArch64 use Limine's MP response, RISC-V uses SBI
     // HSM, and the BSP is the same portable code. For now the
     // arch-gated branches live here.
+    //
+    // Each AP's idle stack is allocated here, on the BSP, before that AP
+    // is woken, so a failure is a typed boot failure on the BSP (ADR-021)
+    // and never on an AP. An AP that fails its own boot steps parks before
+    // its ready signal; both waits below are bounded, so a parked AP is
+    // reported missing and boot goes on without it.
+
+    /// TUNING: spin-loop ceiling while waiting for all APs to reach
+    /// their ready signal. 100M ≈ a few seconds on modern hardware,
+    /// which is well above any realistic AP wake latency and short
+    /// enough that a failed AP doesn't hang boot indefinitely.
+    /// Replace when a platform with slow AP bring-up (rare) or many
+    /// cores (> ~32) needs a larger budget.
+    const MAX_SPINS: u64 = 100_000_000; // ~a few seconds on modern hardware
+
     #[cfg(target_arch = "riscv64")]
     {
         use cambios_core::arch::riscv64::entry::MAX_AP_BOOT_STACKS;
@@ -2629,6 +2796,10 @@ unsafe fn start_application_processors() {
                 );
                 break;
             }
+            // This hart's idle stack, before it is woken.
+            if let Err(e) = allocate_idle_stack(next_cpu_idx as usize) {
+                cambios_core::boot::boot_failed(e);
+            }
             // SAFETY: `hart_id` came from the DTB hart enumeration and
             // is a valid hart. `ap_start_phys` is the LMA of `_ap_start`
             // (computed above by subtracting the VMA→LMA offset the
@@ -2654,10 +2825,21 @@ unsafe fn start_application_processors() {
         // Spin-wait for APs to signal readiness. Matches the AArch64
         // pattern — AP counter lands here via AP_READY_COUNT.
         if dispatched > 0 {
+            let mut spin_count: u64 = 0;
             while AP_READY_COUNT.load(core::sync::atomic::Ordering::Acquire) < dispatched {
                 core::hint::spin_loop();
+                spin_count += 1;
+                if spin_count >= MAX_SPINS {
+                    let ready = AP_READY_COUNT.load(core::sync::atomic::Ordering::Acquire);
+                    println!(
+                        "  WARNING: AP startup timeout — {}/{} APs ready",
+                        ready, dispatched
+                    );
+                    break;
+                }
             }
-            println!("  ✓ {} AP(s) online (total harts: {})", dispatched, hart_count);
+            let ready = AP_READY_COUNT.load(core::sync::atomic::Ordering::Acquire);
+            println!("  ✓ {} AP(s) online (total harts: {})", ready, hart_count);
         }
     }
 
@@ -2720,6 +2902,11 @@ unsafe fn start_application_processors() {
             break;
         }
 
+        // This AP's idle stack, before it is woken.
+        if let Err(e) = allocate_idle_stack(cpu_index) {
+            cambios_core::boot::boot_failed(e);
+        }
+
         // Store the logical CPU index in the `extra` field for the AP to read
         cpu.extra.store(cpu_index as u64, core::sync::atomic::Ordering::Release);
 
@@ -2733,14 +2920,6 @@ unsafe fn start_application_processors() {
     // Wait for every woken AP to signal ready (with timeout)
     let expected = dispatched;
     let mut spin_count: u64 = 0;
-    /// TUNING: spin-loop ceiling while waiting for all APs to reach
-    /// their ready signal. 100M ≈ a few seconds on modern hardware,
-    /// which is well above any realistic AP wake latency and short
-    /// enough that a failed AP doesn't hang boot indefinitely.
-    /// Replace when a platform with slow AP bring-up (rare) or many
-    /// cores (> ~32) needs a larger budget.
-    const MAX_SPINS: u64 = 100_000_000; // ~a few seconds on modern hardware
-
     while AP_READY_COUNT.load(core::sync::atomic::Ordering::Acquire) < expected {
         core::hint::spin_loop();
         spin_count += 1;
@@ -2764,15 +2943,10 @@ unsafe fn start_application_processors() {
     } // end #[cfg(not(target_arch = "riscv64"))]
 }
 
-/// Main microkernel event loop
-///
-/// Scheduling is interrupt-driven (timer ISR → scheduler tick + context switch).
-/// This loop serves as the idle task. It halts/waits until the next interrupt,
-/// reducing power consumption.
-///
-/// The timer ISR handles all tick counting, time slice accounting, and scheduling.
-/// Periodic diagnostics run between halts, gated by tick count (not idle wakeups)
-/// for deterministic frequency regardless of interrupt rate.
+/// The boot CPU's entry to its idle loop (x86_64 and aarch64; riscv64 has
+/// its own in `kmain_riscv64`). On x86_64 the CPU is already on its idle
+/// stack with interrupts on; aarch64 moves onto its idle stack here, before
+/// its first interrupt enable.
 fn microkernel_loop() -> ! {
     // Enable interrupts before entering the idle loop
     #[cfg(target_arch = "x86_64")]
@@ -2796,33 +2970,43 @@ fn microkernel_loop() -> ! {
         // Rearm the timer so the first tick fires cleanly.
         // SAFETY: Timer is initialized; writing CNTP_TVAL_EL0 is valid at EL1.
         unsafe { cambios_core::arch::aarch64::timer::rearm(); }
-        // From here on this loop runs on SP_EL1, at the current SP. An
-        // exception taken at EL1 builds its frame on SP_EL1, below the value
-        // SP_EL1 holds when it is taken; only for code on SP_EL1 itself is
-        // that value its own SP, so the frame lands below the live frames
-        // of whatever this loop is calling. Left on SP_EL0, every interrupt
-        // frame went at this loop-entry SP, over the frame of the callee in
-        // progress (an EL1 data abort under a probe, 2026-11-30). SP_EL1 is
-        // set through the SPSel toggle because `msr sp_el1` is not
-        // available at EL1.
-        // SAFETY: SPSel toggle is valid at EL1. The current SP (boot stack)
-        // is valid kernel memory and stays the stack in use, with the same
-        // value, so every SP-relative address the compiler holds is
-        // unchanged. IRQs are still masked, so no exception enters while
-        // SPSel changes.
-        unsafe {
-            core::arch::asm!(
-                "mov {tmp}, sp",         // tmp = current SP (SP_EL0 = boot stack)
-                "msr spsel, #1",         // SP = SP_EL1 ...
-                "mov sp, {tmp}",         // ... = the boot stack, from here on
-                tmp = out(reg) _,
-                options(nostack),
-            );
-        }
-        // SAFETY: All hardware initialized (GIC, timer, VBAR_EL1).
-        unsafe { core::arch::asm!("msr daifclr, #2", options(nostack, nomem)); }
+        // Interrupts first come on in the continuation, so the boot CPU
+        // moves onto its idle stack here (ADR-001 § Task Migration). The
+        // switch leaves it on SP_EL1 with SP_EL1 at the stack's top, so an
+        // exception taken at EL1 builds its frame below the running code
+        // (on SP_EL0 with SP_EL1 parked elsewhere, every interrupt frame
+        // overwrote the frame of the call in progress).
+        bsp_enter_idle_stack(bsp_aarch64_on_idle_stack, 0);
     }
+    #[cfg(not(target_arch = "aarch64"))]
+    idle_loop()
+}
 
+/// The boot CPU's continuation on its idle stack (aarch64): check the stack
+/// against the one its scheduler recorded, enable interrupts, idle. It
+/// never returns, so a typed error from the check goes to `boot_failed`
+/// here (ADR-021).
+#[cfg(target_arch = "aarch64")]
+extern "C" fn bsp_aarch64_on_idle_stack(_arg: u64) -> ! {
+    if let Err(err) = bsp_idle_stack_check() {
+        cambios_core::boot::boot_failed(err);
+    }
+    // SAFETY: All hardware initialized (GIC, timer, VBAR_EL1), and the boot
+    // CPU is on its idle stack on SP_EL1, so each IRQ frame lands below
+    // this code.
+    unsafe { core::arch::asm!("msr daifclr, #2", options(nostack, nomem)); }
+    idle_loop()
+}
+
+/// The boot CPU's idle loop: the body of its idle task.
+///
+/// Scheduling is interrupt-driven (timer ISR → scheduler tick + context switch).
+/// This loop halts/waits until the next interrupt, reducing power consumption.
+///
+/// The timer ISR handles all tick counting, time slice accounting, and scheduling.
+/// Periodic diagnostics run between halts, gated by tick count (not idle wakeups)
+/// for deterministic frequency regardless of interrupt rate.
+fn idle_loop() -> ! {
     // Tick-based gating: deterministic frequency regardless of interrupt rate.
     // Invariant check every 60s (6000 ticks @ 100Hz). The periodic status
     // tick ("[Tick N] Tasks: ...") was removed because it cluttered
@@ -2836,8 +3020,8 @@ fn microkernel_loop() -> ! {
     let mut smp_diag_printed: bool = false;
 
     loop {
-        // Every resume of this loop must still be on SP_EL1 (the SPSel
-        // toggle above).
+        // Every resume of this loop must still be on SP_EL1, where the
+        // switch onto the idle stack left it.
         #[cfg(target_arch = "aarch64")]
         cambios_core::arch::aarch64::halt_unless_on_sp_el1();
 

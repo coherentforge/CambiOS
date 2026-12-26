@@ -109,6 +109,63 @@ pub fn irq_save_disable() -> usize {
 #[inline]
 pub fn irq_restore(_token: usize) {}
 
+/// Move this hart onto the stack that ends at `top` and call `entry(arg)`
+/// there. Never returns.
+///
+/// Clears `sstatus.SIE` first, so no interrupt is taken on a half-switched
+/// stack. `s0` (the frame pointer) is zeroed so a frame walk stops there;
+/// `entry` is entered with `jalr`, so if it returns the hart halts. Each
+/// hart's boot context moves onto its idle stack this way before its
+/// first interrupt enable (ADR-001 § Task Migration).
+///
+/// # Safety
+/// - `top` is the 16-byte-aligned top of mapped kernel memory that is not
+///   freed while this hart runs on it.
+/// - Nothing on the stack this hart runs on now is used after the call:
+///   `arg` is a value, or points into static or heap memory, never into
+///   the current stack, and `entry` reads nothing else from it.
+#[cfg(target_os = "none")]
+pub unsafe fn run_on_stack(top: u64, entry: extern "C" fn(u64) -> !, arg: u64) -> ! {
+    // SAFETY: by the caller's contract `top` is the 16-aligned top of
+    // mapped memory this hart may run on, and nothing on the stack it
+    // leaves is used again, so abandoning that stack is sound. SIE is
+    // cleared first, so no interrupt lands mid-switch. s0 is not an
+    // operand; it is written only because control never returns to code
+    // that relies on it. tp (the per-hart pointer) is untouched.
+    unsafe {
+        core::arch::asm!(
+            "csrci sstatus, 2",
+            "mv sp, {top}",
+            "mv s0, zero",
+            "jalr {entry}",
+            "2:",
+            "csrci sstatus, 2",
+            "wfi",
+            "j 2b",
+            top = in(reg) top,
+            entry = in(reg) entry,
+            in("a0") arg,
+            options(noreturn),
+        );
+    }
+}
+
+/// The stack pointer this code runs on (`sp`).
+#[cfg(target_os = "none")]
+#[inline(always)]
+pub fn current_stack_pointer() -> u64 {
+    let sp: u64;
+    // SAFETY: a pure read of sp; no memory operand.
+    unsafe {
+        core::arch::asm!(
+            "mv {}, sp",
+            out(reg) sp,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    sp
+}
+
 /// GDT compatibility shim.
 ///
 /// RISC-V has no segment selectors — privilege is managed via modes
@@ -444,11 +501,10 @@ extern "C" fn timer_isr_inner(current_sp: u64) -> u64 {
     // to a task owned by a different process, update the kernel
     // stack pointer and the satp page-table root.
     if let Some(hint) = hint {
-        if hint.kernel_stack_top != 0 {
-            // SAFETY: ISR context; hint.kernel_stack_top is the next
-            // task's kernel stack, validated by the scheduler.
-            unsafe { gdt::set_kernel_stack(hint.kernel_stack_top); }
-        }
+        // SAFETY: ISR context; hint.kernel_stack_top is the next
+        // task's kernel stack (the idle task's is its hart's idle
+        // stack), validated by the scheduler.
+        unsafe { gdt::set_kernel_stack(hint.kernel_stack_top); }
         if hint.page_table_root != 0 {
             let current_satp: u64;
             // SAFETY: reading satp is legal from S-mode.
@@ -506,11 +562,10 @@ extern "C" fn yield_inner(current_sp: u64) -> u64 {
     // switched to a task owned by a different process, we update the
     // kernel stack pointer and the satp page-table root.
     if let Some(hint) = hint {
-        if hint.kernel_stack_top != 0 {
-            // SAFETY: interrupts are masked (csrci in the trampoline).
-            // `hint.kernel_stack_top` is the next task's kernel stack.
-            unsafe { gdt::set_kernel_stack(hint.kernel_stack_top); }
-        }
+        // SAFETY: interrupts are masked (csrci in the trampoline).
+        // `hint.kernel_stack_top` is the next task's kernel stack (the
+        // idle task's is its hart's idle stack).
+        unsafe { gdt::set_kernel_stack(hint.kernel_stack_top); }
         if hint.page_table_root != 0 {
             let current_satp: u64;
             // SAFETY: reading satp is always legal from S-mode.

@@ -111,6 +111,63 @@ pub fn irq_save_disable() -> usize {
 #[inline]
 pub fn irq_restore(_token: usize) {}
 
+/// Move this CPU onto the stack that ends at `top` and call `entry(arg)`
+/// there. Never returns.
+///
+/// Masks interrupts first, so no trap is taken on a half-switched stack.
+/// `entry` is entered with `call`, so rsp ≡ 8 (mod 16) at its first
+/// instruction, as the SysV ABI expects at a function entry; rbp is zeroed
+/// so a frame-pointer walk stops there. If `entry` returns, the CPU halts.
+/// Each CPU's boot context moves onto its idle stack this way before its
+/// first interrupt enable (ADR-001 § Task Migration).
+///
+/// # Safety
+/// - `top` is the 16-byte-aligned top of mapped kernel memory that is not
+///   freed while this CPU runs on it.
+/// - Nothing on the stack this CPU runs on now is used after the call:
+///   `arg` is a value, or points into static or heap memory, never into
+///   the current stack, and `entry` reads nothing else from it.
+#[cfg(target_os = "none")]
+pub unsafe fn run_on_stack(top: u64, entry: extern "C" fn(u64) -> !, arg: u64) -> ! {
+    // SAFETY: by the caller's contract `top` is the 16-aligned top of
+    // mapped memory this CPU may run on, and nothing on the stack it
+    // leaves is used again, so abandoning that stack is sound. `cli` comes
+    // first, so no trap lands mid-switch. rbp is not an operand; it is
+    // written only because control never returns to code that relies on it.
+    unsafe {
+        core::arch::asm!(
+            "cli",
+            "mov rsp, {top}",
+            "xor ebp, ebp",
+            "call {entry}",
+            "2:",
+            "cli",
+            "hlt",
+            "jmp 2b",
+            top = in(reg) top,
+            entry = in(reg) entry,
+            in("rdi") arg,
+            options(noreturn),
+        );
+    }
+}
+
+/// The stack pointer this code runs on (rsp).
+#[cfg(target_os = "none")]
+#[inline(always)]
+pub fn current_stack_pointer() -> u64 {
+    let sp: u64;
+    // SAFETY: a pure read of rsp; no memory operand, flags untouched.
+    unsafe {
+        core::arch::asm!(
+            "mov {}, rsp",
+            out(reg) sp,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    sp
+}
+
 // ============================================================================
 // Interrupt-driven context switching
 // ============================================================================
@@ -314,12 +371,10 @@ pub(crate) fn timer_isr_inner(current_rsp: u64, interrupted: crate::scheduler::I
 /// tasks: point the TSS at the next task's kernel stack and load its
 /// page-table root if it differs from the current one.
 fn apply_switch_hint(hint: &crate::scheduler::ContextSwitchHint) {
-    if hint.kernel_stack_top != 0 {
-        // SAFETY: Called from an ISR with interrupts disabled.
-        // hint.kernel_stack_top is the top of the next task's kernel stack,
-        // written during task creation (alloc_task_stack / create_user_task).
-        unsafe { crate::arch::gdt::set_kernel_stack(hint.kernel_stack_top); }
-    }
+    // SAFETY: Called from an ISR with interrupts disabled.
+    // hint.kernel_stack_top is the top of the next task's kernel stack: every
+    // task the kernel runs has one, the idle task's being its CPU's idle stack.
+    unsafe { crate::arch::gdt::set_kernel_stack(hint.kernel_stack_top); }
     if hint.page_table_root != 0 {
         let current_cr3: u64;
         // SAFETY: Reading CR3 is always safe at ring 0 with interrupts disabled.
@@ -533,11 +588,10 @@ extern "C" fn yield_inner(current_rsp: u64) -> u64 {
     // Platform-specific post-switch: update TSS.RSP0 and CR3
     // (same as timer_isr_inner, minus EOI)
     if let Some(hint) = hint {
-        if hint.kernel_stack_top != 0 {
-            // SAFETY: Called with interrupts disabled (cli in trampoline).
-            // hint.kernel_stack_top is the next task's kernel stack top.
-            unsafe { gdt::set_kernel_stack(hint.kernel_stack_top); }
-        }
+        // SAFETY: Called with interrupts disabled (cli in trampoline).
+        // hint.kernel_stack_top is the next task's kernel stack top (the
+        // idle task's is its CPU's idle stack).
+        unsafe { gdt::set_kernel_stack(hint.kernel_stack_top); }
         if hint.page_table_root != 0 {
             let current_cr3: u64;
             // SAFETY: Reading CR3 is always safe at ring 0 with interrupts disabled.

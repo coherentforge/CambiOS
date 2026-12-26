@@ -26,7 +26,7 @@
 - **W^X**: writable or executable, never both (a page-permission rule).
 - **NX**: no-execute, the page-table bit that enforces it.
 - **CI**: continuous integration, the three workflows under `.github/workflows/`.
-- **Kani**: the bounded model checker behind the six crates under `verification/`.
+- **Kani**: the bounded model checker behind the proof crates under `verification/`.
 - **DMA**: direct memory access, a device reading or writing physical memory on its own.
 - **IOMMU**: input-output memory management unit, the hardware that confines DMA.
 - **MMIO**: memory-mapped input/output, device registers mapped as memory.

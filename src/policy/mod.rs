@@ -651,12 +651,9 @@ pub fn policy_check(
             core::arch::asm!("csrci sstatus, 2", options(nomem, nostack));
         }
         let blocked = {
-            let mut guard = crate::local_scheduler().lock();
+            let mut hold = crate::scheduler::lock_local_to_block();
             if POLICY_DECISIONS[task_id.slot() as usize].load(Ordering::Acquire) == DECISION_NONE {
-                match guard.as_mut() {
-                    Some(sched) => sched.block_task(task_id, BlockReason::PolicyWait(query_id)).is_ok(),
-                    None => false,
-                }
+                hold.block_task(task_id, BlockReason::PolicyWait(query_id)).is_ok()
             } else {
                 false
             }

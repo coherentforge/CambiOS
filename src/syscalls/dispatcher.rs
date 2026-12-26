@@ -1166,14 +1166,12 @@ impl SyscallDispatcher {
         // SAFETY: clearing sstatus.SIE is safe at S-mode; local to this hart.
         unsafe { core::arch::asm!("csrci sstatus, 2", options(nomem, nostack)); }
         {
-            let mut sched_guard = crate::local_scheduler().lock();
-            if let Some(sched) = sched_guard.as_mut() {
-                let _ = sched.block_task(
-                    ctx.task_id,
-                    crate::scheduler::BlockReason::IoWait(irq_num),
-                );
-            }
-            // IrqSpinlock drop: restores IF to disabled (our cli)
+            let mut hold = crate::scheduler::lock_local_to_block();
+            let _ = hold.block_task(
+                ctx.task_id,
+                crate::scheduler::BlockReason::IoWait(irq_num),
+            );
+            // The hold's drop restores IF to disabled (our cli)
         }
         // SAFETY: We are on the kernel stack, scheduler lock is not held.
         unsafe { crate::arch::yield_save_and_switch(); }
@@ -1374,7 +1372,7 @@ impl SyscallDispatcher {
             // SAFETY: clearing sstatus.SIE is safe at S-mode; local to this hart.
             unsafe { core::arch::asm!("csrci sstatus, 2", options(nomem, nostack)); }
             let blocked = {
-                let mut sched_guard = crate::local_scheduler().lock();
+                let mut hold = crate::scheduler::lock_local_to_block();
                 let ipc_guard = crate::IPC_MANAGER.lock();
                 // Kernel-origin endpoints (policy queries on 22, virtio-blk
                 // commands on 26) are fed through SHARDED_IPC under the
@@ -1406,16 +1404,17 @@ impl SyscallDispatcher {
                         .unwrap_or(false);
                 if queued {
                     false
-                } else if let Some(sched) = sched_guard.as_mut() {
-                    let _ = sched.block_task(
-                        ctx.task_id,
-                        crate::scheduler::BlockReason::MessageWait(endpoint_id),
-                    );
-                    true
                 } else {
-                    false
+                    // Yield unless this CPU has no scheduler (boot path).
+                    !matches!(
+                        hold.block_task(
+                            ctx.task_id,
+                            crate::scheduler::BlockReason::MessageWait(endpoint_id),
+                        ),
+                        Err(crate::scheduler::ScheduleError::NoScheduler)
+                    )
                 }
-                // Guard drops: IPC(3) then SCHEDULER(1); IrqSpinlock drop
+                // Guard drops: IPC(3) then SCHEDULER(1); the hold's drop
                 // restores IF to our cli state (disabled)
             };
             if !blocked {
@@ -2856,16 +2855,14 @@ impl SyscallDispatcher {
         unsafe { core::arch::asm!("csrci sstatus, 2", options(nomem, nostack)); }
 
         let raced_exit = {
-            let mut sched_guard = crate::local_scheduler().lock();
+            let mut hold = crate::scheduler::lock_local_to_block();
             if let Some(found) = crate::lookup_task_exit(child_id) {
                 Some(found) // child exited between our resolve and now — don't block
             } else {
-                if let Some(sched) = sched_guard.as_mut() {
-                    let _ = sched.block_task(ctx.task_id, BlockReason::ChildWait(child_slot));
-                }
+                let _ = hold.block_task(ctx.task_id, BlockReason::ChildWait(child_slot));
                 None
             }
-            // IrqSpinlock drop: IF stays disabled (our cli is still in effect).
+            // The hold's drop: IF stays disabled (our cli is still in effect).
         };
 
         if let Some((code, parent)) = raced_exit {
@@ -3495,14 +3492,12 @@ impl SyscallDispatcher {
         // SAFETY: clearing sstatus.SIE is safe at S-mode; local to this hart.
         unsafe { core::arch::asm!("csrci sstatus, 2", options(nomem, nostack)); }
         {
-            let mut sched_guard = crate::local_scheduler().lock();
-            if let Some(sched) = sched_guard.as_mut() {
-                let _ = sched.block_task(
-                    ctx.task_id,
-                    crate::scheduler::BlockReason::ChannelQuiesceWait(channel_id.as_raw()),
-                );
-            }
-            // IrqSpinlock drop preserves the cli we just issued.
+            let mut hold = crate::scheduler::lock_local_to_block();
+            let _ = hold.block_task(
+                ctx.task_id,
+                crate::scheduler::BlockReason::ChannelQuiesceWait(channel_id.as_raw()),
+            );
+            // The hold's drop preserves the cli we just issued.
         }
         // SAFETY: on kernel stack, no locks held.
         unsafe { crate::arch::yield_save_and_switch(); }
