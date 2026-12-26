@@ -30,14 +30,16 @@ audit kinds (`AuditEventKind`, cambios-abi) and system capabilities
 (`system_caps`, cambios-manifest). A number is taken from the moment an
 ADR reserves it, and the code cannot show that: ADR-038 and ADR-039
 both reserved syscalls 76 and 77 and audit kind 23 from 2026-11-28 to
-2026-12-19, found by reading. A reservation is a number above the
-code's highest that an ADR body states in one of four shapes:
-`Name = N` with a CamelCase name (a syscall), `Name = N => "a.b"` or
-`a.b` followed by "is audit kind N" or "(kind N" (an audit kind), and
+2026-12-19, found by reading. A reservation is a number the code has
+neither assigned nor retired that an ADR body states in one of four
+shapes: `Name = N` with a CamelCase name (a syscall), `Name = N => "a.b"`
+or `a.b` followed by "is audit kind N" or "(kind N" (an audit kind), and
 `system_caps::NAME = N`. The check refuses two names for one number, two
 numbers for one name, a reservation that .claude/rules/syscalls.md
 § Numbers an ADR has reserved does not list, and a row of that table
-that no ADR body states or whose number the code has reached. It reads
+that no ADR body states or whose number the code has taken. Reserved
+numbers need not reach the code in order: a reservation below the
+code's highest stands until the code assigns its number. It reads
 an ADR only up to its `## Divergence` heading: the appendix keeps
 superseded wording, old numbers included, so a reservation stated
 only there is not seen.
@@ -76,23 +78,29 @@ LINE_ANCHOR_RE = re.compile(r"\]\(([^)\s]*#L\d+(?:-L?\d+)?)\)")
 RESERVED_TABLE = ROOT / ".claude" / "rules" / "syscalls.md"
 RESERVED_HEADING = "## Numbers an ADR has reserved"
 SYSCALL, AUDIT_KIND, SYSTEM_CAP = "syscall", "audit kind", "system capability"
-# Each space: the file whose list is the code's, and how to read the
-# highest assigned number out of it (`highest_assigned`).
+# Each space: the file whose list is the code's, how to read the numbers
+# the code assigns out of it (`assigned_numbers`), and, where the space
+# has retired numbers, how to read those (`retired_numbers`). Only
+# syscalls have any: the list is the `RETIRED` constant the ABI crate's
+# own test of the number space reads.
 SPACES = {
     SYSCALL: (
         ROOT / "cambios-abi" / "src" / "lib.rs",
         re.compile(r"^pub enum SyscallNumber \{$(.*?)^\}$", re.MULTILINE | re.DOTALL),
         re.compile(r"^\s+[A-Z]\w*\s*=\s*(\d+),", re.MULTILINE),
+        re.compile(r"^\s*const RETIRED: &\[u64\] = &\[([0-9,\s]*)\];", re.MULTILINE),
     ),
     AUDIT_KIND: (
         ROOT / "cambios-abi" / "src" / "audit.rs",
         None,
         re.compile(r"^\s+[A-Z]\w*\s*=\s*(\d+)\s*=>\s*\"", re.MULTILINE),
+        None,
     ),
     SYSTEM_CAP: (
         ROOT / "cambios-manifest" / "src" / "lib.rs",
         re.compile(r"^pub mod system_caps \{$(.*?)^\}$", re.MULTILINE | re.DOTALL),
         re.compile(r"^\s+pub const [A-Z][A-Z0-9_]*: u32\s*=\s*(\d+);", re.MULTILINE),
+        None,
     ),
 }
 # The shapes in which an ADR states a number. A syscall is a CamelCase
@@ -242,17 +250,29 @@ def check_line_anchors(adrs, baseline):
     return errors
 
 
-def highest_assigned(space, source_text):
-    """The highest number the code assigns in `space`, read from the text
-    of that space's source file, or None when the list is not found."""
-    _, block_re, number_re = SPACES[space]
+def assigned_numbers(space, source_text):
+    """The numbers the code assigns in `space`, read from the text of
+    that space's source file, or None when the list is not found."""
+    _, block_re, number_re, _ = SPACES[space]
     if block_re is not None:
         block = block_re.search(source_text)
         if block is None:
             return None
         source_text = block.group(1)
-    numbers = [int(n) for n in number_re.findall(source_text)]
-    return max(numbers) if numbers else None
+    numbers = frozenset(int(n) for n in number_re.findall(source_text))
+    return numbers or None
+
+
+def retired_numbers(space, source_text):
+    """The numbers the code has retired in `space`: an empty set for a
+    space that keeps no such list, None when the list is not found."""
+    retired_re = SPACES[space][3]
+    if retired_re is None:
+        return frozenset()
+    found = retired_re.search(source_text)
+    if found is None:
+        return None
+    return frozenset(int(n) for n in re.findall(r"\d+", found.group(1)))
 
 
 def adr_body(text):
@@ -262,9 +282,12 @@ def adr_body(text):
     return text if cut < 0 else text[:cut]
 
 
-def reservation_claims(adrs, highest):
-    """Every number above the code's highest that an ADR body states, as
-    a set of (space, number, name, ADR file name)."""
+def reservation_claims(adrs, taken):
+    """Every number an ADR body states that the code has not taken
+    (`taken[space]`: the numbers assigned or retired), as a set of
+    (space, number, name, ADR file name). A number below the code's
+    highest that the code skipped is read the same as one above it, so
+    reservations may reach the code out of order."""
     claims = set()
     for a in adrs:
         body = adr_body(a["text"])
@@ -273,7 +296,7 @@ def reservation_claims(adrs, highest):
         stated += [(AUDIT_KIND, int(n), name) for name, n in AUDIT_PROSE_CLAIM_RE.findall(body)]
         stated += [(SYSTEM_CAP, int(n), name) for name, n in SYSTEM_CAP_CLAIM_RE.findall(body)]
         for space, number, name in stated:
-            if number > highest[space]:
+            if number not in taken[space]:
                 claims.add((space, number, name, a["path"].name))
     return claims
 
@@ -295,11 +318,12 @@ def parse_reserved_table(rules_text):
     return rows
 
 
-def check_reservations(claims, rows, highest):
+def check_reservations(claims, rows, taken):
     """Flag a number two ADR bodies give to different names, a name with
     two numbers, a claim the table does not list, and a table row that is
-    unknown, repeated, unclaimed or at or below the code's highest.
-    Pure: returns a list of error strings."""
+    unknown, repeated, unclaimed or for a number the code has taken
+    (`taken[space]`: assigned or retired). Pure: returns a list of error
+    strings."""
     table = f"{RESERVED_TABLE.relative_to(ROOT)} § {RESERVED_HEADING[3:]}"
     errors = []
 
@@ -332,12 +356,12 @@ def check_reservations(claims, rows, highest):
             continue
         if n > 1:
             errors.append(f"{table}: {space} {number} `{name}` is listed {n} times")
-        if number <= highest[space]:
+        if number in taken[space]:
             errors.append(
-                f"{table} lists {space} {number} `{name}`, and the code's highest "
-                f"{space} is {highest[space]}: remove the row if the code now "
+                f"{table} lists {space} {number} `{name}`, and the code has "
+                f"taken {space} {number}: remove the row if the code now "
                 f"assigns it, renumber the reservation if the code gave {number} "
-                f"to something else"
+                f"to something else or retired it"
             )
         elif not files(space, number, name):
             errors.append(
@@ -389,14 +413,20 @@ def reserved_number_errors(adrs):
     `check_reservations`. Anything unreadable or not found is an error,
     not a pass: the check has nothing to compare against."""
     cannot = "the reserved-number check cannot run"
-    highest = {}
-    for space, (path, _, _) in SPACES.items():
+    taken = {}
+    for space, (path, _, _, _) in SPACES.items():
         try:
-            highest[space] = highest_assigned(space, path.read_text(encoding="utf-8"))
+            source = path.read_text(encoding="utf-8")
         except OSError as e:
             return [f"{path.relative_to(ROOT)} unreadable ({e}); {cannot}"]
-        if highest[space] is None:
+        assigned = assigned_numbers(space, source)
+        if assigned is None:
             return [f"{path.relative_to(ROOT)}: no {space} list found; {cannot}"]
+        retired = retired_numbers(space, source)
+        if retired is None:
+            return [f"{path.relative_to(ROOT)}: no list of retired {space} "
+                    f"numbers found; {cannot}"]
+        taken[space] = assigned | retired
     try:
         rows = parse_reserved_table(RESERVED_TABLE.read_text(encoding="utf-8"))
     except OSError as e:
@@ -404,7 +434,7 @@ def reserved_number_errors(adrs):
     if rows is None:
         return [f"{RESERVED_TABLE.relative_to(ROOT)}: no '{RESERVED_HEADING}' "
                 f"section; {cannot}"]
-    return check_reservations(reservation_claims(adrs, highest), rows, highest)
+    return check_reservations(reservation_claims(adrs, taken), rows, taken)
 
 
 def main():
