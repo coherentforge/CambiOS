@@ -429,7 +429,8 @@ pub fn verify_volume_header(header_bytes: &[u8]) -> i64 {
 /// kernel-cmd path per ADR-032 § Architecture. Bootstrap-Principal-
 /// only; used by `fde-mount` (stream A A-v.a) as the first step of
 /// the unlock flow. Returns the number of bytes written on success
-/// (16384), or a negative `SyscallError` value.
+/// (16384), or a negative `SyscallError` value: `IoError` when the
+/// block driver fails a read, `Enosys` when it cannot be reached.
 pub fn read_volume_header(out: &mut [u8]) -> i64 {
     syscall_raw3(
         SyscallNumber::ReadVolumeHeader as u64,
@@ -452,6 +453,8 @@ pub fn read_volume_header(out: &mut [u8]) -> i64 {
 /// `PermissionDenied` (caller is not the bootstrap Principal, or
 /// the backend was already installed),
 /// `Enosys` (virtio-blk handshake failed),
+/// `IoError` (the driver failed the read of the substrate's first
+/// block),
 /// `OutOfMemory` (DiskObjectStore::open_or_format allocation
 /// failure).
 pub fn install_master_key(master_key: &[u8; 64]) -> i64 {
