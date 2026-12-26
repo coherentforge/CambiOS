@@ -4139,7 +4139,7 @@ impl SyscallDispatcher {
     ///          Principal; `InvalidArg` for buf_len too small or
     ///          missing user address space; `Enosys` if virtio-blk's
     ///          kernel-cmd path isn't initialized yet (e.g., on
-    ///          AArch64 with no virtio-blk device); `OutOfMemory`
+    ///          AArch64 with no virtio-blk device); `IoError`
     ///          if a block read fails mid-read.
     ///
     /// Authority: the `UnlockVolume` system capability (manifest
@@ -4207,7 +4207,7 @@ impl SyscallDispatcher {
         for lba in 0..HEADER_BLOCKS {
             let mut block: Block = [0u8; BLOCK_SIZE];
             if device.read_block(lba, &mut block).is_err() {
-                return Err(SyscallError::OutOfMemory);
+                return Err(SyscallError::IoError);
             }
             let start = (lba as usize) * BLOCK_SIZE;
             kbuf[start..start + BLOCK_SIZE].copy_from_slice(&block);
@@ -4337,7 +4337,7 @@ impl SyscallDispatcher {
             .is_err()
         {
             Self::zeroize_master(&mut master_key);
-            return Err(SyscallError::Enosys);
+            return Err(SyscallError::IoError);
         }
         let is_fresh_wrap = sb_raw.iter().all(|&b| b == 0);
 

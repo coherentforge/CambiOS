@@ -115,7 +115,7 @@ None of the three changes a layout, adds an error value, or changes the result o
 
 An item can be frozen when all four of these hold:
 
-1. **A test fails when it is wrong.** For a syscall: it has a handler, and a test that runs from ring 3 under QEMU calls it and fails when the result is wrong. A caller whose boot passes whatever the call returned is not that test. For the register convention and the initial state: a test of the same kind that checks every register and every stack slot the item fixes. The test runs in CI on every push, on each architecture the freeze covers, and stays for as long as the item is frozen. A freeze names its architectures: the register convention is a different item on each, and a syscall frozen on one is not thereby frozen on another. No test meets this on 2026-12-21. The tests of this kind are `user/regression-probe`'s, which `make run-regress` runs on x86_64 alone and no workflow runs.
+1. **A test fails when it is wrong.** For a syscall: it has a handler, and a test that runs from ring 3 under QEMU calls it and fails when the result is wrong. A caller whose boot passes whatever the call returned is not that test. For the register convention and the initial state: a test of the same kind that checks every register and every stack slot the item fixes. The test runs in CI on every push, on each architecture the freeze covers, and stays for as long as the item is frozen. A freeze names its architectures: the register convention is a different item on each, and a syscall frozen on one is not thereby frozen on another. No test meets this on 2026-12-25. The tests of this kind are `user/regression-probe`'s. The boot-smoke workflow runs them nightly on all three architectures (`make run-regress`, `run-regress-aarch64`, `run-regress-riscv64`); no workflow runs them on a push, which is what the condition asks.
 2. **Its bytes have one definition.** Every layout it reads or writes is a type or a constant in this crate, with a host test that pins the bytes. A layout written as offsets in the dispatcher and again in libsys has two definitions.
 3. **Nothing pending changes it.** The commit that freezes it lists, in its message, every open issue labelled `review-finding` and every ADR whose status is Proposed that touches the item, and says for each why it does not change what a permitted caller observes. A list that is empty says so.
 4. **The freeze is in the code.** This crate records each frozen item as far as it can be written down: for a syscall its number, name, argument list, byte layouts, and error values with what each means; for the other two, the registers and the layout. A test fails when a record changes.
@@ -172,3 +172,11 @@ Both are replaced by § Stability.
 ### 2026-12-21 — The list of what the crate owns (with this change)
 
 **What changed.** § Decision listed `SyscallNumber` ("full mirror of the kernel-side enum, with `from_u64` and `requires_identity` impls"), `SyscallError`, `SyscallArgs`, `SyscallResult` and "the four ABI tests", one of them a "full `from_u64` round-trip". The kernel-side enum it mirrored was deleted by the migration this ADR describes. Since then the crate gained the `NAMES` table, the sender field, the audit taxonomy and the storage and stream types. The round-trip test checked that each number decoded and never compared the result back; it does since the `PINNED` table. § Verification Stance named `cargo test --target x86_64-apple-darwin` and a kernel test count; the tests now run under `make test-user`.
+
+### 2026-12-25 — The regression probe runs nightly on three architectures (with this change)
+
+**What changed.** § Freezing, condition 1, ended:
+
+> No test meets this on 2026-12-21. The tests of this kind are `user/regression-probe`'s, which `make run-regress` runs on x86_64 alone and no workflow runs.
+
+The boot-smoke workflow now runs the probe nightly on x86_64, aarch64 and riscv64, the last two through `make run-regress-aarch64` and `make run-regress-riscv64`. The condition is unchanged and still unmet: it asks for a run on every push.

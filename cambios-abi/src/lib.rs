@@ -788,7 +788,8 @@ pub enum SyscallNumber {
     /// aligned since virtio-blk reads in 4 KiB units); `InvalidArg`
     /// for buf_len out of range; `PermissionDenied` if the caller is
     /// not the bootstrap Principal; `Enosys` if virtio-blk's
-    /// kernel-cmd path isn't initialized yet.
+    /// kernel-cmd path isn't initialized yet; `IoError` if the driver
+    /// fails the read of one of the header's blocks.
     ///
     /// Identity-required: yes. Authority: the `UnlockVolume` system
     /// capability (manifest `unlock-volume`, held by fde-mount) — the
@@ -819,6 +820,8 @@ pub enum SyscallNumber {
     ///          backend has already been installed (one-shot);
     ///          `Enosys` if the virtio-blk kernel-cmd path can't
     ///          handshake (no device, driver not running);
+    ///          `IoError` if the driver fails the read of the
+    ///          substrate's first block;
     ///          `OutOfMemory` if `DiskObjectStore::open_or_format`
     ///          fails to allocate kernel-side state.
     ///
@@ -1152,6 +1155,11 @@ pub enum SyscallError {
 
     /// Interrupted by signal (future)
     Interrupted = -6,
+
+    /// A device read or write the call needed failed: the device or its
+    /// driver reported an error for a request that reached it. A driver
+    /// that cannot be reached at all is not this value.
+    IoError = -7,
 
     /// Unknown syscall
     Enosys = -38,
@@ -1942,6 +1950,45 @@ mod tests {
             if syscall.never_refused() {
                 assert!(!syscall.requires_identity(),
                     "`{name}` is never refused and requires identity");
+            }
+        }
+    }
+
+    /// A syscall returns its error as a negative number in the result
+    /// register, so each value is wire contract (ADR-024 § Stability): a
+    /// value that changed would give a built binary another error.
+    #[test]
+    fn every_error_value_is_held_to_its_number() {
+        use super::SyscallError;
+        let pinned: [(SyscallError, i64); 9] = [
+            (SyscallError::Success, 0),
+            (SyscallError::InvalidArg, -1),
+            (SyscallError::PermissionDenied, -2),
+            (SyscallError::OutOfMemory, -3),
+            (SyscallError::EndpointNotFound, -4),
+            (SyscallError::WouldBlock, -5),
+            (SyscallError::Interrupted, -6),
+            (SyscallError::IoError, -7),
+            (SyscallError::Enosys, -38),
+        ];
+        for (i, &(error, value)) in pinned.iter().enumerate() {
+            assert_eq!(error.as_i64(), value, "{error:?}");
+            // No two errors share a value.
+            for &(other, _) in &pinned[i + 1..] {
+                assert_ne!(error.as_i64(), other.as_i64(), "{error:?} and {other:?}");
+            }
+            // The table names every variant: adding one without a row
+            // here fails to compile.
+            match error {
+                SyscallError::Success
+                | SyscallError::InvalidArg
+                | SyscallError::PermissionDenied
+                | SyscallError::OutOfMemory
+                | SyscallError::EndpointNotFound
+                | SyscallError::WouldBlock
+                | SyscallError::Interrupted
+                | SyscallError::IoError
+                | SyscallError::Enosys => {}
             }
         }
     }

@@ -6,8 +6,9 @@ every ADR that is not Superseded or Stale is named in CLAUDE.md's
 error, not a pass. Line anchors: a link ending in `#Lnnn` is refused
 unless the baseline lists it, and the baseline only shrinks. Reserved
 numbers: a syscall number, audit kind or system capability an ADR body
-states above the code's highest has one name, one number and a row in
-.claude/rules/syscalls.md, and every row there has an ADR. Run with
+states that the code has neither assigned nor retired has one name, one
+number and a row in .claude/rules/syscalls.md, and every row there has
+an ADR and a number the code has not taken. Run with
 `make test-tools`. Stdlib only."""
 import importlib.util
 import unittest
@@ -124,11 +125,14 @@ class LineAnchors(unittest.TestCase):
 
 
 class ReservedNumbers(unittest.TestCase):
-    """A number above the code's highest that an ADR body states is a
+    """A number the code has not taken that an ADR body states is a
     reservation: one name per number, one number per name, a table row
     for each, and no table row without one."""
 
-    HIGHEST = {gate.SYSCALL: 75, gate.AUDIT_KIND: 22, gate.SYSTEM_CAP: 10}
+    # What the code had taken on 2026-12-19: every number up to the
+    # highest, the four retired syscalls among them.
+    TAKEN = {gate.SYSCALL: frozenset(range(76)), gate.AUDIT_KIND: frozenset(range(23)),
+             gate.SYSTEM_CAP: frozenset(range(11))}
     # The two records as they stood from 2026-11-28 to 2026-12-19.
     GUESTS = adr_text("038-x.md", (
         "`system_caps::CREATE_GUEST = 11` gates it.\n```text\nSpawnGuest = 76    arg1 = ptr\n```\n"
@@ -139,13 +143,13 @@ class ReservedNumbers(unittest.TestCase):
         "`chan.peer_violation` is audit kind 23 and bumps the version.\n"
         "- **`GetEntropy` = 76, the one new syscall.**\n- **`EndpointOwner` = 77** (later)\n"))
 
-    def claims(self, *adrs):
-        return gate.reservation_claims(list(adrs), self.HIGHEST)
+    def claims(self, *adrs, taken=None):
+        return gate.reservation_claims(list(adrs), taken or self.TAKEN)
 
-    def check(self, adrs, table_rows):
+    def check(self, adrs, table_rows, taken=None):
         table = gate.RESERVED_HEADING + "\n\n| Space | Number | Name | By |\n|---|---|---|---|\n"
         rows = gate.parse_reserved_table("# Rules\n\n" + table + table_rows)
-        return gate.check_reservations(self.claims(*adrs), rows, self.HIGHEST)
+        return gate.check_reservations(self.claims(*adrs, taken=taken), rows, taken or self.TAKEN)
 
     def test_each_shape_is_read_into_its_space(self):
         self.assertEqual(self.claims(self.GUESTS), {
@@ -161,7 +165,7 @@ class ReservedNumbers(unittest.TestCase):
         })
 
     def test_the_collision_of_2026_11_28_is_flagged(self):
-        errors = gate.check_reservations(self.claims(self.GUESTS, self.NET), [], self.HIGHEST)
+        errors = gate.check_reservations(self.claims(self.GUESTS, self.NET), [], self.TAKEN)
         twice = [e for e in errors if "is reserved for 2 names" in e]
         self.assertEqual(len(twice), 3)
         self.assertTrue(any(e.startswith("syscall 76 ") and "`GetEntropy` in 039-x.md" in e
@@ -171,7 +175,7 @@ class ReservedNumbers(unittest.TestCase):
 
     def test_one_name_with_two_numbers_is_flagged(self):
         a = adr_text("039-x.md", "Header: `GetEntropy` = 76.\n\n§ 12: `GetEntropy` = 79.\n")
-        errors = gate.check_reservations(self.claims(a), [], self.HIGHEST)
+        errors = gate.check_reservations(self.claims(a), [], self.TAKEN)
         self.assertTrue(any("`GetEntropy` is given 2 numbers: 76 in 039-x.md; 79 in 039-x.md" in e
                             for e in errors))
 
@@ -194,18 +198,59 @@ class ReservedNumbers(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("syscall 77 `Gone`, which no ADR body states", errors[0])
 
-    def test_a_row_the_code_has_reached_is_flagged(self):
+    def test_a_row_the_code_has_taken_is_flagged(self):
         a = adr_text("039-x.md", "`GetEntropy` = 76.\n")
-        highest = dict(self.HIGHEST, **{gate.SYSCALL: 76})
-        rows = [(gate.SYSCALL, 76, "GetEntropy")]
-        errors = gate.check_reservations(gate.reservation_claims([a], highest), rows, highest)
+        taken = dict(self.TAKEN, **{gate.SYSCALL: frozenset(range(77))})
+        errors = self.check([a], "| Syscall | 76 | `GetEntropy` | x |\n", taken=taken)
         self.assertEqual(len(errors), 1)
-        self.assertIn("the code's highest syscall is 76", errors[0])
+        self.assertIn("the code has taken syscall 76", errors[0])
+
+    # The order the network chain lands in: the code assigns 77 and 78
+    # while 76 is still only reserved.
+    OUT_OF_ORDER = dict(TAKEN, **{gate.SYSCALL: frozenset(range(76)) | {77, 78}})
+    ENTROPY = adr_text("039-x.md", "- **`GetEntropy` = 76.**\n- **`EndpointOwner` = 77**\n"
+                                   "- **`WaitEndpoints` = 78**\n")
+
+    def test_a_reservation_below_the_highest_stands(self):
+        self.assertEqual(self.claims(self.ENTROPY, taken=self.OUT_OF_ORDER),
+                         {(gate.SYSCALL, 76, "GetEntropy", "039-x.md")})
+        rows = "| Syscall | 76 | `GetEntropy` | ADR-039 |\n"
+        self.assertEqual(self.check([self.ENTROPY], rows, taken=self.OUT_OF_ORDER), [])
+
+    def test_a_reservation_below_the_highest_still_needs_its_row(self):
+        errors = self.check([self.ENTROPY], "", taken=self.OUT_OF_ORDER)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("039-x.md reserves syscall 76 for `GetEntropy`", errors[0])
+
+    def test_a_row_is_removed_when_the_code_assigns_it_out_of_order(self):
+        rows = "| Syscall | 76 | `GetEntropy` | ADR-039 |\n| Syscall | 77 | `EndpointOwner` | ADR-039 |\n"
+        errors = self.check([self.ENTROPY], rows, taken=self.OUT_OF_ORDER)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("the code has taken syscall 77", errors[0])
+
+    def test_two_names_for_a_number_below_the_highest_are_flagged(self):
+        other = adr_text("050-x.md", "```text\nReadClock = 76    arg1 = ptr\n```\n")
+        errors = self.check([self.ENTROPY, other], "| Syscall | 76 | `GetEntropy` | ADR-039 |\n",
+                            taken=self.OUT_OF_ORDER)
+        self.assertTrue(any(e.startswith("syscall 76 is reserved for 2 names") for e in errors))
 
     def test_a_number_the_code_assigns_is_not_a_reservation(self):
         a = adr_text("005-x.md", "`TryRecvMsg` = 37, `Lifecycle = 2`, `ProcessFaulted = 22 => \"proc.faulted\"`, "
                                  "`system_caps::UNLOCK_VOLUME = 10`.")
         self.assertEqual(self.claims(a), set())
+
+    def test_a_retired_number_is_not_a_reservation(self):
+        # ADR-039 names a TCP state this way; 11 is a retired syscall
+        # number, which the enum does not list.
+        a = adr_text("039-x.md", "`state` is the RFC 4022 number (`TimeWait = 11`).\n")
+        abi = ("pub enum SyscallNumber {\n    Exit = 0,\n    RecvMsg = 12,\n}\n"
+               "    const RETIRED: &[u64] = &[11, 18, 31, 36];\n")
+        taken = dict(self.TAKEN, **{gate.SYSCALL: gate.assigned_numbers(gate.SYSCALL, abi)
+                                    | gate.retired_numbers(gate.SYSCALL, abi)})
+        self.assertEqual(self.claims(a, taken=taken), set())
+        errors = self.check([a], "| Syscall | 11 | `TimeWait` | x |\n", taken=taken)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("the code has taken syscall 11", errors[0])
 
     def test_an_upper_case_constant_is_not_a_syscall(self):
         a = adr_text("008-x.md", "`MAX_PROCESSES = 65536`, `MAX_SOURCES`=128, RUST_MIN_STACK=8388608, argc = 100.")
@@ -240,20 +285,35 @@ class ReservedNumbers(unittest.TestCase):
         text = gate.RESERVED_HEADING + "\n\n| Syscall | 76 | `A` | x |\n\n## Next\n\n| Syscall | 77 | `B` | x |\n"
         self.assertEqual(gate.parse_reserved_table("# T\n\n" + text), [(gate.SYSCALL, 76, "A")])
 
-    def test_highest_assigned_reads_each_list(self):
+    def test_assigned_numbers_reads_each_list(self):
         abi = ("pub enum Other {\n    Big = 900,\n}\npub enum SyscallNumber {\n    /// doc\n    Exit = 0,\n"
                "    InstallMasterKey = 75,\n}\npub enum Later {\n    Huge = 999,\n}\n")
-        self.assertEqual(gate.highest_assigned(gate.SYSCALL, abi), 75)
+        self.assertEqual(gate.assigned_numbers(gate.SYSCALL, abi), {0, 75})
         audit = '    BootStarted = 0 => "boot.started", Lifecycle, "";\n    ProcessFaulted = 22 => "proc.faulted", Lifecycle, "";\n'
-        self.assertEqual(gate.highest_assigned(gate.AUDIT_KIND, audit), 22)
+        self.assertEqual(gate.assigned_numbers(gate.AUDIT_KIND, audit), {0, 22})
         caps = ("pub const OTHER: u32 = 500;\npub mod system_caps {\n    pub const CREATE_PROCESS: u32 = 0;\n"
                 "    pub const UNLOCK_VOLUME: u32 = 10;\n    pub const MAX: u32 = UNLOCK_VOLUME;\n}\n")
-        self.assertEqual(gate.highest_assigned(gate.SYSTEM_CAP, caps), 10)
+        self.assertEqual(gate.assigned_numbers(gate.SYSTEM_CAP, caps), {0, 10})
 
     def test_a_list_that_is_not_found_is_none(self):
-        self.assertIsNone(gate.highest_assigned(gate.SYSCALL, "pub enum Renamed {\n    Exit = 0,\n}\n"))
-        self.assertIsNone(gate.highest_assigned(gate.AUDIT_KIND, "// nothing here\n"))
-        self.assertIsNone(gate.highest_assigned(gate.SYSTEM_CAP, "pub mod system_caps {\n}\n"))
+        self.assertIsNone(gate.assigned_numbers(gate.SYSCALL, "pub enum Renamed {\n    Exit = 0,\n}\n"))
+        self.assertIsNone(gate.assigned_numbers(gate.AUDIT_KIND, "// nothing here\n"))
+        self.assertIsNone(gate.assigned_numbers(gate.SYSTEM_CAP, "pub mod system_caps {\n}\n"))
+
+    def test_retired_numbers_reads_the_abi_crates_list(self):
+        abi = "mod tests {\n    const RETIRED: &[u64] = &[11, 18, 31, 36];\n}\n"
+        self.assertEqual(gate.retired_numbers(gate.SYSCALL, abi), {11, 18, 31, 36})
+        # A space that keeps no such list has none; a syscall source
+        # without the list is not a pass.
+        self.assertEqual(gate.retired_numbers(gate.AUDIT_KIND, "anything"), frozenset())
+        self.assertEqual(gate.retired_numbers(gate.SYSTEM_CAP, "anything"), frozenset())
+        self.assertIsNone(gate.retired_numbers(gate.SYSCALL, "pub enum SyscallNumber {\n    Exit = 0,\n}\n"))
+
+    def test_the_real_trees_retired_syscalls_are_holes_in_the_enum(self):
+        source = gate.SPACES[gate.SYSCALL][0].read_text(encoding="utf-8")
+        retired = gate.retired_numbers(gate.SYSCALL, source)
+        self.assertTrue(retired)
+        self.assertEqual(retired & gate.assigned_numbers(gate.SYSCALL, source), frozenset())
 
     def test_the_real_tree(self):
         self.assertEqual(gate.reserved_number_errors(gate.scan()), [])

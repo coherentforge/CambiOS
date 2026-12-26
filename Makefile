@@ -284,7 +284,7 @@ else
   $(error SIGN_MODE=$(SIGN_MODE): the signing modes are software (the default) and yubikey)
 endif
 
-.PHONY: manifest-profile all kernel iso run run-gui run-uefi test clean distclean symbols img-x86 run-img-x86 img-usb run-img-usb usb verify-usb disk-img kernel-aarch64 img-aarch64 run-aarch64 run-quiet-aarch64 run-aarch64-gui kernel-riscv64 img-riscv64 run-riscv64 run-quiet-riscv64 check-all check-stable check-x86 check-clippy check-clippy-x86 check-rustdoc check-adrs new-adr check-doc-refs update-doc-refs-baseline check-lists check-env check-elf-link check-dco install-hooks audit-taxonomy check-audit-taxonomy check-index-isolation check-deferrals update-deferrals-baseline check-fail-open update-fail-open-baseline check-sched-entries claude-preflight claude-rm sync-site sync-site-check user-elf user-elf-aarch64 sign-tool manifest manifest-headless manifest-aarch64 manifest-riscv64 mkinitrd gen-bootstrap-key format-volume bake-font bootstrap-key check-tracked-keys key-store-service-dev-piv iso-dev-piv run-quiet-dev-piv run-regress
+.PHONY: manifest-profile all kernel iso run run-gui run-uefi test clean distclean symbols img-x86 run-img-x86 img-usb run-img-usb usb verify-usb disk-img kernel-aarch64 img-aarch64 run-aarch64 run-quiet-aarch64 run-aarch64-gui kernel-riscv64 img-riscv64 run-riscv64 run-quiet-riscv64 check-all check-stable check-x86 check-clippy check-clippy-x86 check-rustdoc check-adrs new-adr check-doc-refs update-doc-refs-baseline check-lists check-env check-elf-link check-dco install-hooks audit-taxonomy check-audit-taxonomy check-index-isolation check-deferrals update-deferrals-baseline check-fail-open update-fail-open-baseline check-sched-entries claude-preflight claude-rm sync-site sync-site-check user-elf user-elf-aarch64 sign-tool manifest manifest-headless manifest-aarch64 manifest-riscv64 mkinitrd gen-bootstrap-key format-volume bake-font bootstrap-key check-tracked-keys key-store-service-dev-piv iso-dev-piv run-quiet-dev-piv run-regress run-regress-aarch64 run-regress-riscv64
 
 all: iso
 
@@ -714,12 +714,18 @@ run-quiet: iso disk-img
 # kernel stack, on either CPU (ADR-001 § Task Migration: with masking
 # intact none is expected; a CPU whose count could not be read prints
 # u64::MAX and fails the requirement).
-# aarch64 / riscv64: build their images with MANIFEST_PROFILES=default,regress
-# and run their QEMU arguments under tools/qemu-run-quiet.py with the first
-# three requires below.
-REGRESS_REQUIRES := --require '\[REGRESS\] done: [0-9]+ pass, 0 fail' \
+# aarch64 / riscv64: `make run-regress-aarch64` and `make run-regress-riscv64`
+# (beside each architecture's run-quiet target) require
+# REGRESS_REQUIRES_COMMON only, because the `[sched]` line is not printed
+# there.
+# Deferred: the two `[sched]` requirements (reaper, off-stack entries) on
+# aarch64 and riscv64.
+# Why: only the x86_64 kernel prints the `[sched]` line they read.
+# Revisit when: a `[sched]` line appears in a `make run-quiet-aarch64` log.
+REGRESS_REQUIRES_COMMON := --require '\[REGRESS\] done: [0-9]+ pass, 0 fail' \
 	--require 'cap\.denied pid=[0-9]+ endpoint=41 ' \
-	--require 'enforce\.syscall_denied pid=[0-9]+ syscall=25 ' \
+	--require 'enforce\.syscall_denied pid=[0-9]+ syscall=25 '
+REGRESS_REQUIRES := $(REGRESS_REQUIRES_COMMON) \
 	--require 'reaper \(passes, last pass tick, pending, high-water\)/cpu \[\([0-9]+, [0-9]+, [01], [01]\), \([0-9]+, [0-9]+, [01], [01]\)\]' \
 	--require 'off-stack entries/cpu \[0, 0\]'
 
@@ -1451,6 +1457,12 @@ run-quiet-aarch64: efi-fw-aarch64 img-aarch64
 		$(RUN_QUIET_REQUIRES_AARCH64) $(EXTRA_REQUIRES) \
 		-- qemu-system-aarch64 $(QEMU_ARGS_AARCH64)
 
+# Regression probe run on aarch64: run-regress's shape (see it for what
+# the probe is and what the required lines show), less the `[sched]` line.
+run-regress-aarch64:
+	$(MAKE) run-quiet-aarch64 MANIFEST_PROFILES=default,regress TIMEOUT=$(or $(TIMEOUT),180) \
+		EXTRA_REQUIRES="$(REGRESS_REQUIRES_COMMON) $(EXTRA_REQUIRES)"
+
 # GUI-on-aarch64 run: attaches virtio-gpu-pci as the scanout carrier and
 # virtio-keyboard-pci as an input carrier. The kernel's ECAM enumerator
 # (src/pci/mod.rs `mod ecam`) discovers both; scanout-virtio-gpu +
@@ -1552,6 +1564,12 @@ run-quiet-riscv64: kernel-riscv64 img-riscv64
 		$(if $(SUCCESS),--success "$(SUCCESS)",) \
 		$(RUN_QUIET_REQUIRES_RISCV64) $(EXTRA_REQUIRES) \
 		-- qemu-system-riscv64 $(QEMU_ARGS_RISCV64)
+
+# Regression probe run on riscv64: run-regress's shape (see it for what
+# the probe is and what the required lines show), less the `[sched]` line.
+run-regress-riscv64:
+	$(MAKE) run-quiet-riscv64 MANIFEST_PROFILES=default,regress TIMEOUT=$(or $(TIMEOUT),180) \
+		EXTRA_REQUIRES="$(REGRESS_REQUIRES_COMMON) $(EXTRA_REQUIRES)"
 
 # ---------------------------------------------------------------------------
 # Tri-architecture regression gate. Any commit that breaks any arch is
